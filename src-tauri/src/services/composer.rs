@@ -86,7 +86,7 @@ fn active_cell() -> &'static Mutex<String> {
 /// resolving the active version and building the list from two separate
 /// scans could disagree if a folder appears or disappears in between.
 fn active_from(present: &[InstalledRuntime]) -> String {
-    let mut cell = active_cell().lock().unwrap();
+    let mut cell = crate::utils::sync::lock(active_cell());
 
     if present.iter().any(|runtime| runtime.version == *cell) {
         return cell.clone();
@@ -124,7 +124,7 @@ pub fn set_active(version: &str) -> Result<Vec<ComposerVersionStatus>, AppError>
     if !installed().iter().any(|runtime| runtime.version == version) {
         return Err(not_installed(version));
     }
-    *active_cell().lock().unwrap() = version.to_string();
+    *crate::utils::sync::lock(active_cell()) = version.to_string();
     Ok(list())
 }
 
@@ -275,13 +275,15 @@ pub fn switch_active(
 }
 
 /// Installs Composer `version` — see [`install`] — holding its install key,
-/// then re-points the global `composer` link: the first install is what
-/// gives an already-enabled link something to point at.
+/// then, holding `php_path` once that's released, re-points the global
+/// `composer` link: the first install is what gives an already-enabled link
+/// something to point at.
 pub async fn install_version(
     ctx: &Ctx,
     version: &str,
     actor: Actor,
 ) -> Result<Vec<ComposerVersionStatus>, AppError> {
+    let relink_actor = actor.clone();
     let versions = installs::run(
         ctx,
         "composer",
@@ -292,7 +294,11 @@ pub async fn install_version(
     )
     .await?;
     // Reads the registry and may create a junction, both through PowerShell.
-    let _ = tokio::task::spawn_blocking(|| php_path::refresh_tool_link(Tool::Composer)).await;
+    let ctx = ctx.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        php_path::relink_tool(&ctx, Tool::Composer, relink_actor)
+    })
+    .await;
     Ok(versions)
 }
 

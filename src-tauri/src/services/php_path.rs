@@ -53,8 +53,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::php;
-use super::php_ini;
+use super::activity::{Actor, Domain};
+use super::ctx::Ctx;
+use super::ops_lock::Mode;
+use super::runtime::PATH_KEY;
+use super::{lifecycle, php, php_ini};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 use crate::utils::powershell::{quote_ps, run};
@@ -675,9 +678,79 @@ pub fn disable() -> Result<PhpPathStatus, AppError> {
     status()
 }
 
+// ------------------------------------------------------------------ actions
+
+/// How long re-pointing a link after an install waits for a version switch
+/// or the toggle to finish. Both are quick.
+const RELINK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Turns "Use Rezure's PHP everywhere" on ([`enable`]) or off ([`disable`]),
+/// holding `php_path`: the junctions and the user PATH are the same ones a
+/// version switch re-points (`runtime::switch_active`), and the two must
+/// not interleave. Waits for a switch in progress the way
+/// `lifecycle::mode_for` says for `actor`. Recorded under `Php` with who
+/// asked.
+pub fn set_enabled(ctx: &Ctx, on: bool, actor: Actor) -> Result<PhpPathStatus, AppError> {
+    let (operation, recorded) = if on {
+        ("enable", "enable_path")
+    } else {
+        ("disable", "disable_path")
+    };
+    let held = ctx.ops.acquire(
+        &[PATH_KEY],
+        actor.clone(),
+        operation,
+        lifecycle::mode_for(&actor),
+    )?;
+    let result = if on { enable() } else { disable() };
+    drop(held);
+    lifecycle::record(ctx, actor, Domain::Php, recorded, PATH_KEY, &result);
+    result
+}
+
+/// [`refresh_tool_link`], holding `php_path`: for an install of `tool` that
+/// just finished and has already let go of its own key. Best-effort like
+/// the function it wraps — a link left as it was is logged, and the next
+/// switch or launch puts it right.
+pub fn relink_tool(ctx: &Ctx, tool: Tool, actor: Actor) {
+    match ctx
+        .ops
+        .acquire(&[PATH_KEY], actor, "relink", Mode::Wait(RELINK_WAIT))
+    {
+        Ok(_held) => refresh_tool_link(tool),
+        Err(err) => log::warn!("the {} link was not re-pointed: {err}", tool.label()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The toggle shares `php_path` with a version switch. Only the refusal
+    /// can be checked here: getting past it writes the real user PATH.
+    #[test]
+    fn the_toggle_is_refused_while_a_switch_holds_the_links() {
+        use crate::services::ServiceManager;
+
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let _switch = ctx
+            .ops
+            .acquire(&[PATH_KEY], Actor::Ui, "switch", Mode::Try)
+            .unwrap();
+        let mcp = Actor::Mcp {
+            client: "test".to_string(),
+        };
+
+        let err = set_enabled(&ctx, false, mcp).unwrap_err();
+        assert!(
+            matches!(&err, AppError::ServiceBusy { operation, .. } if operation == "switch"),
+            "{err:?}"
+        );
+        assert!(
+            ctx.activity.after(0).is_empty(),
+            "a refusal changes nothing"
+        );
+    }
 
     /// The positional swap `repair_legacy_entry` performs, on a plain string
     /// so it can be checked without touching the real registry.

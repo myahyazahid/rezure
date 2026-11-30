@@ -54,31 +54,113 @@ Because Rezure interacts heavily with the OS (files, ports, processes), failure 
 
 - A centralized custom error type (via `thiserror`) is used instead of scattering `unwrap()` calls throughout the codebase.
 - Every Tauri command (`#[tauri::command]`) exposed to the frontend returns a `Result<T, E>` that serializes cleanly to JSON, so the Vue frontend can surface meaningful error messages to the user rather than a generic failure.
+- A mutex is locked with `utils::sync::lock`, never `lock().unwrap()`: a thread that panics while holding a lock poisons it, and every later `unwrap()` would panic too. The helper recovers the lock and logs where, once. Outside tests this is enforced by `architecture.rs` (§3b).
 
 ---
 
 ## 3. Config & State Management
 
 - App configuration has a single source of truth: one Rust struct, serialized to TOML/JSON, loaded once at startup.
-- This config lives in Tauri's managed state (`AppState`) and is shared across commands via `tauri::State`, avoiding repeated file reads on every user action.
+- It lives in Tauri's managed state (`SettingsState`, next to `ServiceManager`, `DbState` and the rest), so no action re-reads it from disk. Commands don't take that state through `tauri::State`: they build a `Ctx` (§3b), which holds clones of the same handles.
+- An action that changes settings saves through `ctx.settings.persist`, which writes `settings.json` in the app and nothing in a test's in-memory `SettingsState`.
 
 ---
 
-## 3b. Action Context (`Ctx`)
+## 3b. Commands, services and action functions
 
-An action (starting a service, switching PHP, linking a project) is one function in `services/` that every caller shares: the commands behind the UI, startup, the supervisor, unit tests and, from v3.9, the MCP server. It takes a `services::ctx::Ctx` instead of Tauri's `State`/`AppHandle`. `services::lifecycle::start` is the first one; v3.8 (`docs/v3/rezure-app-v3.8-phases-tasks.md`) moves the rest.
+Rezure has more than one way in. The Vue UI calls Tauri commands; startup and the crash supervisor act on their own; and from v3.9 an MCP server lets AI tools act too. Every one of them must do the *same* thing for the same action, so each action lives in exactly one place, an **action function** in `services/`, and every way in calls it:
 
-- **Handles, not references.** `ServiceManager`, `SettingsState` and `DbState` each wrap an `Arc`, so a clone shares the state Tauri manages. One clone is `manage`d as before (commands taking `State<'_, ServiceManager>` are unchanged); `Ctx` holds others. That makes `Ctx` cheap to clone and `Send + 'static`: it can move into `spawn_blocking` or a long-lived task, which a `Ctx` of references can't.
-- **No Tauri runtime in tests.** Events for the frontend and telemetry go through an `EventSink` trait object. In the app it's the `AppHandle`; `Ctx::for_test` installs a recording sink, default settings and an in-memory migrated SQLite, so an action runs in a plain `#[test]` and the test inspects what it sent.
-- **The database may be missing.** Rezure keeps running when `db::init` fails at startup, so `Ctx` holds `Option<DbState>` and `ctx.db()` returns an error saying so. Only what needs the database fails. `Ctx::from_app` itself only fails (`AppError::NotReady`) while `setup()` is still registering the services or settings.
-- **The outside world behind a seam where tests need it.** Project actions scan folders, write nginx vhosts, reload nginx and send folders to the Recycle Bin through `ctx.hosting` (`services::projects::Hosting`). The app's `Nginx` does it for real; a test's `FakeHosting` logs the calls, so "delete stops the dev server before the folder goes" is a plain unit test.
-- **Machine-dependent telemetry stays in the app.** `telemetry::Payload::StackOf` leaves building the stack payload to the sink, because building it reads installed runtimes and can write the database-profiles file. A test sink keeps the request as is.
-- **Every change is recorded with who made it.** `ctx.record_activity(Change::new(actor, domain, action, target))` adds an entry to `services::activity` (an in-memory stream of the last 500 changes) and emits it to the frontend as `activity://new`. The `Actor` (`Ui`, `Supervisor`, `Startup`, `Mcp { client }`) says who asked, and the `Domain` says what to refresh. Read the stream back with `after(seq)` (an exact cursor) or `since(ms)`.
-- **Shared resources are locked explicitly.** Sync commands used to be serialized by Tauri's main thread by accident. Now an action takes the keys it needs (`service:<id>`, `vhosts`, `hosts`, …) from `ctx.ops` (`services::ops_lock`) once, at its edge, all together, and holds them until it returns. A busy key either waits (`Mode::Wait`, for the UI and startup) or fails with `AppError::ServiceBusy`, which names the holder (`Mode::Try`, for the supervisor and MCP). `services::lifecycle` does this for every start, stop, restart and force stop. Don't turn a sync command `async` until everything it touches is behind a key.
-- **Long operations report and stop through `Progress`.** `ctx.progress(actor)` (`services::progress`) gives an install or export an `operationId`, its actor and a `CancelToken`. `progress.emit(event, payload)` sends the frontend's existing progress events with those two fields added, and `progress.step(…)` keeps the latest step for a caller that asks rather than listens. The operation checks its token between steps (download chunks, zip entries) and stops with `AppError::Cancelled`, leaving no half-done files.
-- **Inputs are resolved, not trusted.** The UI only offers valid choices, but other callers send free text. So an action resolves every id, name and version through the resolver next to it (`projects::resolve`, `ServiceManager::resolve`, `php::resolve_installed`, `db_profiles::resolve`, …) before writing anything. They share the rules in `services::resolve`: exact id first, then name ignoring case; for a version, an exact version, then the one installed version a shorter one names (`8.3` → 8.3.20). Two matches are `AppError::Ambiguous`, never a guess. No match is the thing's own "not found" error, whose `available` field lists the valid choices in the message. Fixed sets of choices are enums (`services::runtime::Runtime`), not strings.
-- **Service output is kept in Rust.** Every line a service writes lands in `ctx.logs` (`services::logs`: one buffer of the last 1,000 lines per source, each line with a global `seq`, its time, stream and level) before it's emitted as `service://log`. The level is worked out there (`logs::classify`), not in the frontend. The Logs page listens first, then loads the backlog (`log_backlog`) and drops lines whose `seq` it already has, so nothing written before the page (or the window) opened is lost. Log files a service writes instead of its output (nginx's and SQL Server LocalDB's `error.log`) are sources too, read from disk on demand: `logs::sources` is the one list of logs there is to read.
-- **Rejected alternatives:** passing `&AppHandle` everywhere (tests would need `tauri::test`'s mock runtime and every function generic over `Runtime`); one parameter per piece of state (long argument lists that change with every new need); a `Ctx` of references (can't cross threads).
+```
+Vue ──invoke──▶ command (thin) ───┐
+(v3.9) MCP ───▶ tool (thin) ──────┼──▶ services::<action>(ctx, …, actor)
+supervisor / startup ─────────────┘     ├─ resolver (input validation)
+                                        ├─ ops_lock (resource keys)
+                                        ├─ the steps, and their rollback
+                                        └─ activity + telemetry + progress
+```
+
+v3.8 (`docs/v3/rezure-app-v3.8-phases-tasks.md`) moved every action there. Before it, part of the logic lived in commands, so only the UI could run it correctly.
+
+### The rules
+
+1. **A command is a door, not a brain.** It takes the frontend's arguments, calls **one** action function and returns its result. It doesn't save settings, order starts and stops, merge SQLite data or record telemetry. A command whose body is already one call to a read function (`open_project_folder`, `list_php_catalog`) stays as it is.
+2. **`services/` never depends on `commands/`.** Neither does anything else: `lib.rs` names commands only to register them.
+3. **An action function takes a `Ctx` and an `Actor`** (who asked) and records what it did itself.
+4. **A read function has no side effects.** When a UI flow needs a sync first, the combined function says so in its name: `projects::refresh_and_list`, `dev_servers::refresh_and_list`.
+5. **What the user sees doesn't depend** on where an action was started from.
+6. **An action function validates all its input.** It never relies on a dropdown: every project id, version, profile and name is matched against what exists, and a miss lists the valid choices.
+7. **Shared resources change only under `ops_lock`.** Don't rely on the main thread as a queue: a command may go from sync to `async` only once everything it touches is behind a key.
+8. **Keys are taken once, at the action function's edge, for everything it needs.** Helpers inside assume they're held and never take them again: the lock isn't reentrant.
+
+`src-tauri/src/architecture.rs` checks what a test can on every `cargo test --lib`. It reads the crate's shipping source and fails with each offending `file:line` if anything outside `commands/` names `commands` (rule 2), if a command names `ServiceManager`/`SettingsState`/`DbState` or records telemetry (rule 1), or if a lock is unwrapped outside tests (§2). The rest is the PR checklist in [`CONTRIBUTING.md`](../../CONTRIBUTING.md#-commands-and-action-functions).
+
+### The action context (`Ctx`)
+
+An action function takes a `services::ctx::Ctx` instead of Tauri's `State`/`AppHandle`. A command gets one from `Ctx::from_app(&app)?`, a test from `Ctx::for_test(services)`.
+
+- **Handles, not references.** `ServiceManager`, `SettingsState` and `DbState` each wrap an `Arc`, so a clone shares the state Tauri manages. That makes `Ctx` cheap to clone and `Send + 'static`: it moves into `spawn_blocking` or a long-lived task, which a `Ctx` of references can't. Beside them it holds the activity stream, the resource locks, the log buffers and the seams below.
+- **No Tauri runtime in tests.** Events for the frontend and telemetry go through an `EventSink` trait object. In the app it's the `AppHandle`; `Ctx::for_test` installs a recording sink, default settings in memory and an in-memory migrated SQLite, so an action runs in a plain `#[test]` and the test inspects what it sent.
+- **The database may be missing.** Rezure keeps running when `db::init` fails at startup, so `Ctx` holds `Option<DbState>` and `ctx.db()` returns an error saying so. Only what needs the database fails. `Ctx::from_app` itself only fails (`AppError::NotReady`) while `setup()` is still registering state.
+- **The outside world behind a seam where tests need it.** Project actions scan folders, write nginx vhosts, reload nginx and send folders to the Recycle Bin through `ctx.hosting` (`projects::Hosting`: `Nginx` in the app, `FakeHosting` in tests); Start with Windows goes through `ctx.autostart`. A seam only one flow needs stays local to it instead of joining `Ctx`: `runtime::RuntimeSystem` for version switches, `db_profiles::ProfileSystem` for profile switches.
+- **Machine-dependent telemetry stays in the app.** `telemetry::Payload::StackOf` leaves building the stack payload to the sink, because building it reads installed runtimes and can write the database-profiles file. A test sink keeps the request as it is.
+
+### Who asked: `Actor` and the activity stream
+
+- `services::activity::Actor` is `Ui`, `Supervisor`, `Startup` or `Mcp { client }`. It decides how a busy resource is waited for (below), whether telemetry is recorded (only for `Ui`, as `docs/telemetry-contract.md` promises), and which fields a settings patch may touch (`settings::protected_from`).
+- `ctx.record_activity(Change::new(actor, domain, action, target))` adds an entry to `ctx.activity`, an in-memory stream of the last 500 changes, and emits it to the frontend as `activity://new`. `lifecycle::record(ctx, actor, domain, action, target, &result)` does the same from a `Result`, as `Done` or `Failed { message }`. A refusal with `ServiceBusy` isn't recorded, because nothing changed.
+- The `Domain` (`Services`, `Php`, `Projects`, `Databases`, …) says which part of the UI shows the change. Read the stream back with `after(seq)` (an exact cursor, what v3.9's MCP `changes` uses) or `since(ms)`.
+- Don't put secrets or file contents in an entry: a password change is recorded without the password, a settings change with field names but not values, and an import without its file.
+
+### Resource locks (`ops_lock`)
+
+Sync Tauri commands run on the main thread, one at a time, and until v3.8 that accident was all that kept two changes to the vhost files, the PATH junctions or a service's lifecycle apart. An action now takes the keys it needs from `ctx.ops` (`services::ops_lock`) **all together**, in one `acquire`, and holds them until it returns. Taking all or nothing under one mutex is what rules out deadlock: no action ever holds one key while waiting for another.
+
+| Key | Guards |
+|---|---|
+| `service:<id>` | One service's lifecycle: start, stop, restart, force stop, and LocalDB's recreate/switch |
+| `vhosts` | The vhost files, reconciling the PHP pool and dev servers, nginx's reload (`projects::sync`) |
+| `hosts` | The `hosts` file |
+| `php_path` | The `current\php`, `current\node` and `current\composer` junctions, and the user PATH |
+| `runtime:<php\|node\|postgres\|composer>` | Switching the active version |
+| `install:<package>@<version>` | Installing or removing one version (also `install:php-ext-<id>@<php>` and `install:dependencies@<project>`) |
+| `project:<id>` | One project: create, link, delete, pins, framework, dev server settings |
+| `db_profile` | The database profiles, and which one is active |
+| `config:<name>` | A JSON config file: `config:connections`, `config:links`, `config:dev_servers` |
+| `localdb` | The LocalDB instance |
+
+What happens when a key is busy depends on who asks:
+
+| Actor | Lifecycle, switches, profiles, connections, the PATH toggle (`lifecycle::mode_for`) | Projects, `vhosts`, `hosts`, re-pointing a link after an install | Installs |
+|---|---|---|---|
+| `Ui`, `Startup` | wait, up to 16 minutes (longer than a database's 15-minute ready check) | wait, 60 s | fail at once |
+| `Supervisor`, `Mcp` | fail at once | wait, 60 s | fail at once |
+
+Failing means `AppError::ServiceBusy { resource, operation, by, since }`, which names the holder ("being restarted by the supervisor"). `ops.holder(key)` says the same to anyone who asks: the Services page shows it on a row while someone other than the user holds it. Two exceptions are deliberate: quitting (`ServiceManager::stop_all`) takes no keys, so a hung start can't hold up exit, and the PHP pool and dev server reconcile inside `projects::sync` stops services it has already removed from the registry.
+
+### Long operations: `Progress` and cancelling
+
+`ctx.progress(actor)` (`services::progress`) gives an install or export an `operationId`, its actor and a `CancelToken`. `progress.emit(event, payload)` sends the frontend's existing progress events with those two fields added, and `progress.step(…)` keeps the latest step for a caller that asks rather than listens (v3.9's MCP jobs). The operation checks its token between steps (download chunks, zip entries) and stops with `AppError::Cancelled`, leaving no half-done files. Wrap an install in `installs::run`, which takes its key, makes its `Progress` and records it.
+
+### Input: resolved, not trusted
+
+An action resolves every id, name and version through the resolver next to it (`projects::resolve`, `ServiceManager::resolve`, `php::resolve_installed`, `db_profiles::resolve`, `connections::resolve`, `logs::resolve_source`, …) before it writes anything. They share the rules in `services::resolve`: exact id first, then id or name ignoring case; for a version, an exact version, then the one installed version a shorter one names (`8.3` → 8.3.20, never 8.30.1). Two matches are `AppError::Ambiguous`, never a guess. No match is the thing's own "not found" error, whose `available` field lists the valid choices in the message. Fixed sets of choices are enums (`services::runtime::Runtime`), not strings. Free-form names that become identifiers are checked against an allowlist (`scaffold::validate_name`, `database::validate_identifier`).
+
+### Service output is kept in Rust
+
+Every line a service writes lands in `ctx.logs` (`services::logs`: one buffer of the last 1,000 lines per source, each line with a global `seq`, its time, stream and level) before it's emitted as `service://log`. The level is worked out there (`logs::classify`), not in the frontend. The Logs page listens first, then loads the backlog (`log_backlog`) and drops lines whose `seq` it already has, so nothing written before the page (or the window) opened is lost. Log files a service writes instead of its output (nginx's and SQL Server LocalDB's `error.log`) are sources too, read from disk on demand: `logs::sources` is the one list of logs there is to read.
+
+### Keeping the UI in step
+
+A store refetches after its own calls, but a change from someone else (the supervisor, startup, MCP) used to show only after the page was reopened. `src/composables/useActivity.ts`, set up once in `App.vue` before the first fetch, listens to `activity://new` and refetches the stores for each entry's domain, for entries whose actor isn't `ui`. Entries are batched: the first opens a 300 ms window, and each refetch runs once per window however many domains asked for it. The batching lives in `activitySync.ts`, free of Vue, Pinia and Tauri, and is tested with `npm run test:unit`. `service://changed` goes through the same path, since it's what tells the Services page that someone else has taken a service (the activity entry only arrives once the action is done).
+
+So an action that changes something a page shows must record an activity entry in the right domain, and a new domain needs its stores added to `useActivity`.
+
+### Rejected alternatives
+
+- **`&AppHandle` everywhere:** tests would need `tauri::test`'s mock runtime, and every function would be generic over `Runtime`.
+- **One parameter per piece of state:** long argument lists that change with every new need.
+- **A `Ctx` of references:** it can't cross threads.
+- **Ordering keys to avoid deadlock:** taking them all at once is simpler, and makes the order irrelevant.
 
 ---
 
@@ -132,12 +214,15 @@ Two different things are called "database" in this codebase, and they are unrela
 - Logic that doesn't depend on OS interaction (e.g. config parsing, port conflict detection) is kept separate from logic that does (e.g. actually spawning a process), so the former can be easily unit tested.
 - OS-dependent logic is covered by integration tests or documented manual test steps where automated testing isn't practical.
 - `cargo test` is set up from the start, even with minimal coverage, to establish the habit for future contributors.
+- An action function is tested through `Ctx::for_test` (§3b): no Tauri runtime, and the test reads back the events, activity entries and telemetry it recorded. Where an action would touch the machine (PATH, vhost files, real datadirs), it goes through a seam a test replaces.
+- `cargo test --lib` also runs `src-tauri/src/architecture.rs`, which checks the layering rules against the source itself, and the snapshots in `src-tauri/snapshots/` (the command list, `list_projects`, `AGENTS.md`). Regenerate a snapshot after an intended change with `REZURE_UPDATE_SNAPSHOTS=1 cargo test --lib` and review the diff.
+- Frontend logic free of Vue, Pinia and Tauri (`src/composables/activitySync.ts`) is tested with `npm run test:unit` (`node --test`, no extra dependencies).
 
 ---
 
 ## 8. Continuous Integration
 
-- GitHub Actions runs `cargo fmt --check`, `cargo clippy`, and `npm run lint` on every pull request, keeping code quality consistent without requiring manual review for style issues.
+- The plan is for GitHub Actions to run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --lib` and `npm run lint` on every pull request. The repository has no workflow yet, so until it does, run them locally before opening a PR. `cargo test --lib` includes the architecture rules (§3b).
 
 ---
 
@@ -148,5 +233,6 @@ If you're picking up early-stage work, the foundation that matters most — and 
 1. Process management (§1)
 2. Error handling (§2)
 3. Config & state management (§3)
+4. Commands, services and action functions (§3b): read it before adding or moving an action
 
 Getting these right early is what keeps the codebase maintainable as more services and features are added.

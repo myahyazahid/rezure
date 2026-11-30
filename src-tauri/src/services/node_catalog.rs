@@ -170,7 +170,7 @@ fn mark_installed(releases: &mut [NodeRelease]) {
 /// response is reused for the life of the process.
 pub async fn list(refresh: bool) -> Result<Vec<NodeRelease>, AppError> {
     if !refresh {
-        if let Some(cached) = cache().lock().unwrap().clone() {
+        if let Some(cached) = crate::utils::sync::lock(cache()).clone() {
             let mut cached = cached;
             mark_installed(&mut cached);
             return Ok(cached);
@@ -187,7 +187,7 @@ pub async fn list(refresh: bool) -> Result<Vec<NodeRelease>, AppError> {
         .map_err(|e| AppError::Download(format!("{INDEX_URL}: {e}")))?;
 
     let releases = parse(&body)?;
-    *cache().lock().unwrap() = Some(releases.clone());
+    *crate::utils::sync::lock(cache()) = Some(releases.clone());
 
     let mut releases = releases;
     mark_installed(&mut releases);
@@ -269,9 +269,11 @@ pub async fn install(progress: &Progress, version: &str) -> Result<(), AppError>
 }
 
 /// Installs Node.js `version` — see [`install`] — holding its install key,
-/// then points the global `node` link at the active version when it's on:
-/// the first install is what gives it anything to point at.
+/// then, holding `php_path` once that's released, points the global `node`
+/// link at the active version when it's on: the first install is what gives
+/// it anything to point at.
 pub async fn install_version(ctx: &Ctx, version: &str, actor: Actor) -> Result<(), AppError> {
+    let relink_actor = actor.clone();
     installs::run(
         ctx,
         "node",
@@ -282,7 +284,10 @@ pub async fn install_version(ctx: &Ctx, version: &str, actor: Actor) -> Result<(
     )
     .await?;
     // Reads the registry and may create a junction, both through PowerShell.
-    let _ = tokio::task::spawn_blocking(|| php_path::refresh_tool_link(Tool::Node)).await;
+    let ctx = ctx.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || php_path::relink_tool(&ctx, Tool::Node, relink_actor))
+            .await;
     Ok(())
 }
 

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use tauri::AppHandle;
 
-use crate::commands::ui_progress;
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::services::database::{self, DatabaseInfo, ServerInfo};
 use crate::services::db_clients::{self, DbClientInfo};
 use crate::utils::error::AppError;
@@ -38,15 +39,21 @@ pub async fn list_collations() -> Result<Vec<String>, AppError> {
 }
 
 #[tauri::command]
-pub async fn create_database(name: String, collation: String) -> Result<(), AppError> {
-    tokio::task::spawn_blocking(move || database::create_database(&name, &collation))
+pub async fn create_database(
+    name: String,
+    collation: String,
+    app: AppHandle,
+) -> Result<(), AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || database::create(&ctx, &name, &collation, Actor::Ui))
         .await
         .map_err(joined)?
 }
 
 #[tauri::command]
-pub async fn drop_database(name: String) -> Result<(), AppError> {
-    tokio::task::spawn_blocking(move || database::drop_database(&name))
+pub async fn drop_database(name: String, app: AppHandle) -> Result<(), AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || database::delete(&ctx, &name, Actor::Ui))
         .await
         .map_err(joined)?
 }
@@ -58,8 +65,8 @@ pub async fn drop_database(name: String) -> Result<(), AppError> {
 /// see `database::watch_export`.
 #[tauri::command]
 pub async fn export_database(app: AppHandle, name: String) -> Result<String, AppError> {
-    let progress = ui_progress(&app)?;
-    let dump = tokio::task::spawn_blocking(move || database::export_database(&progress, &name))
+    let ctx = Ctx::from_app(&app)?;
+    let dump = tokio::task::spawn_blocking(move || database::export(&ctx, &name, Actor::Ui))
         .await
         .map_err(joined)??;
     Ok(dump.display().to_string())
@@ -74,10 +81,13 @@ pub fn cancel_export(name: String) -> bool {
 }
 
 #[tauri::command]
-pub async fn import_sql(name: String, file: String) -> Result<(), AppError> {
-    tokio::task::spawn_blocking(move || database::import_sql(&name, &PathBuf::from(file)))
-        .await
-        .map_err(joined)?
+pub async fn import_sql(name: String, file: String, app: AppHandle) -> Result<(), AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || {
+        database::import(&ctx, &name, &PathBuf::from(file), Actor::Ui)
+    })
+    .await
+    .map_err(joined)?
 }
 
 /// Reveals the exports folder in Explorer.

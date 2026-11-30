@@ -583,8 +583,8 @@ database lalu batal) belum dilakukan.
       Semua tempat lama yang membuat error ini sekarang ikut mengisi `available`. Sekalian,
       `php_catalog::find` kini memakai `CatalogVersionNotFound` ("no PHP version X in the
       catalog"), bukan "not installed".
-- [ ] Fungsi aksi yang dibuat di TahapFND-07 sampai 11 wajib memanggil resolver sebelum menulis
-      apa pun. *(Berlaku di tahap-tahap itu. Sudah dimulai di sini:
+- [x] Fungsi aksi yang dibuat di TahapFND-07 sampai 11 wajib memanggil resolver sebelum menulis
+      apa pun (dicek ulang di TahapFND-14). *(Berlaku di tahap-tahap itu. Sudah dimulai di sini:
       `set_project_php_version`/`set_project_node_version` memanggil `projects::resolve_pin`,
       yang mengecek project dan versi, lalu menyimpan id project dan versi lengkap.)*
 - [x] Unit test per resolver: cocok, tidak cocok (pesan menyebut pilihan), dan ambigu. Ada di
@@ -815,17 +815,19 @@ dilakukan.
 
 ## TahapFND-11 — Domain: dev server, settings, install, dan lain-lain
 
-- [ ] Dev server: `start_and_wait`, `dev_spec`, `stop_all`, `install_dependencies` (dengan
+- [x] Dev server: `start_and_wait`, `dev_spec`, `stop_all`, `install_dependencies` (dengan
       `Progress`), dan `set_config` (kunci `config:dev_servers`) pindah ke `services::dev_servers`.
       *(`start_and_wait` sudah pindah di TahapFND-08, dan start/stop/stop all sudah lewat
       `lifecycle`.)*
-- [ ] `services::settings::update(ctx, patch, actor)`: simpan dan efek sampingnya, ditambah penanda
+- [x] `services::settings::update(ctx, patch, actor)`: simpan dan efek sampingnya, ditambah penanda
       field yang tidak boleh diubah oleh `Actor` tertentu. Dipakai v3.9 untuk `mcp_access` dan
       pengaturan telemetry.
-- [ ] `php::diagnose_project`, `binaries::install` (sisa yang belum di TahapFND-09), `share`
+- [x] `php::diagnose_project`, `binaries::install` (sisa yang belum di TahapFND-09), `share`
       (start/stop share), `hosts::sync` (kunci `hosts`; *sudah di TahapFND-08*), dan `support::submit_ticket` pindah ke
       service.
-- [ ] Command lain yang ternyata berisi logika, kalau ditemukan saat mengerjakan tahap ini.
+- [x] Command lain yang ternyata berisi logika, kalau ditemukan saat mengerjakan tahap ini.
+
+*(Rencana di atas dicentang berdasarkan bagian "Hasil" di bawah.)*
 
 **Hasil:**
 - [x] Dev server: semua aksi dialog pindah ke `services::dev_servers`: `refresh_and_list`,
@@ -982,43 +984,141 @@ di UI tanpa membuka ulang halaman. ✅ Bagian kode dan test selesai 2026-12-01. 
 
 ## TahapFND-14 — Penegakan dan pembersihan
 
-- [ ] Cek otomatis (test atau skrip di CI): tidak ada `use crate::commands` di luar `commands/` dan
-      `lib.rs` (registrasi handler).
-- [ ] Sisa `lock().unwrap()` di kode non-test diganti helper TahapFND-01.
-- [ ] Setiap command yang disentuh tahap 07–11 dicek terhadap aturan target 1, 3, 6, 7, dan 8.
-- [ ] Daftar command dibandingkan dengan snapshot TahapFND-01. Tidak ada command yang hilang atau
-      berubah signature-nya tanpa perubahan yang disengaja di frontend.
-- [ ] `docs/telemetry-contract.md`: tambahkan `ServiceBusy` dan variant error baru dari TahapFND-06
-      ke daftar jenis error yang bisa terkirim.
+- [x] Cek otomatis: `src-tauri/src/architecture.rs`, test biasa yang ikut jalan di setiap
+      `cargo test --lib`. Test ini membaca source crate sendiri. Komentar, isi string/char literal,
+      item `#[cfg(test)]`, dan file yang `mod`-nya `#[cfg(test)]` dibuang dulu, jadi yang dicek
+      hanya kode yang ikut rilis. Lexer kecilnya tanpa dependensi baru. Ada tiga aturan:
+      - `nothing_outside_commands_reaches_into_them`: identifier `commands` tidak muncul di luar
+        `commands/`, kecuali di `lib.rs` untuk `mod commands;` dan daftar `generate_handler![…]`.
+        Jadi bukan cuma `use crate::commands`, tapi juga path `crate::commands::x` di tengah kode.
+      - `no_lock_unwrap_outside_tests`: tidak ada `.lock()`/`.read()`/`.write()` yang diikuti
+        `.unwrap()`/`.expect(`, termasuk yang dipecah ke beberapa baris.
+      - `commands_are_doors` (tambahan, untuk aturan target 1): command tidak menyebut
+        `ServiceManager`, `SettingsState`, atau `DbState` (state diambil lewat `Ctx`), dan tidak
+        memanggil telemetry.
 
-**Selesai bila:** cek otomatis berjalan di CI dan lolos.
+      Ditambah 8 test untuk scanner-nya sendiri (literal, raw string, komentar nested, lifetime vs
+      char, item test, `lib.rs`). Setiap aturan juga sudah dicoba dengan pelanggaran yang
+      disisipkan sementara, dan ketiganya gagal dengan menyebut `file:baris` yang benar.
+      **Repo ini belum punya CI** (tidak ada `.github/workflows`), jadi untuk sekarang "berjalan
+      di CI" berarti berjalan di `cargo test --lib`, yang sudah jadi syarat setiap tahap dan
+      TahapFND-16.
+- [x] Sisa `lock().unwrap()` di kode non-test diganti helper TahapFND-01: 21 tempat, yaitu 6 di
+      `lib.rs` (tray, heartbeat, telemetry saat keluar dan saat start) dan 15 cache/cell versi
+      aktif dan katalog di `composer`, `composer_catalog`, `db_profiles`, `mariadb_catalog`,
+      `node`, `node_catalog`, `php`, dan `php_catalog`. Sisanya hanya di test, dan sekarang dijaga
+      oleh test di atas.
+- [x] Command dicek terhadap aturan target 1, 3, 6, 7, dan 8. Bukan hanya yang disentuh tahap
+      07–11, tapi semua 142 command, beserta semua tempat yang mengambil kunci:
+      - **Aturan 1:** semua command satu panggilan. Yang terpanjang tetap `add_db_profile`
+        (mapping form). `stop_services_for_update` sekarang lewat `ctx.services`, bukan
+        `app.state::<ServiceManager>()`. `commands::ui_progress` dihapus karena tidak ada lagi
+        yang memakainya.
+      - **Aturan 3 dan 6:** fungsi aksi 07–11 menerima `Ctx` + `Actor`, memakai resolver, dan
+        mencatat aktivitas. Fungsi baca (`list`, `statuses`, `check_project`, buka folder,
+        terminal, atau editor) memang tidak mencatat apa-apa.
+      - **Aturan 7:** tidak ada command yang berubah dari sync ke async sejak snapshot
+        TahapFND-01 (dibandingkan per command). **Temuan:** resource `php_path` dikunci
+        `runtime::switch_active`, tapi ada tiga jalur yang mengubahnya tanpa kunci:
+        `enable_php_path`/`disable_php_path` (async sejak v3.7), dan sambung ulang link `node`/
+        `composer` setelah install. Diperbaiki dengan `php_path::set_enabled(ctx, on, actor)`
+        (kunci `php_path`, aktivitas `Php` `enable_path`/`disable_path`) dan
+        `php_path::relink_tool(ctx, tool, actor)` (kunci `php_path` setelah kunci install
+        dilepas, mode wait 60 detik). Test: `php_path::tests::the_toggle_is_refused_while_a_switch_holds_the_links`.
+      - **Aturan 8:** ke-12 tempat yang mengambil kunci di `services/` sudah dibaca satu per
+        satu. Tidak ada yang mengambil kunci kedua sambil memegang kunci pertama: `configure`,
+        `install_dependencies`, `create`, `add_profile`/`remove_profile`, dan installs melepas
+        kunci sebelum langkah susulan (`refresh_and_list`, `sync`, relink), sedangkan
+        `hosts::sync` menjalankan `projects::sync` dulu baru mengambil `hosts`. Fungsi yang sudah
+        memegang `vhosts` memakai `sync_locked`.
+      - **Halaman Databases** (catatan TahapFND-11): `create_database`, `drop_database`,
+        `export_database`, dan `import_sql` sekarang lewat `database::{create, delete, export,
+        import}(ctx, …, actor)`, dicatat di `Databases` (tanpa path file import), sehingga
+        halaman Databases yang terbuka ikut ter-refresh kalau pelakunya bukan UI. Tidak pakai kunci
+        `ops_lock`, karena server database sudah memisahkan statement dan tidak ada file milik
+        Rezure yang disentuh. Validasi nama tetap di `validate_identifier`. Test:
+        `database::tests::database_actions_refuse_a_bad_name_and_record_it`.
+- [x] Daftar command dibandingkan dengan snapshot TahapFND-01 (`git show c1eba21:…/commands.txt`).
+      Jumlahnya 139 → 142, dengan tiga command baru yang semuanya dipakai frontend: `log_backlog`
+      (TahapFND-12), `open_project_editor`, dan `list_code_editors` (shortcut VS Code). Tidak ada
+      yang hilang atau berganti nama, dan semua argumen yang dikirim frontend tetap sama. Yang
+      berubah:
+      - parameter yang di-inject Tauri (`State<…>` → `app: AppHandle`), tidak terlihat oleh
+        frontend;
+      - tujuh command yang dulu tidak bisa gagal sekarang mengembalikan `Result`
+        (`list_services`, `list_managed_services`, `get_settings`, `list_dev_servers`,
+        `dev_server_statuses`, `use_local_db_profile`, `stop_sharing`). Gagalnya hanya mungkin
+        dengan `NotReady` selagi `setup()` berjalan, dan semua pemanggilnya di store sudah lewat
+        `try`/`await` yang menangani error;
+      - `list_services` mengembalikan `ListedService` (`ServiceInfo` di-flatten + `busy`),
+        sehingga field lama tetap ada di tempat yang sama.
+
+      Semua `invoke()` di `src/` cocok dengan command yang terdaftar, dan semua command yang
+      terdaftar ada. Satu command terdaftar tidak pernah dipanggil frontend, yaitu
+      `active_db_profile`, dan itu sudah begitu sejak sebelum v3.8. Snapshot dibuat ulang untuk
+      lima signature yang berubah di tahap ini (`app: AppHandle` di `create_database`,
+      `drop_database`, `import_sql`, `enable_php_path`, dan `disable_php_path`).
+- [x] `docs/telemetry-contract.md`: tabel "Error kinds added in 3.8.0". Dari variant baru, hanya
+      `ServiceBusy` yang bisa terkirim sebagai `error.report` (start/stop/restart dari halaman
+      Services atau recreate/switch LocalDB yang menunggu 16 menit). `ServiceNotFound`/
+      `Ambiguous`/`InvalidChoice` tidak terkirim, karena di-resolve sebelum aksi dimulai.
+      Rujukan basi `commands::dev_servers` di dokumen itu juga diperbaiki.
+
+**Tersisa untuk v3.9** (bukan pelanggaran aturan v3.8, tapi akan jadi tool MCP dan belum punya
+fungsi aksi. Ini sesuai langkah v3.9 "kalau ada tool yang belum punya fungsi aksi, buat dulu"):
+- `set_bundled_php_extension` (`php_ext_toggle::set_enabled`) belum menerima `Ctx`/`Actor` dan
+  belum mencatat aktivitas. Dipakai tool `set_php_extension`.
+- `install_composer` (`scaffold::install_composer`): install Composer terbaru tanpa kunci install
+  dan tanpa aktivitas, dan relink-nya tanpa kunci `php_path`. Jalur yang sama dipanggil dari
+  `projects::create`, yang memegang `project:<nama>`, jadi kalau `php_path` diambil di sana,
+  aturan 8 dilanggar. Perlu dipisah dulu (pastikan Composer ada sebelum kunci project diambil).
+
+**Selesai bila:** cek otomatis berjalan di CI dan lolos. ✅ Selesai 2026-12-01: cek berjalan di
+`cargo test --lib` dan lolos. CI-nya sendiri belum ada di repo (lihat di atas).
 
 ## TahapFND-15 — Dokumentasi
 
-- [ ] `docs/architecture.md`: bagian "Command, service, dan fungsi aksi". Isinya aturan target,
-      `Ctx`, `Actor`, `activity`, `ops_lock` beserta tabel kunci resource, `Progress`, buffer log,
-      sinkron UI, dan diagram:
+- [x] `docs/architecture.md` (file-nya `docs/v1/architecture.md`): bagian "3. Config & State
+      Management" diperbarui, dan "3b. Action Context (`Ctx`)" diganti menjadi **"3b. Commands,
+      services and action functions"**. Isinya: diagram pintu masuk → fungsi aksi, 8 aturan target
+      beserta apa yang dicek `architecture.rs`, `Ctx` (handle, `for_test`, `db` opsional, seam
+      `hosting`/`autostart` dan seam lokal), `Actor` + aliran aktivitas (termasuk "jangan simpan
+      password, nilai settings, atau isi file"), `ops_lock` dengan tabel kunci resource (sesuai kode,
+      termasuk `config:links`, `install:php-ext-…`, `install:dependencies@…`) dan tabel mode per
+      `Actor`, dua pengecualian yang disengaja (`stop_all` saat keluar, sinkron PHP pool/dev
+      server), `Progress`, resolver, buffer log, sinkron UI, dan alternatif yang ditolak.
+      Sekalian diperbarui: §2 (helper `utils::sync::lock`), §7 (test lewat `Ctx::for_test`,
+      `architecture.rs`, snapshot, `npm run test:unit`), §8 (sebelumnya menyebut GitHub Actions
+      sudah berjalan, padahal repo belum punya workflow; sekarang ditulis sebagai rencana, dan
+      diminta dijalankan lokal), dan daftar prioritas kontributor (§3b).
+- [x] `CONTRIBUTING.md`: bagian baru "🧱 Commands and Action Functions" berisi checklist review
+      PR, 11 butir: command satu panggilan, tidak ada yang memakai `commands/`, `ctx` + `actor` +
+      aktivitas, fungsi baca tanpa efek samping, input di-resolve, resource bersama di bawah kunci,
+      kunci diambil sekali dan tidak pernah sambil memegang kunci lain, **aturan 7** (sync →
+      async hanya kalau semuanya sudah dikunci), refetch di `useActivity`, test lewat
+      `Ctx::for_test`, dan snapshot daftar command. Langkah PR dan bagian Testing ikut menyebut
+      `cargo test --lib` dan `npm run test:unit`, dan konvensi Rust menyebut `utils::sync::lock`.
+- [x] `CLAUDE.md` (file-nya `claude.md`): tambahan di "Rule of thumb" (fungsi aksi menerima `Ctx`
+      dan `Actor`, memvalidasi input sendiri, mengubah resource bersama hanya di bawah `ops_lock`,
+      `services/` tidak memanggil `commands/`), plus rujukan ke `architecture.rs`, §3b, dan
+      checklist. Link ke `docs/architecture.md`, yang tidak ada, dibetulkan menjadi
+      `docs/v1/architecture.md`.
 
-      ```
-      Vue ──invoke──▶ command (tipis) ──┐
-      (v3.9) MCP ───▶ tool (tipis) ─────┼──▶ services::<aksi>(ctx, …, actor)
-      supervisor / startup ─────────────┘     ├─ resolver (validasi input)
-                                              ├─ ops_lock (kunci resource)
-                                              ├─ langkah-langkah + rollback
-                                              └─ activity + telemetry + progress
-      ```
-- [ ] `CONTRIBUTING.md`: aturan target sebagai checklist review PR, termasuk aturan 7 (jangan
-      mengubah command sync menjadi async tanpa kunci resource).
-- [ ] `CLAUDE.md`: tambahan singkat di "Rule of thumb": fungsi aksi menerima `Ctx` dan `Actor`,
-      memvalidasi input sendiri, mengubah resource bersama hanya di bawah `ops_lock`, dan
-      `services/` tidak pernah memanggil `commands/`.
+**Belum dibetulkan (di luar cakupan):** `CONTRIBUTING.md` dan `claude.md` masih mengarah ke
+`docs/setup-dev.md` dan `docs/roadmap.md`, padahal keduanya ada di `docs/v1/`. `architecture.md` §4
+masih menyebut crate `tracing`, padahal yang dipakai crate `log`.
 
 ## TahapFND-16 — Regresi dan rilis
 
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets`: bersih.
-- [ ] `cargo test --lib`: lolos, termasuk semua test baru.
-- [ ] `npm run lint`, `vue-tsc --build`, `vite build`, `npm run test:unit`: lolos.
-- [ ] Cek otomatis TahapFND-14: lolos.
+- [x] Versi dinaikkan ke **3.8.0** di `package.json`, `package-lock.json` (root dan
+      `packages[""]`), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (entri `rezureapp`), dan
+      `src-tauri/tauri.conf.json`. Tidak ada `3.7.0` milik Rezure yang tersisa di luar `docs/`.
+- [x] `cargo fmt --check`, `cargo clippy --all-targets`: bersih (2026-12-01).
+- [x] `cargo test --lib`: 832 lolos, 67 di-ignore (butuh Node, PostgreSQL sungguhan, dan
+      sejenisnya, sama seperti sebelumnya).
+- [x] `npm run lint` (tidak ada file yang diubah `--fix`), `vue-tsc --build`, `vite build`, dan
+      `npm run test:unit` (9 lolos): lolos.
+- [x] Cek otomatis TahapFND-14 (`architecture::*`, 11 test): lolos.
 - [ ] Tes regresi manual di app (`npm run tauri dev`). Semua perilaku harus sama seperti v3.7,
       kecuali perbaikan yang disebut di bagian atas dokumen:
   - [ ] Services: start, stop, restart, force stop. Klik cepat berulang tidak menyalakan dua
@@ -1086,9 +1186,9 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapFND-11 | Selesai (2026-11-30), cek manual di app belum | Aksi dev server, `settings::update` dengan `protected_from` (MCP tidak bisa mengubah `shareUsageData`) dan seam `ctx.autostart`, `doctor::check_project`, `share`, `support::submit`, role PostgreSQL, dan perintah buka folder/link pindah ke service. Odoo memakai `lifecycle::start_unreported`/`stop_unreported`. Semua command di tabel temuan A tipis (terpanjang 11 baris, mapping form). `cargo test --lib`: 796 lolos, 66 di-ignore. Clippy dan vue-tsc bersih |
 | TahapFND-12 | Selesai (2026-11-30), cek manual di app belum | `services::logs` (buffer 1.000 baris per sumber, `seq` global, level dihitung di Rust), `ProcessService` menulis ke buffer sebelum sink, tail dev server diganti `after(id, spawn_seq)`, command `log_backlog`, sumber file `nginx/error.log` dan `sqlserver/error.log`, store `logs` memuat backlog lalu lanjut dari event tanpa dobel. Klasifikasi Rust = JS lama di 38 baris contoh. `cargo test --lib`: 811 lolos, 66 di-ignore. Clippy, fmt, lint, vue-tsc, dan vite build bersih |
 | TahapFND-13 | Selesai (2026-12-01), cek manual di app belum | `useActivity` di `App.vue` me-refetch store per domain untuk aktivitas pelaku selain `Ui`, digabung per jendela 300 ms. `service://changed` ikut lewat penjadwal yang sama (masih dibutuhkan untuk teks "oleh supervisor" selama proses berjalan). Test frontend pertama: `npm run test:unit` (`node --test`, tanpa dependensi baru), 9 lolos. Lint, vue-tsc, dan vite build bersih |
-| TahapFND-14 | Belum | |
-| TahapFND-15 | Belum | |
-| TahapFND-16 | Belum | |
+| TahapFND-14 | Selesai (2026-12-01) | `architecture.rs`: tiga aturan (tidak ada `commands` di luar `commands/`, tidak ada `lock().unwrap()` di luar test, command tanpa managed state dan telemetry) di `cargo test --lib`, dengan scanner yang dites sendiri. 21 `lock().unwrap()` diganti. `php_path` toggle dan relink setelah install sekarang terkunci. Aksi halaman Databases lewat `Ctx`/`Actor`/aktivitas. Daftar command dibandingkan baseline: 139 → 142, tidak ada yang hilang. Tabel error 3.8.0 di `telemetry-contract.md`. Repo belum punya CI. `cargo test --lib`: 832 lolos, 67 di-ignore. Clippy dan fmt bersih |
+| TahapFND-15 | Selesai (2026-12-01) | `docs/v1/architecture.md` §3b ditulis ulang (aturan target, `Ctx`, `Actor`/aktivitas, tabel kunci `ops_lock` dan mode per pelaku, `Progress`, resolver, log, sinkron UI, diagram), §2/§3/§7/§8 diperbarui (§8 tidak lagi mengklaim ada CI). `CONTRIBUTING.md`: checklist review PR 11 butir, termasuk aturan 7. `claude.md`: tambahan Rule of thumb, dan link arsitektur dibetulkan |
+| TahapFND-16 | Bagian otomatis selesai (2026-12-01). Tes manual dan rilis belum | Versi 3.8.0 di kelima file. fmt, clippy, `cargo test --lib` (832 lolos, 67 di-ignore), lint, vue-tsc, vite build, dan `npm run test:unit` (9) lolos. Tersisa: tes regresi manual di app (`npm run tauri dev`), lalu `npm run tauri build` dengan kunci signing dan publish, keduanya dikerjakan maintainer |
 
 ## Ditunda
 

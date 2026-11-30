@@ -189,7 +189,7 @@ async fn fetch_all() -> Result<Vec<MariaDbRelease>, AppError> {
 /// reused for the life of the process.
 pub async fn list(refresh: bool) -> Result<Vec<MariaDbRelease>, AppError> {
     if !refresh {
-        if let Some(cached) = cache().lock().unwrap().clone() {
+        if let Some(cached) = crate::utils::sync::lock(cache()).clone() {
             let mut cached = cached;
             mark_installed(&mut cached);
             return Ok(cached);
@@ -197,7 +197,7 @@ pub async fn list(refresh: bool) -> Result<Vec<MariaDbRelease>, AppError> {
     }
 
     let releases = fetch_all().await?;
-    *cache().lock().unwrap() = Some(releases.clone());
+    *crate::utils::sync::lock(cache()) = Some(releases.clone());
 
     let mut releases = releases;
     mark_installed(&mut releases);

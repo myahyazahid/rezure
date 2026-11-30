@@ -40,6 +40,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use super::activity::{Actor, Domain};
+use super::ctx::Ctx;
+use super::lifecycle;
 use super::progress::{self, CancelToken, Progress};
 use serde::Serialize;
 
@@ -883,6 +886,47 @@ pub fn import_sql(name: &str, file: &Path) -> Result<(), AppError> {
     active_client()?.import(name, file)
 }
 
+// ------------------------------------------------------------------ actions
+//
+// The Databases page's changes as action functions, the way every caller
+// shares them (the page, and in v3.9 the MCP server): each validates its
+// input in the function it wraps, and records what it did with who asked
+// under `Domain::Databases`, so a page open elsewhere refreshes its list.
+// No `ops_lock` key: the server itself keeps two statements on one
+// database apart, and nothing here touches a file Rezure owns.
+
+/// Creates database `name` — see [`create_database`].
+pub fn create(ctx: &Ctx, name: &str, collation: &str, actor: Actor) -> Result<(), AppError> {
+    let result = create_database(name, collation);
+    lifecycle::record(ctx, actor, Domain::Databases, "create", name, &result);
+    result
+}
+
+/// Deletes database `name` — see [`drop_database`], which refuses it on a
+/// server Rezure doesn't run.
+pub fn delete(ctx: &Ctx, name: &str, actor: Actor) -> Result<(), AppError> {
+    let result = drop_database(name);
+    lifecycle::record(ctx, actor, Domain::Databases, "drop", name, &result);
+    result
+}
+
+/// Dumps `name` — see [`export_database`] — reporting through a fresh
+/// `Progress` for `actor`, and returns the file written. A cancelled export
+/// is recorded as failed.
+pub fn export(ctx: &Ctx, name: &str, actor: Actor) -> Result<PathBuf, AppError> {
+    let result = export_database(&ctx.progress(actor.clone()), name);
+    lifecycle::record(ctx, actor, Domain::Databases, "export", name, &result);
+    result
+}
+
+/// Loads `file` into `name` — see [`import_sql`]. Recorded without the
+/// file's path.
+pub fn import(ctx: &Ctx, name: &str, file: &Path, actor: Actor) -> Result<(), AppError> {
+    let result = import_sql(name, file);
+    lifecycle::record(ctx, actor, Domain::Databases, "import", name, &result);
+    result
+}
+
 impl DbClient for Conn {
     fn list_databases(&self) -> Result<Vec<DatabaseInfo>, AppError> {
         // Local projects say nothing about the schemas on somebody else's
@@ -1340,6 +1384,31 @@ pub fn open_dumps_dir() -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The action functions validate before any server is asked, and record
+    /// a refusal like any other failure, under `Databases` with who asked.
+    #[test]
+    fn database_actions_refuse_a_bad_name_and_record_it() {
+        use crate::services::activity::Outcome;
+
+        let (ctx, _) = Ctx::for_test(super::super::ServiceManager::new(Vec::new()));
+        let mcp = Actor::Mcp {
+            client: "test".to_string(),
+        };
+
+        let created = create(&ctx, "shop; DROP", "utf8mb4_general_ci", mcp.clone());
+        let deleted = delete(&ctx, "", Actor::Ui);
+        assert!(matches!(created, Err(AppError::InvalidDatabaseName { .. })));
+        assert!(matches!(deleted, Err(AppError::InvalidDatabaseName { .. })));
+
+        let entries = ctx.activity.after(0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].domain, Domain::Databases);
+        assert_eq!(entries[0].action, "create");
+        assert_eq!(entries[0].actor, mcp);
+        assert!(matches!(entries[0].outcome, Outcome::Failed { .. }));
+        assert_eq!(entries[1].action, "drop");
+    }
 
     fn conn_for(tls: TlsMode, client_engine: Engine, remote: Option<Connection>) -> Conn {
         Conn {

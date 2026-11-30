@@ -202,15 +202,17 @@ pub async fn php_path_status() -> Result<PhpPathStatus, AppError> {
 /// The one action in Rezure that changes something outside the app. Besides
 /// this toggle, startup runs it once on its own (see `lib.rs`).
 #[tauri::command]
-pub async fn enable_php_path() -> Result<PhpPathStatus, AppError> {
-    tokio::task::spawn_blocking(php_path::enable)
+pub async fn enable_php_path(app: AppHandle) -> Result<PhpPathStatus, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || php_path::set_enabled(&ctx, true, Actor::Ui))
         .await
         .map_err(joined)?
 }
 
 #[tauri::command]
-pub async fn disable_php_path() -> Result<PhpPathStatus, AppError> {
-    tokio::task::spawn_blocking(php_path::disable)
+pub async fn disable_php_path(app: AppHandle) -> Result<PhpPathStatus, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || php_path::set_enabled(&ctx, false, Actor::Ui))
         .await
         .map_err(joined)?
 }

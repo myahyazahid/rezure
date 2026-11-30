@@ -11,7 +11,7 @@ This file provides guidance to Claude (and other AI coding agents) when working 
 The project is designed to be **sustainable and community-maintained** — clean code, clear documentation, and consistent architecture matter more here than moving fast and breaking conventions.
 
 Read these before making non-trivial changes:
-- [`docs/architecture.md`](docs/architecture.md) — technical foundation & design decisions
+- [`docs/v1/architecture.md`](docs/v1/architecture.md) — technical foundation & design decisions
 - [`docs/roadmap.md`](docs/roadmap.md) — what's in scope for the current version vs future versions
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — coding conventions & PR process
 
@@ -56,6 +56,14 @@ rezure/
 
 **Rule of thumb:** `commands/` should stay thin (just glue between frontend and logic). Real logic belongs in `services/`. Don't put business logic in Vue components — components call commands and render results.
 
+Since v3.8 a command is one call to an **action function** in `services/`, shared by the UI, startup, the supervisor and (v3.9) MCP. An action function:
+- takes `ctx: &Ctx` and `actor: Actor`, and records what it changed (`ctx.record_activity` / `lifecycle::record`);
+- validates its own input through the resolvers (`projects::resolve`, `ServiceManager::resolve`, …), never trusting a UI dropdown;
+- changes shared resources (vhosts, `hosts`, PATH junctions, a service's lifecycle, config files) only under `ops_lock`, taking every key once at its edge (the lock isn't reentrant);
+- lives in `services/`, which never calls `commands/`.
+
+`cargo test --lib` enforces part of this (`src-tauri/src/architecture.rs`). The full rules and the key table are in [`docs/v1/architecture.md` §3b](docs/v1/architecture.md#3b-commands-services-and-action-functions), and the review checklist is in `CONTRIBUTING.md`.
+
 ---
 
 ## Architectural Principles (non-negotiable)
@@ -70,7 +78,7 @@ These decisions were made deliberately — don't work around them without discus
 6. **Structured logging via `tracing`**, not `println!`/`console.log` for anything beyond quick local debugging.
 7. **Schema changes go through migrations** (`sqlx migrate`/`refinery`), never hand-edited on a live schema.
 
-See [`docs/architecture.md`](docs/architecture.md) for the reasoning behind each.
+See [`docs/v1/architecture.md`](docs/v1/architecture.md) for the reasoning behind each.
 
 ---
 
@@ -120,5 +128,5 @@ npm run lint            # lint frontend
 1. Check `docs/roadmap.md` to confirm the work is in scope for the current version
 2. Follow the existing folder structure and architectural principles above — don't introduce new patterns without a clear reason
 3. Run formatters/linters before considering a task done
-4. Update relevant docs (`docs/architecture.md`, `README.md`, or inline doc comments) if the change affects how the app is built, configured, or used
+4. Update relevant docs (`docs/v1/architecture.md`, `README.md`, or inline doc comments) if the change affects how the app is built, configured, or used
 5. If a change requires deviating from a principle listed above, explain why in the PR description rather than silently working around it

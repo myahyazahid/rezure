@@ -65,7 +65,7 @@ fn store_cell() -> &'static Mutex<ProfileStore> {
 }
 
 fn store() -> MutexGuard<'static, ProfileStore> {
-    store_cell().lock().unwrap()
+    crate::utils::sync::lock(store_cell())
 }
 
 /// Fills in `defaults_file` for adopted profiles saved before Rezure knew

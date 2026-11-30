@@ -26,11 +26,11 @@ connections::pub fn use_local_db_profile(app: AppHandle) -> Result<TargetResult,
 database::pub async fn list_databases() -> Result<Vec<DatabaseInfo>, AppError>
 database::pub fn database_server_info() -> ServerInfo
 database::pub async fn list_collations() -> Result<Vec<String>, AppError>
-database::pub async fn create_database(name: String, collation: String) -> Result<(), AppError>
-database::pub async fn drop_database(name: String) -> Result<(), AppError>
+database::pub async fn create_database(name: String, collation: String, app: AppHandle) -> Result<(), AppError>
+database::pub async fn drop_database(name: String, app: AppHandle) -> Result<(), AppError>
 database::pub async fn export_database(app: AppHandle, name: String) -> Result<String, AppError>
 database::pub fn cancel_export(name: String) -> bool
-database::pub async fn import_sql(name: String, file: String) -> Result<(), AppError>
+database::pub async fn import_sql(name: String, file: String, app: AppHandle) -> Result<(), AppError>
 database::pub fn open_dumps_folder() -> Result<(), AppError>
 database::pub fn list_db_clients() -> Vec<DbClientInfo>
 database::pub fn open_in_db_client(client: String, database: String) -> Result<(), AppError>
@@ -82,8 +82,8 @@ php::pub async fn update_ca_bundle() -> Result<CaBundleStatus, AppError>
 php::pub fn php_config_dir() -> Result<String, AppError>
 php::pub fn open_php_config_dir() -> Result<(), AppError>
 php::pub async fn php_path_status() -> Result<PhpPathStatus, AppError>
-php::pub async fn enable_php_path() -> Result<PhpPathStatus, AppError>
-php::pub async fn disable_php_path() -> Result<PhpPathStatus, AppError>
+php::pub async fn enable_php_path(app: AppHandle) -> Result<PhpPathStatus, AppError>
+php::pub async fn disable_php_path(app: AppHandle) -> Result<PhpPathStatus, AppError>
 postgres::pub fn list_postgres_versions() -> Vec<PostgresVersionStatus>
 postgres::pub async fn set_active_postgres_version(id: String, app: AppHandle) -> Result<Vec<PostgresVersionStatus>, AppError>
 postgres::pub fn list_postgres_catalog() -> Vec<PostgresRelease>

@@ -114,7 +114,7 @@ fn active_cell() -> &'static Mutex<String> {
 /// the snapshot and falls back to the newest installed version, writing
 /// that choice back.
 fn active_from(present: &[InstalledRuntime]) -> String {
-    let mut cell = active_cell().lock().unwrap();
+    let mut cell = crate::utils::sync::lock(active_cell());
 
     if present.iter().any(|runtime| runtime.version == *cell) {
         return cell.clone();
@@ -187,7 +187,7 @@ pub fn set_active(version: &str) -> Result<Vec<PhpVersionStatus>, AppError> {
     if !installed().iter().any(|runtime| runtime.version == version) {
         return Err(not_installed(version));
     }
-    *active_cell().lock().unwrap() = version.to_string();
+    *crate::utils::sync::lock(active_cell()) = version.to_string();
     Ok(list())
 }
 

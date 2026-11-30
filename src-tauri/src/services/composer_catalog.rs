@@ -134,7 +134,7 @@ fn mark_installed(releases: &mut [ComposerRelease]) {
 /// reused for the life of the process.
 pub async fn list(refresh: bool) -> Result<Vec<ComposerRelease>, AppError> {
     if !refresh {
-        if let Some(cached) = cache().lock().unwrap().clone() {
+        if let Some(cached) = crate::utils::sync::lock(cache()).clone() {
             let mut cached = cached;
             mark_installed(&mut cached);
             return Ok(cached);
@@ -151,7 +151,7 @@ pub async fn list(refresh: bool) -> Result<Vec<ComposerRelease>, AppError> {
         .map_err(|e| AppError::Download(format!("{VERSIONS_URL}: {e}")))?;
 
     let releases = parse(&body)?;
-    *cache().lock().unwrap() = Some(releases.clone());
+    *crate::utils::sync::lock(cache()) = Some(releases.clone());
 
     let mut releases = releases;
     mark_installed(&mut releases);

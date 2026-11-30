@@ -3,7 +3,7 @@
 //! a `Ctx` and makes one call into `services/` — see TahapFND-07 in
 //! `docs/v3/rezure-app-v3.8-phases-tasks.md`.
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::config::settings::Settings;
 use crate::services::activity::Actor;
@@ -13,7 +13,7 @@ use crate::services::localdb_health::{self, LocalDbHealth};
 use crate::services::ports::{self, PortHolder};
 use crate::services::service_visibility::{self, ManagedService};
 use crate::services::start_on_launch;
-use crate::services::{mssql_localdb, ServiceInfo, ServiceManager};
+use crate::services::{mssql_localdb, ServiceInfo};
 use crate::utils::error::AppError;
 
 /// The Services page's rows — every service not removed with Manage
@@ -98,8 +98,9 @@ pub async fn stop_service(id: String, app: AppHandle) -> Result<ServiceInfo, App
 /// still holding their ports when the new one starts.
 #[tauri::command]
 pub async fn stop_services_for_update(app: AppHandle) -> Result<(), AppError> {
+    let ctx = Ctx::from_app(&app)?;
     blocking("services", move || {
-        app.state::<ServiceManager>().stop_all();
+        ctx.services.stop_all();
         Ok(())
     })
     .await

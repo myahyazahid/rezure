@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod architecture;
 mod commands;
 mod config;
 mod db;
@@ -464,7 +466,7 @@ pub fn run() {
                             let keep_in_tray = window_handle
                                 .app_handle()
                                 .try_state::<config::settings::SettingsState>()
-                                .is_some_and(|s| s.0.lock().unwrap().keep_in_tray_on_close);
+                                .is_some_and(|s| utils::sync::lock(&s.0).keep_in_tray_on_close);
                             if keep_in_tray {
                                 api.prevent_close();
                                 let _ = window_handle.hide();
@@ -475,12 +477,9 @@ pub fn run() {
 
                 match db::init() {
                     Ok(conn) => {
-                        let share_usage_data = app
-                            .state::<config::settings::SettingsState>()
-                            .0
-                            .lock()
-                            .unwrap()
-                            .share_usage_data;
+                        let share_usage_data =
+                            utils::sync::lock(&app.state::<config::settings::SettingsState>().0)
+                                .share_usage_data;
                         let device_id = app.state::<config::device::DeviceIdState>().0.clone();
                         let app_version = app.package_info().version.to_string();
                         if let Err(err) = services::telemetry::TelemetryClient::record_event(
@@ -526,7 +525,7 @@ pub fn run() {
                                 interval.tick().await;
                                 let settings =
                                     heartbeat_handle.state::<config::settings::SettingsState>();
-                                let share = settings.0.lock().unwrap().share_usage_data;
+                                let share = utils::sync::lock(&settings.0).share_usage_data;
                                 if !share {
                                     continue;
                                 }
@@ -540,7 +539,7 @@ pub fn run() {
                                 let os_version = sysinfo::System::os_version();
                                 let device_name = services::telemetry::device_name();
                                 let db = heartbeat_handle.state::<db::DbState>();
-                                let conn = db.0.lock().unwrap();
+                                let conn = utils::sync::lock(&db.0);
                                 if let Err(err) =
                                     services::telemetry::TelemetryClient::record_heartbeat(
                                         &conn,
@@ -622,7 +621,7 @@ pub fn run() {
             // on the *next* launch rather than being lost.
             let share = app_handle
                 .try_state::<config::settings::SettingsState>()
-                .is_some_and(|s| s.0.lock().unwrap().share_usage_data);
+                .is_some_and(|s| utils::sync::lock(&s.0).share_usage_data);
             if share {
                 if let (Some(db), Some(device), Some(session)) = (
                     app_handle.try_state::<db::DbState>(),
@@ -631,7 +630,7 @@ pub fn run() {
                 ) {
                     let app_version = app_handle.package_info().version.to_string();
                     let ended_at = chrono::Utc::now().to_rfc3339();
-                    let conn = db.0.lock().unwrap();
+                    let conn = utils::sync::lock(&db.0);
                     if let Err(err) = services::telemetry::TelemetryClient::record_heartbeat(
                         &conn,
                         share,

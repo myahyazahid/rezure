@@ -143,7 +143,7 @@ fn mark_installed(releases: &mut [PhpRelease]) {
 /// month, and the install dialog gets opened far more often than that.
 pub async fn list(refresh: bool) -> Result<Vec<PhpRelease>, AppError> {
     if !refresh {
-        if let Some(cached) = cache().lock().unwrap().clone() {
+        if let Some(cached) = crate::utils::sync::lock(cache()).clone() {
             let mut cached = cached;
             mark_installed(&mut cached);
             return Ok(cached);
@@ -160,7 +160,7 @@ pub async fn list(refresh: bool) -> Result<Vec<PhpRelease>, AppError> {
         .map_err(|e| AppError::Download(format!("{RELEASES_URL}: {e}")))?;
 
     let releases = parse(&body)?;
-    *cache().lock().unwrap() = Some(releases.clone());
+    *crate::utils::sync::lock(cache()) = Some(releases.clone());
 
     let mut releases = releases;
     mark_installed(&mut releases);

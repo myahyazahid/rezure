@@ -21,19 +21,6 @@ pub mod share;
 pub mod stickers;
 pub mod support;
 
-use tauri::AppHandle;
-
-use crate::services::activity::Actor;
-use crate::services::ctx::Ctx;
-use crate::services::progress::Progress;
-use crate::utils::error::AppError;
-
-/// A new long operation started from Rezure's window, for a command that
-/// reports progress (an install) — see `services::progress`.
-pub(crate) fn ui_progress(app: &AppHandle) -> Result<Progress, AppError> {
-    Ok(Ctx::from_app(app)?.progress(Actor::Ui))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;

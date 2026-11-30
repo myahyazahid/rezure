@@ -108,6 +108,19 @@ When it's there, it's one of:
   `{ "action": "service.start | service.stop | service.restart | service.run | localdb.fix_disk | localdb.recreate | localdb.switch", "service": "php-8.0.30" }`
   (`service.run` is a crash; the `localdb.*` actions are always on `sqlserver`). `event_name` is `AppError::code()`, the variant's name,
   or `ServiceCrashed`.
+
+  **Error kinds added in 3.8.0**, and whether they can be sent:
+
+  | Kind | Sent as `error.report`? |
+  |---|---|
+  | `ServiceBusy` | **Yes.** A start, stop or restart from the Services page, or a LocalDB recreate/switch, waits for whatever else holds the service (another action, the supervisor) and gives up with this after 16 minutes. Only the kind and the service id go out, never who held it or for how long |
+  | `ServiceNotFound`, `Ambiguous` | No. The service is looked up before the action starts, and a lookup that fails returns before anything is reported. (`ServiceNotFound` existed before; it now carries the valid ids in its message, which is never sent either way) |
+  | `InvalidChoice` | No. An unknown LocalDB release is refused before the switch starts |
+  | `ComposerVersionNotFound`, `Cancelled`, `SettingLocked`, `NotReady` | No. None of them can come from the actions above |
+
+  Every other variant that could already be sent before 3.8.0 still can, under the same
+  rules. A new variant becomes a possible `event_name` as soon as one of the `error.report`
+  sources above can return it, so add it to this table in the same change.
 - **`project.linked`** / **`project.framework_changed`**: which framework detection found and
   what the user chose instead — `{ "detected": "node", "chosen": "codeigniter4" }`, with
   `"chosen": null` when they kept detection (or, for `framework_changed`, went back to it).
@@ -193,5 +206,5 @@ mengganggu user" requirement from Fase 2.5.
   `package.json`, a Custom folder, or the id of a framework the user defined themselves.
 - Nothing about a project's dev server is sent. Its service id (`dev-<project>`) and name are the
   project's, so starting, stopping or a crash of one records no `service.*` or `error.report`
-  event at all (`commands::dev_servers`, and the guard in `services::lifecycle`).
+  event at all (`services::dev_servers`, and the guard in `services::lifecycle`).
 - `payload` holds version numbers, service ids and built-in framework ids only.

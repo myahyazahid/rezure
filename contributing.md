@@ -53,9 +53,10 @@ See [`docs/setup-dev.md`](docs/setup-dev.md) for a more detailed walkthrough, in
 
 - Format with `cargo fmt` before committing
 - Lint with `cargo clippy` and resolve warnings
-- Organize new logic by responsibility: system-level operations go in `services/`, exposed frontend commands go in `commands/`
+- Organize new logic by responsibility: logic goes in `services/` as action functions, and `commands/` only exposes them to the frontend. See [Commands and action functions](#-commands-and-action-functions) below
 - Public functions and modules should have doc comments (`///`)
 - Avoid `unwrap()` in code paths that can fail from user input or system state — handle errors explicitly (`Result`, `?`)
+- Lock a mutex with `utils::sync::lock`, never `lock().unwrap()` (a test fails if you do, outside tests)
 
 ### Frontend (`src/`)
 
@@ -72,6 +73,55 @@ See [`docs/setup-dev.md`](docs/setup-dev.md) for a more detailed walkthrough, in
 - Keep functions small and single-purpose
 - Prefer clear naming over comments explaining unclear naming
 - No commented-out dead code in committed changes
+
+---
+
+## 🧱 Commands and Action Functions
+
+Rezure has more than one way in: the UI, startup, the crash supervisor and, from v3.9, an MCP
+server for AI tools. They all run the same **action function** in `services/`, so an action behaves
+the same whoever starts it. The why and the how (`Ctx`, `Actor`, the activity stream, `ops_lock`
+and its keys, `Progress`, resolvers) are in
+[Architecture §3b](docs/v1/architecture.md#3b-commands-services-and-action-functions).
+
+`cargo test --lib` checks the parts a test can (`src-tauri/src/architecture.rs`). Reviewers check
+the rest. For a PR that adds or changes a command or an action:
+
+- [ ] **The command is one call.** It takes the frontend's arguments, builds a `Ctx`
+      (`Ctx::from_app(&app)?`), calls one function in `services/` with `Actor::Ui`, and returns
+      the result. It doesn't save settings, order steps, merge data or record telemetry, and it
+      never takes `State<ServiceManager>`, `State<SettingsState>` or `State<DbState>`.
+- [ ] **Nothing outside `commands/` uses `commands/`.** If a service needs something a command
+      has, that thing belongs in `services/`.
+- [ ] **The action takes `ctx` and `actor`** and records what it changed:
+      `ctx.record_activity(…)` or `lifecycle::record(…)`, in the `Domain` of the page that shows it.
+      No passwords, setting values or file contents in an entry. Telemetry, if any, only for
+      `Actor::Ui` and only as `docs/telemetry-contract.md` lists it. A new event or error kind
+      means updating that document in the same PR.
+- [ ] **Reads don't write.** A function that lists or reports changes nothing. A UI flow that
+      needs a sync first calls a function named for it (`refresh_and_list`).
+- [ ] **Every input is resolved.** Ids, names and versions go through the resolver next to them
+      (`projects::resolve`, `ServiceManager::resolve`, `php::resolve_installed`, …) before anything
+      is written. Don't trust that the UI only offers valid choices: other callers send free
+      text.
+- [ ] **Shared resources are changed under their `ops_lock` key** (the table in Architecture
+      §3b): vhost files, the `hosts` file, the PATH junctions, a service's lifecycle, a version
+      switch or install, a project, a JSON config file. A new kind of shared resource gets a new
+      key in that table.
+- [ ] **Keys are taken once, all together, at the action's edge.** No helper inside takes a key
+      again (the lock isn't reentrant), and the action never takes a second key while holding a
+      first: release it before a follow-up step that takes its own (`refresh_and_list`,
+      `projects::sync`), or use the `*_locked` variant.
+- [ ] **No sync command became `async`** unless everything it touches is behind a key. A sync
+      command runs on Tauri's main thread, one at a time. That ordering disappears once it's
+      `async`.
+- [ ] **A page that shows what changed refreshes on its own.** Its store is refetched for the
+      action's `Domain` in `src/composables/useActivity.ts`.
+- [ ] **The action has a test** through `Ctx::for_test`, with a seam for anything that would
+      touch the machine (PATH, vhost files, real datadirs).
+- [ ] **The command list snapshot** (`src-tauri/snapshots/commands.txt`) changed only where the
+      frontend changed with it: regenerate with `REZURE_UPDATE_SNAPSHOTS=1 cargo test --lib`
+      and review the diff.
 
 ---
 
@@ -105,7 +155,7 @@ Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`.
 1. Fork the repo and create your branch from `develop`
 2. Make your changes, following the coding conventions above
 3. Ensure the app builds and runs locally (`npm run tauri dev`)
-4. Run formatters/linters (`cargo fmt`, `cargo clippy`, `npm run lint`)
+4. Run formatters, linters and tests (`cargo fmt`, `cargo clippy --all-targets`, `cargo test --lib`, `npm run lint`, `npm run test:unit`)
 5. Write a clear PR description: what changed, why, and how to test it
 6. Link the related issue (if any) using `Closes #<issue-number>`
 7. A maintainer will review your PR — please respond to review comments promptly
@@ -115,7 +165,7 @@ Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`.
 
 ## 🧪 Testing
 
-- New logic in `src-tauri/src/services/` should include unit tests where feasible (`cargo test`)
+- New logic in `src-tauri/src/services/` should include unit tests where feasible (`cargo test --lib`). Test an action function through `Ctx::for_test`, which needs no Tauri runtime
 - For frontend logic in `composables/` or `stores/`, add tests if the logic is non-trivial
 - Manual testing steps should be described in your PR if automated tests aren't practical (e.g. UI behavior, OS-level file changes)
 
