@@ -18,13 +18,20 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
-use super::{ServiceHandle, ServiceManager};
+use super::activity::{Actor, Change};
+use super::ctx::Ctx;
+use super::lifecycle;
+use super::ops_lock::service_key;
+use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
 /// Emitted whenever the supervisor changes a service's state behind the
 /// UI's back — a crash noticed, a restart, a give-up — so the frontend can
-/// refetch instead of showing a stale "Running".
+/// refetch instead of showing a stale "Running". Each of those is also
+/// recorded in the activity stream (`services::activity`), which replaces
+/// this event once the frontend listens there (TahapFND-13).
 pub const CHANGED_EVENT: &str = "service://changed";
 
 /// How often services are checked.
@@ -111,15 +118,25 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// One pass over `services` at `now`. Starts are run inline, so this
-    /// can block for as long as a start takes — call it off the UI thread.
-    pub fn tick(&mut self, services: &[ServiceHandle], now: Instant) -> Vec<Event> {
+    /// One pass over `ctx`'s services at `now`. Starts are run inline, so
+    /// this can block for as long as a start takes — call it off the UI
+    /// thread.
+    ///
+    /// A service someone else is busy with (the user starting or stopping
+    /// it, say) is left alone for the tick: neither a crash noticed nor a
+    /// restart, which takes its key in `ops_lock`'s try mode and simply
+    /// waits for a later tick if it's taken meanwhile.
+    pub fn tick(&mut self, ctx: &Ctx, now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         let mut seen = HashSet::new();
+        let services = ctx.services.handles();
 
         for service in services.iter().filter(|s| s.restarts_on_crash()) {
             let id = service.id().to_string();
             seen.insert(id.clone());
+            if ctx.ops.holder(&service_key(&id)).is_some() {
+                continue;
+            }
 
             if !service.crashed() {
                 // Running again (by us or the user) or stopped on purpose —
@@ -148,15 +165,27 @@ impl Supervisor {
                     }
                 },
                 Some(due) if due <= now => {
-                    self.pending.remove(&id);
-                    // A failed start leaves `crashed()` set, so the next
-                    // tick schedules another attempt against the same budget.
-                    match service.start() {
-                        Ok(_) => events.push(Event::Restarted { id }),
-                        Err(err) => events.push(Event::RestartFailed {
-                            id,
-                            reason: err.to_string(),
-                        }),
+                    let restart =
+                        lifecycle::with_service(ctx, service, Actor::Supervisor, "restart", |s| {
+                            s.start()
+                        });
+                    match restart {
+                        // Taken since the check above: still due, next tick.
+                        Err(AppError::ServiceBusy { .. }) => {}
+                        Ok(_) => {
+                            self.pending.remove(&id);
+                            events.push(Event::Restarted { id });
+                        }
+                        // A failed start leaves `crashed()` set, so the next
+                        // tick schedules another attempt against the same
+                        // budget.
+                        Err(err) => {
+                            self.pending.remove(&id);
+                            events.push(Event::RestartFailed {
+                                id,
+                                reason: err.to_string(),
+                            });
+                        }
                     }
                 }
                 Some(_) => {}
@@ -174,6 +203,10 @@ impl Supervisor {
 
 /// Starts the watchdog on its own thread for the life of the app. Needs
 /// `ServiceManager` already managed.
+///
+/// Builds a fresh [`Ctx`] each tick rather than once, so it always holds
+/// the state `setup()` has registered by then. A tick that comes before the
+/// settings are registered is skipped.
 pub fn spawn(app: AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("service-supervisor".to_string())
@@ -181,14 +214,23 @@ pub fn spawn(app: AppHandle) {
             let mut supervisor = Supervisor::default();
             loop {
                 std::thread::sleep(TICK);
-                let services = app.state::<ServiceManager>().handles();
-                let events = supervisor.tick(&services, Instant::now());
+                let ctx = match Ctx::from_app(&app) {
+                    Ok(ctx) => ctx,
+                    Err(err) => {
+                        log::debug!("supervisor tick skipped: {err}");
+                        continue;
+                    }
+                };
+                let events = supervisor.tick(&ctx, Instant::now());
                 if events.is_empty() {
                     continue;
                 }
                 for event in &events {
-                    report(&app, event);
+                    report(&app, &ctx, event);
+                    record_activity(&ctx, event);
                 }
+                // Kept for the frontend until its stores listen to
+                // `activity://new` instead (TahapFND-13).
                 if let Err(err) = app.emit(CHANGED_EVENT, ()) {
                     log::warn!("failed to emit {CHANGED_EVENT}: {err}");
                 }
@@ -199,7 +241,7 @@ pub fn spawn(app: AppHandle) {
     }
 }
 
-fn report(app: &AppHandle, event: &Event) {
+fn report(app: &AppHandle, ctx: &Ctx, event: &Event) {
     match event {
         Event::Scheduled { id, after } => {
             log::warn!("{id} exited unexpectedly - restarting in {after:?}")
@@ -212,21 +254,38 @@ fn report(app: &AppHandle, event: &Event) {
             log::error!(
                 "{id} keeps crashing - automatic restart paused until it is started by hand"
             );
-            notify_gave_up(app, id);
+            notify_gave_up(app, ctx, id);
         }
     }
 }
 
-/// Same opt-in as the crash notification itself (`notify_on_crash`).
-fn notify_gave_up(app: &AppHandle, id: &str) {
-    let Some(settings) = app.try_state::<crate::config::settings::SettingsState>() else {
-        return;
+/// Records what the supervisor did in the activity stream, as
+/// [`Actor::Supervisor`]: the crash it noticed, the restart and how it
+/// went, or that it gave up.
+fn record_activity(ctx: &Ctx, event: &Event) {
+    let change = match event {
+        Event::Scheduled { id, after } => {
+            change(id, "crashed").detail(format!("restarting in {}s", after.as_secs().max(1)))
+        }
+        Event::Restarted { id } => change(id, "restart"),
+        Event::RestartFailed { id, reason } => change(id, "restart").failed(reason.clone()),
+        Event::GaveUp { id } => change(id, "give_up")
+            .detail("keeps crashing - automatic restart paused until it is started by hand"),
     };
-    if !settings.0.lock().unwrap().notify_on_crash {
+    ctx.record_activity(change);
+}
+
+fn change(id: &str, action: &str) -> Change {
+    Change::new(Actor::Supervisor, lifecycle::domain_of(id), action, id)
+}
+
+/// Same opt-in as the crash notification itself (`notify_on_crash`).
+fn notify_gave_up(app: &AppHandle, ctx: &Ctx, id: &str) {
+    if !lock(&ctx.settings.0).notify_on_crash {
         return;
     }
-    let name = app
-        .state::<ServiceManager>()
+    let name = ctx
+        .services
         .find(id)
         .map(|service| service.info().name)
         .unwrap_or_else(|_| id.to_string());
@@ -247,7 +306,9 @@ fn notify_gave_up(app: &AppHandle, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::{Service, ServiceInfo, ServiceStatus};
+    use crate::services::activity::{Actor, Domain};
+    use crate::services::ops_lock::Mode;
+    use crate::services::{Service, ServiceHandle, ServiceInfo, ServiceManager, ServiceStatus};
     use crate::utils::error::AppError;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -324,6 +385,148 @@ mod tests {
         vec![service.clone() as ServiceHandle]
     }
 
+    fn ctx_for(service: &Arc<FakeService>) -> Ctx {
+        Ctx::for_test(ServiceManager::new(handles(service))).0
+    }
+
+    /// The user (or anyone) busy with a crashed service: the supervisor
+    /// neither schedules nor restarts it until they're done.
+    #[test]
+    fn a_service_someone_else_holds_is_left_for_a_later_tick() {
+        let service = FakeService::new(true);
+        let ctx = ctx_for(&service);
+        let mut supervisor = Supervisor::default();
+        let t0 = Instant::now();
+
+        service.crash();
+        let held = ctx
+            .ops
+            .acquire(&[service_key("php")], Actor::Ui, "stop", Mode::Try)
+            .unwrap();
+        assert!(supervisor.tick(&ctx, t0).is_empty());
+
+        drop(held);
+        assert_eq!(
+            supervisor.tick(&ctx, t0),
+            vec![Event::Scheduled {
+                id: "php".to_string(),
+                after: BACKOFF[0]
+            }]
+        );
+        // Held again when the restart falls due: it waits, still due.
+        let held = ctx
+            .ops
+            .acquire(&[service_key("php")], Actor::Ui, "start", Mode::Try)
+            .unwrap();
+        assert!(supervisor.tick(&ctx, t0 + BACKOFF[0]).is_empty());
+        assert_eq!(service.starts(), 0);
+        drop(held);
+        assert_eq!(
+            supervisor.tick(&ctx, t0 + BACKOFF[0]),
+            vec![Event::Restarted {
+                id: "php".to_string()
+            }]
+        );
+    }
+
+    /// What TahapFND-03 asks: a crash the supervisor recovers from is in
+    /// the activity stream, as the supervisor's doing.
+    #[test]
+    fn a_recovered_crash_is_recorded_as_the_supervisors() {
+        use crate::services::activity::{Outcome, NEW_EVENT};
+        use crate::services::ServiceManager;
+
+        let service = FakeService::new(true);
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(handles(&service)));
+        let mut supervisor = Supervisor::default();
+        let t0 = Instant::now();
+
+        service.crash();
+        for now in [t0, t0 + BACKOFF[0]] {
+            for event in supervisor.tick(&ctx, now) {
+                record_activity(&ctx, &event);
+            }
+        }
+
+        let entries = ctx.activity.after(0);
+        let summary: Vec<(&Actor, Domain, &str, &str, &Outcome)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    &e.actor,
+                    e.domain,
+                    e.action.as_str(),
+                    e.target.as_str(),
+                    &e.outcome,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    &Actor::Supervisor,
+                    Domain::Services,
+                    "crashed",
+                    "php",
+                    &Outcome::Done
+                ),
+                (
+                    &Actor::Supervisor,
+                    Domain::Services,
+                    "restart",
+                    "php",
+                    &Outcome::Done
+                ),
+            ]
+        );
+        assert_eq!(entries[0].detail.as_deref(), Some("restarting in 1s"));
+        // Each entry reaches the frontend as it's recorded.
+        let sent: Vec<serde_json::Value> = sink
+            .emitted()
+            .into_iter()
+            .filter(|(name, _)| name == NEW_EVENT)
+            .map(|(_, payload)| payload)
+            .collect();
+        let expected: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| serde_json::to_value(entry).unwrap())
+            .collect();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn a_failed_restart_and_a_give_up_are_recorded_too() {
+        use crate::services::activity::Outcome;
+        use crate::services::ServiceManager;
+
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        record_activity(
+            &ctx,
+            &Event::RestartFailed {
+                id: "php".to_string(),
+                reason: "port 9100 is in use".to_string(),
+            },
+        );
+        record_activity(
+            &ctx,
+            &Event::GaveUp {
+                id: "php".to_string(),
+            },
+        );
+
+        let entries = ctx.activity.after(0);
+        assert_eq!(entries[0].action, "restart");
+        assert_eq!(
+            entries[0].outcome,
+            Outcome::Failed {
+                message: "port 9100 is in use".to_string()
+            }
+        );
+        assert_eq!(entries[1].action, "give_up");
+        assert_eq!(entries[1].actor, Actor::Supervisor);
+    }
+
     #[test]
     fn backoff_grows_then_gives_up_inside_the_window() {
         let mut policy = RestartPolicy::default();
@@ -355,24 +558,24 @@ mod tests {
     #[test]
     fn a_crash_is_restarted_after_its_backoff() {
         let service = FakeService::new(true);
-        let services = handles(&service);
+        let ctx = ctx_for(&service);
         let mut supervisor = Supervisor::default();
         let t0 = Instant::now();
 
         service.crash();
         assert_eq!(
-            supervisor.tick(&services, t0),
+            supervisor.tick(&ctx, t0),
             vec![Event::Scheduled {
                 id: "php".to_string(),
                 after: BACKOFF[0]
             }]
         );
         // Not yet due.
-        assert!(supervisor.tick(&services, t0).is_empty());
+        assert!(supervisor.tick(&ctx, t0).is_empty());
         assert_eq!(service.starts(), 0);
 
         assert_eq!(
-            supervisor.tick(&services, t0 + BACKOFF[0]),
+            supervisor.tick(&ctx, t0 + BACKOFF[0]),
             vec![Event::Restarted {
                 id: "php".to_string()
             }]
@@ -384,29 +587,29 @@ mod tests {
     #[test]
     fn a_stop_during_backoff_cancels_the_restart() {
         let service = FakeService::new(true);
-        let services = handles(&service);
+        let ctx = ctx_for(&service);
         let mut supervisor = Supervisor::default();
         let t0 = Instant::now();
 
         service.crash();
-        supervisor.tick(&services, t0);
+        supervisor.tick(&ctx, t0);
         service.stop().unwrap();
 
-        assert!(supervisor.tick(&services, t0 + BACKOFF[0]).is_empty());
+        assert!(supervisor.tick(&ctx, t0 + BACKOFF[0]).is_empty());
         assert_eq!(service.starts(), 0);
     }
 
     #[test]
     fn services_that_do_not_opt_in_are_left_alone() {
         let service = FakeService::new(false);
-        let services = handles(&service);
+        let ctx = ctx_for(&service);
         let mut supervisor = Supervisor::default();
 
         service.crash();
         let t0 = Instant::now();
-        assert!(supervisor.tick(&services, t0).is_empty());
+        assert!(supervisor.tick(&ctx, t0).is_empty());
         assert!(supervisor
-            .tick(&services, t0 + Duration::from_secs(60))
+            .tick(&ctx, t0 + Duration::from_secs(60))
             .is_empty());
         assert_eq!(service.starts(), 0);
     }
@@ -414,37 +617,37 @@ mod tests {
     #[test]
     fn a_crash_loop_is_given_up_on_until_the_user_steps_in() {
         let service = FakeService::new(true);
-        let services = handles(&service);
+        let ctx = ctx_for(&service);
         let mut supervisor = Supervisor::default();
         let mut now = Instant::now();
 
         for delay in BACKOFF {
             service.crash();
-            supervisor.tick(&services, now);
+            supervisor.tick(&ctx, now);
             now += delay;
-            supervisor.tick(&services, now);
+            supervisor.tick(&ctx, now);
         }
         assert_eq!(service.starts(), BACKOFF.len());
 
         service.crash();
         assert_eq!(
-            supervisor.tick(&services, now),
+            supervisor.tick(&ctx, now),
             vec![Event::GaveUp {
                 id: "php".to_string()
             }]
         );
         assert!(supervisor
-            .tick(&services, now + Duration::from_secs(60))
+            .tick(&ctx, now + Duration::from_secs(60))
             .is_empty());
         assert_eq!(service.starts(), BACKOFF.len());
 
         // The user starts it by hand: the budget resets, so the next crash
         // is handled from the shortest delay again.
         service.start().unwrap();
-        supervisor.tick(&services, now);
+        supervisor.tick(&ctx, now);
         service.crash();
         assert_eq!(
-            supervisor.tick(&services, now),
+            supervisor.tick(&ctx, now),
             vec![Event::Scheduled {
                 id: "php".to_string(),
                 after: BACKOFF[0]
@@ -455,18 +658,18 @@ mod tests {
     #[test]
     fn a_failed_restart_is_retried_with_a_longer_delay() {
         let service = FakeService::new(true);
-        let services = handles(&service);
+        let ctx = ctx_for(&service);
         let mut supervisor = Supervisor::default();
         let t0 = Instant::now();
 
         service.crash();
         service.start_fails.store(true, Ordering::SeqCst);
-        supervisor.tick(&services, t0);
-        let events = supervisor.tick(&services, t0 + BACKOFF[0]);
+        supervisor.tick(&ctx, t0);
+        let events = supervisor.tick(&ctx, t0 + BACKOFF[0]);
         assert!(matches!(events.as_slice(), [Event::RestartFailed { .. }]));
 
         assert_eq!(
-            supervisor.tick(&services, t0 + BACKOFF[0]),
+            supervisor.tick(&ctx, t0 + BACKOFF[0]),
             vec![Event::Scheduled {
                 id: "php".to_string(),
                 after: BACKOFF[1]

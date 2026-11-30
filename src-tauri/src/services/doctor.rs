@@ -30,9 +30,10 @@ use std::process::Command;
 
 use serde::Serialize;
 
+use super::ctx::Ctx;
 use super::localdb_health::LocalDbHealth;
 use super::process::MAILPIT_SMTP_PORT;
-use super::{ca_bundle, mssql_localdb, odbc, php, php_ini, postgres};
+use super::{ca_bundle, mssql_localdb, odbc, php, php_ini, postgres, ServiceStatus};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 
@@ -500,10 +501,7 @@ fn loaded_modules(php_exe: &Path) -> Result<BTreeSet<String>, AppError> {
 /// so a stale id from the UI is refused here rather than reading whatever
 /// folder happens to be at a path the frontend supplied.
 pub fn diagnose_project(id: &str) -> Result<ProjectDiagnosis, AppError> {
-    let project = super::projects::scan_projects()?
-        .into_iter()
-        .find(|project| project.id == id)
-        .ok_or_else(|| AppError::ProjectNotFound(id.to_string()))?;
+    let project = super::projects::find(id)?;
 
     diagnose(Path::new(&project.path))
 }
@@ -578,6 +576,42 @@ pub fn diagnose(project_dir: &Path) -> Result<ProjectDiagnosis, AppError> {
         sql_server,
         postgres,
     })
+}
+
+/// What a project needs that isn't there, for the project `project` names:
+/// its `ext-*` requirements against the active PHP (spawns `php -m`, so
+/// blocks), and — where the project mails a local SMTP server, uses SQL
+/// Server LocalDB, or PostgreSQL — whether Rezure's own service for that is
+/// installed and running. The project side comes from its files; the
+/// service side from `ctx`. Changes nothing.
+pub fn check_project(ctx: &Ctx, project: &str) -> Result<ProjectDiagnosis, AppError> {
+    let project = super::projects::resolve(ctx, project)?;
+    let mut diagnosis = diagnose(Path::new(&project.path))?;
+    if let (Some(mail), Ok(mailpit)) = (diagnosis.mail.as_mut(), ctx.services.find("mailpit")) {
+        let info = mailpit.info();
+        mail.mailpit_installed = info.installed;
+        mail.mailpit_running = info.status == ServiceStatus::Running;
+    }
+    if let (Some(sql_server), Ok(localdb)) = (
+        diagnosis.sql_server.as_mut(),
+        ctx.services.find(mssql_localdb::SERVICE_ID),
+    ) {
+        let info = localdb.info();
+        sql_server.localdb_installed = info.installed;
+        sql_server.localdb_running = info.status == ServiceStatus::Running;
+        if sql_server.uses_localdb && info.installed {
+            sql_server.localdb_health = Some(super::localdb_health::check());
+        }
+    }
+    if let (Some(setup), Ok(service)) = (
+        diagnosis.postgres.as_mut(),
+        ctx.services.find(postgres::SERVICE_ID),
+    ) {
+        let info = service.info();
+        setup.postgres_installed = info.installed;
+        setup.postgres_running = info.status == ServiceStatus::Running;
+    }
+    Ok(diagnosis)
 }
 
 #[cfg(test)]

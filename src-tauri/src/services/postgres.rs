@@ -37,7 +37,10 @@ use std::sync::{Mutex, OnceLock};
 use serde::Serialize;
 
 use super::binaries::{self, InstalledRuntime};
-use super::{ServiceManager, ServiceStatus};
+use super::resolve;
+use super::runtime::{self, Runtime};
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 use crate::utils::paths;
@@ -81,6 +84,34 @@ pub struct PostgresVersionStatus {
     /// False for versions dropped into the user's own `custom` folder.
     pub managed: bool,
     pub path: String,
+}
+
+/// The installed PostgreSQL version `version` names: exactly, or as the one
+/// installed version it's the start of (`17` for 17.2). An error lists the installed
+/// versions, or says which ones a short version fits — see
+/// `services::resolve`.
+pub fn resolve_installed(version: &str) -> Result<InstalledRuntime, AppError> {
+    resolve::version(
+        "PostgreSQL version",
+        version,
+        installed()
+            .into_iter()
+            .map(|runtime| (runtime.version.clone(), runtime))
+            .collect(),
+        |version, available| AppError::PostgresVersionNotFound { version, available },
+    )
+}
+
+/// The error for `version` not being installed, listing the versions that
+/// are.
+pub fn not_installed(version: &str) -> AppError {
+    AppError::PostgresVersionNotFound {
+        version: version.to_string(),
+        available: installed()
+            .into_iter()
+            .map(|runtime| runtime.version)
+            .collect(),
+    }
 }
 
 /// Every PostgreSQL version currently on disk, newest first.
@@ -133,7 +164,7 @@ pub fn active_exe() -> Result<PathBuf, AppError> {
 /// service running, [`switch`] is the one to call — it stops it first.
 pub fn set_active(version: &str) -> Result<Vec<PostgresVersionStatus>, AppError> {
     if !installed().iter().any(|runtime| runtime.version == version) {
-        return Err(AppError::PostgresVersionNotFound(version.to_string()));
+        return Err(not_installed(version));
     }
     *active_cell().lock().unwrap_or_else(|e| e.into_inner()) = version.to_string();
     Ok(list())
@@ -142,24 +173,18 @@ pub fn set_active(version: &str) -> Result<Vec<PostgresVersionStatus>, AppError>
 /// Switches the active version and moves a running server along with it:
 /// stopped on the version it's running — the only one whose data directory
 /// it can be asked to shut down cleanly in — then started on the new one.
-/// Returns whether it was restarted.
-pub fn switch(manager: &ServiceManager, version: &str) -> Result<bool, AppError> {
-    if !installed().iter().any(|runtime| runtime.version == version) {
-        return Err(AppError::PostgresVersionNotFound(version.to_string()));
+/// See `runtime::switch_active`. A start that fails afterwards is this
+/// switch's error (the version did change, and stays saved).
+pub fn switch_active(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<PostgresVersionStatus>, AppError> {
+    let outcome = runtime::switch_active(ctx, Runtime::Postgres, version, actor)?;
+    match outcome.restart_error {
+        Some(err) => Err(err),
+        None => Ok(list()),
     }
-    if active_id() == version {
-        return Ok(false);
-    }
-    let service = manager.find(SERVICE_ID)?;
-    let running = service.info().status != ServiceStatus::Stopped;
-    if running {
-        service.stop()?;
-    }
-    set_active(version)?;
-    if running {
-        service.start()?;
-    }
-    Ok(running)
 }
 
 pub fn list() -> Vec<PostgresVersionStatus> {
@@ -396,7 +421,7 @@ mod tests {
     fn set_active_rejects_a_version_that_isnt_on_disk() {
         assert!(matches!(
             set_active("0.0-not-installed"),
-            Err(AppError::PostgresVersionNotFound(_))
+            Err(AppError::PostgresVersionNotFound { .. })
         ));
     }
 }

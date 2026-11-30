@@ -41,14 +41,14 @@ Recording and sending are two separate steps, and each independently respects
 | Trigger | Kind | Fires from |
 |---|---|---|
 | App finishes starting (`db::init()` succeeds) | event, `app_opened` | `lib.rs` `setup()` |
-| A service is started via the Services page | event, `service.start` (name = the service's display name, e.g. `Nginx`, `MariaDB`), with the PHP/database versions in `payload` | `commands::services::start_service` |
-| A service is stopped via the Services page | event, `service.stop` | `commands::services::stop_service` |
-| Starting, stopping or restarting a service fails | event, `error.report` (name = the error's kind, e.g. `PortInUse`) | `commands::services::{start,stop,restart}_service` |
-| Applying SQL Server LocalDB's disk compatibility fix, recreating its instance, or switching it to another release fails | event, `error.report` (name = the error's kind, e.g. `LocalDbFixCancelled`) | `commands::services::{fix_localdb_disk,recreate_localdb_instance,switch_localdb_release}` |
-| SQL Server LocalDB's instance is recreated, or switched to another release, and started | event, `service.start`, as for any start (its payload's SQL Server label names the release) | `commands::services::{recreate_localdb_instance,switch_localdb_release}` |
+| A service is started via the Services page | event, `service.start` (name = the service's display name, e.g. `Nginx`, `MariaDB`), with the PHP/database versions in `payload` | `services::lifecycle::start` with `Actor::Ui` (called by `commands::services::start_service`); a start by Rezure at startup, the supervisor or (v3.9) MCP isn't recorded |
+| A service is stopped via the Services page | event, `service.stop` | `services::lifecycle::stop` with `Actor::Ui` |
+| Starting, stopping or restarting a service fails | event, `error.report` (name = the error's kind, e.g. `PortInUse`) | `services::lifecycle::{start,stop,restart}` with `Actor::Ui` |
+| Applying SQL Server LocalDB's disk compatibility fix, recreating its instance, or switching it to another release fails | event, `error.report` (name = the error's kind, e.g. `LocalDbFixCancelled`) | `localdb_health::fix_disk`, `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` |
+| SQL Server LocalDB's instance is recreated, or switched to another release, and started | event, `service.start`, as for any start (its payload's SQL Server label names the release) | `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` |
 | Every worker of a service dies on its own | event, `error.report` (name = `ServiceCrashed`) | the crash sink in `services::process::real_services` |
-| A folder is added with **Add folder** on the Projects page | event, `project.linked` (name = the framework id it's served as) | `commands::projects::link_project` |
-| A project's framework is changed, or set back to Auto | event, `project.framework_changed` (name = the framework id it's served as now) | `commands::projects::set_project_framework` |
+| A folder is added with **Add folder** on the Projects page | event, `project.linked` (name = the framework id it's served as) | `services::projects::link` with `Actor::Ui` |
+| A project's framework is changed, or set back to Auto | event, `project.framework_changed` (name = the framework id it's served as now) | `services::projects::set_framework` with `Actor::Ui` |
 | Every 5 minutes while the app is open (plus once immediately) | heartbeat | `lib.rs`'s heartbeat-recorder loop |
 | The app is quitting (`ExitRequested`), if a session is open | heartbeat, with `ended_at` set | `lib.rs`'s `app.run(...)` closure |
 
@@ -193,5 +193,5 @@ mengganggu user" requirement from Fase 2.5.
   `package.json`, a Custom folder, or the id of a framework the user defined themselves.
 - Nothing about a project's dev server is sent. Its service id (`dev-<project>`) and name are the
   project's, so starting, stopping or a crash of one records no `service.*` or `error.report`
-  event at all (`commands::dev_servers`, and the guards in `commands::services`).
+  event at all (`commands::dev_servers`, and the guard in `services::lifecycle`).
 - `payload` holds version numbers, service ids and built-in framework ids only.

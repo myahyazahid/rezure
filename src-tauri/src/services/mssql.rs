@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::progress::Progress;
 use odbc_api::handles::{SqlText, Statement};
 use odbc_api::{ConnectionOptions, Cursor, CursorImpl, ResultSetMetadata};
-use tauri::AppHandle;
 
 use super::database::{self, DatabaseInfo, DbClient, ExportProgress, ServerInfo};
 use super::odbc::{self, OdbcDriver};
@@ -746,7 +746,7 @@ impl DbClient for Client {
     /// *server* is, which for any other SQL Server is not this machine.
     /// `COPY_ONLY`, so taking one never disturbs a backup chain somebody
     /// else relies on.
-    fn export_database(&self, app: Option<&AppHandle>, name: &str) -> Result<PathBuf, AppError> {
+    fn export_database(&self, progress: &Progress, name: &str) -> Result<PathBuf, AppError> {
         if !self.is_managed() {
             return Err(AppError::UnsupportedOnSqlServer(
                 "exporting from a SQL Server Rezure doesn't run isn't supported - BACKUP writes \
@@ -783,22 +783,20 @@ impl DbClient for Client {
         // `mysqldump`'s output.
         let done = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
-            if let Some(app) = app {
-                scope.spawn(|| {
-                    while !done.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(400));
-                        let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                        database::emit_export_progress(
-                            app,
-                            &ExportProgress {
-                                name: name.to_string(),
-                                bytes_written,
-                                estimated_total_bytes,
-                            },
-                        );
-                    }
-                });
-            }
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                    database::emit_export_progress(
+                        progress,
+                        &ExportProgress {
+                            name: name.to_string(),
+                            bytes_written,
+                            estimated_total_bytes,
+                        },
+                    );
+                }
+            });
             let result = self.query("master", &sql);
             done.store(true, Ordering::SeqCst);
             result
@@ -1246,7 +1244,9 @@ mod tests {
         assert_eq!(created.table_count, 1);
         assert!(created.size_bytes > 0);
 
-        let bak = client.export_database(None, source).unwrap();
+        let bak = client
+            .export_database(&database::test_progress(), source)
+            .unwrap();
         assert!(bak.is_file());
         println!("backed up to {}", bak.display());
 
@@ -1284,7 +1284,7 @@ mod tests {
     fn exporting_from_a_server_elsewhere_is_refused_up_front() {
         let client = client(Auth::Windows, TlsMode::Preferred, false);
         assert!(matches!(
-            client.export_database(None, "shop"),
+            client.export_database(&database::test_progress(), "shop"),
             Err(AppError::UnsupportedOnSqlServer(_))
         ));
     }

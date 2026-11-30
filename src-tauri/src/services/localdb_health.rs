@@ -32,6 +32,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
+use super::activity::{Actor, Change, Domain};
+use super::ctx::Ctx;
 use super::mssql_localdb;
 use crate::utils::elevation::{self, Logged};
 use crate::utils::error::AppError;
@@ -177,6 +179,29 @@ pub fn start_failure(reason: String, since: SystemTime) -> AppError {
 /// The key is only created when it's missing: `New-Item -Force` on a
 /// registry key that already exists recreates it empty, which would drop
 /// any other value someone set there.
+/// [`apply_sector_fix`], reported as an `error.report` when it fails for
+/// the user, and recorded either way. Windows has to restart before it
+/// takes effect.
+pub fn fix_disk(ctx: &Ctx, actor: Actor) -> Result<LocalDbHealth, AppError> {
+    let result = apply_sector_fix();
+    if let Err(err) = &result {
+        if actor == Actor::Ui {
+            ctx.record_error(err, "localdb.fix_disk", mssql_localdb::SERVICE_ID);
+        }
+    }
+    let change = Change::new(
+        actor,
+        Domain::LocalDb,
+        "fix_disk",
+        mssql_localdb::SERVICE_ID,
+    );
+    ctx.record_activity(match &result {
+        Ok(_) => change,
+        Err(err) => change.failed(err.to_string()),
+    });
+    result
+}
+
 pub fn apply_sector_fix() -> Result<LocalDbHealth, AppError> {
     let key = quote_ps(&format!(r"HKLM:\{NVME_KEY}"));
     let statements = format!(
@@ -362,16 +387,22 @@ fn boot_time() -> Option<SystemTime> {
     SystemTime::now().checked_sub(uptime)
 }
 
+/// Where the instance writes its `error.log` — also a log source on the
+/// Logs page (`services::logs`).
+pub(crate) fn error_log_path() -> Option<PathBuf> {
+    Some(instance_dir()?.join("error.log"))
+}
+
 /// The instance's `error.log` as text. SQL Server writes it as UTF-16.
 fn read_error_log() -> Option<String> {
-    let bytes = std::fs::read(instance_dir()?.join("error.log")).ok()?;
+    let bytes = std::fs::read(error_log_path()?).ok()?;
     Some(decode_log(&bytes))
 }
 
 /// The `error.log`, but only if it was written to at or after `since` — an
 /// older one is about some earlier run, not the start that just failed.
 fn recent_error_log(since: SystemTime) -> Option<String> {
-    let path = instance_dir()?.join("error.log");
+    let path = error_log_path()?;
     let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
     // A little slack: the file's timestamp and the clock read before the
     // start aren't taken at the same instant.
@@ -381,7 +412,9 @@ fn recent_error_log(since: SystemTime) -> Option<String> {
     Some(decode_log(&std::fs::read(path).ok()?))
 }
 
-fn decode_log(bytes: &[u8]) -> String {
+/// A log file's bytes as text: UTF-16 behind a byte order mark (how SQL
+/// Server writes), UTF-8 otherwise.
+pub(crate) fn decode_log(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
             .chunks_exact(2)

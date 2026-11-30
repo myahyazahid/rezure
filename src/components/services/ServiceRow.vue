@@ -37,8 +37,17 @@ const statusLabel = computed(() => {
   if (isPending.value) return 'Starting…'
   return props.service.installed ? 'Stopped' : 'Not installed'
 })
+/** Someone other than this window is starting, stopping or restarting it —
+ *  the supervisor after a crash, Rezure at startup. The row says who; this
+ *  window's own actions already show as pending. */
+const busyElsewhere = computed(() =>
+  props.service.busy && props.service.busy.actor.kind !== 'ui' ? props.service.busy : null,
+)
 const isTransitioning = computed(
-  () => props.service.status === 'starting' || props.service.status === 'stopping',
+  () =>
+    props.service.status === 'starting' ||
+    props.service.status === 'stopping' ||
+    busyElsewhere.value !== null,
 )
 const error = ref<string | null>(null)
 
@@ -342,6 +351,13 @@ function requestForceStop() {
             "
           >
             · {{ service.workers.running }}/{{ service.workers.total }} workers
+          </span>
+          <span
+            v-if="busyElsewhere"
+            class="truncate text-xs text-amber-600 dark:text-amber-400"
+            :title="busyElsewhere.description"
+          >
+            · {{ busyElsewhere.description }}
           </span>
         </div>
         <p v-if="error" class="mt-0.5 text-xs text-red-600 dark:text-red-400">

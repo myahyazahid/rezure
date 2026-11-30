@@ -2,13 +2,13 @@
 //! `services::postgres_catalog`, and between the Databases page's Users
 //! dialog and `services::postgres_roles`.
 
-use tauri::{AppHandle, Manager, State};
+use tauri::AppHandle;
 
-use crate::config::settings::{self, SettingsState};
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::services::postgres::{self, PostgresVersionStatus};
 use crate::services::postgres_catalog::{self, PostgresRelease};
 use crate::services::postgres_roles::{self, ConnectionSnippet, NewRole, PostgresRole};
-use crate::services::{connections, ServiceManager};
 use crate::utils::error::AppError;
 
 /// The PostgreSQL versions currently on disk, and which one is active.
@@ -17,37 +17,21 @@ pub fn list_postgres_versions() -> Vec<PostgresVersionStatus> {
     postgres::list()
 }
 
-/// Switches the active PostgreSQL version, restarting a running server on
-/// it — see `postgres::switch`. Off the async runtime, since stopping a
-/// database can take a while.
+/// Switches the active PostgreSQL version, moving a running server onto
+/// it — see `postgres::switch_active`. Off the async runtime, since
+/// stopping a database can take a while.
 #[tauri::command]
 pub async fn set_active_postgres_version(
     id: String,
     app: AppHandle,
-    settings: State<'_, SettingsState>,
 ) -> Result<Vec<PostgresVersionStatus>, AppError> {
-    let switch_id = id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        postgres::switch(&app.state::<ServiceManager>(), &switch_id)
-    })
-    .await
-    .map_err(|e| AppError::ProcessSpawnFailed {
-        name: postgres::SERVICE_NAME.to_string(),
-        reason: format!("background task panicked: {e}"),
-    })?;
-
-    // Persisted whenever the switch itself happened — even if the restart
-    // after it failed, the version that's active is the one asked for.
-    // Best-effort, like the PHP and Node equivalents.
-    if postgres::active_id() == id {
-        let mut current = settings.0.lock().unwrap();
-        current.active_postgres_version = Some(id);
-        if let Err(err) = settings::save(&current) {
-            log::warn!("failed to persist the active PostgreSQL version: {err}");
-        }
-    }
-
-    result.map(|_| postgres::list())
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || postgres::switch_active(&ctx, &id, Actor::Ui))
+        .await
+        .map_err(|e| AppError::ProcessSpawnFailed {
+            name: postgres::SERVICE_NAME.to_string(),
+            reason: format!("background task panicked: {e}"),
+        })?
 }
 
 /// The versions Rezure can install — a pinned list, so no network involved.
@@ -58,9 +42,7 @@ pub fn list_postgres_catalog() -> Vec<PostgresRelease> {
 
 #[tauri::command]
 pub async fn install_postgres_version(app: AppHandle, version: String) -> Result<(), AppError> {
-    postgres_catalog::install(&app, &version).await?;
-    connections::ensure_postgres();
-    Ok(())
+    postgres_catalog::install_version(&Ctx::from_app(&app)?, &version, Actor::Ui).await
 }
 
 fn joined(e: tokio::task::JoinError) -> AppError {
@@ -78,33 +60,39 @@ pub async fn list_postgres_roles() -> Result<Vec<PostgresRole>, AppError> {
 /// Creates a user (and optionally a database it owns), returning the list
 /// as it now stands.
 #[tauri::command]
-pub async fn create_postgres_role(role: NewRole) -> Result<Vec<PostgresRole>, AppError> {
-    tokio::task::spawn_blocking(move || {
-        postgres_roles::create(&role)?;
-        postgres_roles::list()
-    })
-    .await
-    .map_err(joined)?
+pub async fn create_postgres_role(
+    role: NewRole,
+    app: AppHandle,
+) -> Result<Vec<PostgresRole>, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || postgres_roles::create_role(&ctx, &role, Actor::Ui))
+        .await
+        .map_err(joined)?
 }
 
 #[tauri::command]
 pub async fn set_postgres_role_password(
     name: String,
     password: Option<String>,
+    app: AppHandle,
 ) -> Result<(), AppError> {
-    tokio::task::spawn_blocking(move || postgres_roles::set_password(&name, password.as_deref()))
-        .await
-        .map_err(joined)?
-}
-
-#[tauri::command]
-pub async fn drop_postgres_role(name: String) -> Result<Vec<PostgresRole>, AppError> {
+    let ctx = Ctx::from_app(&app)?;
     tokio::task::spawn_blocking(move || {
-        postgres_roles::drop(&name)?;
-        postgres_roles::list()
+        postgres_roles::set_role_password(&ctx, &name, password.as_deref(), Actor::Ui)
     })
     .await
     .map_err(joined)?
+}
+
+#[tauri::command]
+pub async fn drop_postgres_role(
+    name: String,
+    app: AppHandle,
+) -> Result<Vec<PostgresRole>, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || postgres_roles::drop_role(&ctx, &name, Actor::Ui))
+        .await
+        .map_err(joined)?
 }
 
 /// The settings that point an app at `user` — `password` being the one the

@@ -391,7 +391,7 @@ pub fn status() -> Result<PhpPathStatus, AppError> {
 
 /// Whether the feature is on, read straight from PATH — cheaper than a full
 /// [`status`], which also resolves both junctions.
-fn enabled() -> Result<bool, AppError> {
+pub fn enabled() -> Result<bool, AppError> {
     let link = link_dir()?.display().to_string();
     Ok(entries(&read_user_path()?)
         .iter()

@@ -54,12 +54,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use tauri::AppHandle;
 use tokio::time::Instant;
 
+use super::activity::{Actor, Change, Domain};
 use super::binaries;
-use super::projects;
+use super::ctx::Ctx;
 use super::share_proxy::{self, Proxy};
+use super::{lifecycle, projects};
+use crate::services::progress::Progress;
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 
@@ -94,13 +96,13 @@ fn cloudflared_exe_path() -> Result<PathBuf, AppError> {
 /// Idempotent, like `binaries::install` — a share that's about to start
 /// checks this first every time, and the common case after the first run is
 /// "already there".
-pub async fn ensure_installed(app: &AppHandle) -> Result<PathBuf, AppError> {
+pub async fn ensure_installed(progress: &Progress) -> Result<PathBuf, AppError> {
     let exe = cloudflared_exe_path()?;
     if exe.is_file() {
         return Ok(exe);
     }
 
-    let bytes = binaries::download(app, "cloudflared", CLOUDFLARED_URL).await?;
+    let bytes = binaries::download(progress, "cloudflared", CLOUDFLARED_URL).await?;
     binaries::verify_checksum("cloudflared", CLOUDFLARED_SHA256, &bytes)?;
 
     let dir = exe
@@ -302,6 +304,32 @@ pub fn close_all() {
     shares().clear();
 }
 
+/// Shares the project `project` names publicly through a Cloudflare Quick
+/// Tunnel and returns its URL — or the URL of one already running for it.
+/// Downloads `cloudflared` first if it isn't there, with a `Progress` for
+/// `actor`. Recorded with who asked.
+pub async fn share_project(ctx: &Ctx, project: &str, actor: Actor) -> Result<String, AppError> {
+    let project = projects::resolve(ctx, project)?;
+    let result = async {
+        let exe = ensure_installed(&ctx.progress(actor.clone())).await?;
+        start(&exe, &project.id).await
+    }
+    .await;
+    lifecycle::record(ctx, actor, Domain::Share, "start", &project.id, &result);
+    result
+}
+
+/// Stops sharing project `project_id`, if it's shared. Takes the id as the
+/// Projects page has it — the project may be gone already, and its tunnel
+/// should still close.
+pub fn stop_sharing(ctx: &Ctx, project_id: &str, actor: Actor) {
+    let was_shared = existing_url(project_id).is_some();
+    close(project_id);
+    if was_shared {
+        ctx.record_activity(Change::new(actor, Domain::Share, "stop", project_id));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +342,7 @@ mod tests {
         )
         .await
         .expect_err("an unknown project id must be refused");
-        assert!(matches!(err, AppError::ProjectNotFound(_)), "{err}");
+        assert!(matches!(err, AppError::ProjectNotFound { .. }), "{err}");
     }
 
     #[test]

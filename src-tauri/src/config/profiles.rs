@@ -102,7 +102,14 @@ impl ProfileStore {
         self.profiles
             .iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| AppError::ProfileNotFound(id.to_string()))
+            .ok_or_else(|| AppError::ProfileNotFound {
+                id: id.to_string(),
+                available: self
+                    .profiles
+                    .iter()
+                    .map(|p| crate::services::resolve::label(&p.id, &p.name))
+                    .collect(),
+            })
     }
 
     pub fn default_profile(&self) -> Option<&Profile> {

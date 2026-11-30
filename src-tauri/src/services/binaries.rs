@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
+use crate::services::progress::{self, CancelToken, Progress};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -437,7 +438,7 @@ pub fn list_status() -> Vec<BinaryStatus> {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstallStage {
     Downloading,
@@ -458,14 +459,40 @@ pub struct InstallProgress {
     pub total_bytes: Option<u64>,
 }
 
+impl InstallStage {
+    /// The stage as [`progress::Status::step`] names it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Extracting => "extracting",
+            Self::Installing => "installing",
+            Self::Done => "done",
+        }
+    }
+}
+
 /// Event name the frontend subscribes to via `listen()` for install progress.
+/// Each payload is an [`InstallProgress`] plus the operation's `operationId`
+/// and `actor` (see `services::progress`).
 pub const PROGRESS_EVENT: &str = "binary://install-progress";
 
-pub(crate) fn emit_progress(app: &AppHandle, progress: &InstallProgress) {
-    // Best-effort — a dropped event shouldn't abort an otherwise-fine install.
-    if let Err(err) = app.emit(PROGRESS_EVENT, progress) {
-        log::warn!("failed to emit binary install progress: {err}");
-    }
+/// Reports `update` through `progress`: as a [`PROGRESS_EVENT`] for the
+/// frontend, and as the operation's current step. Best-effort, like every
+/// event: a dropped one shouldn't abort an otherwise-fine install.
+pub(crate) fn emit_progress(progress: &Progress, update: &InstallProgress) {
+    progress.emit(PROGRESS_EVENT, update);
+    let percent = match update.stage {
+        InstallStage::Downloading => progress::percent(update.downloaded_bytes, update.total_bytes),
+        InstallStage::Done => Some(100),
+        _ => None,
+    };
+    progress.step(update.stage.as_str(), percent, None);
+}
+
+/// What a cancelled install says it stopped.
+fn installing(label: &str) -> String {
+    format!("installing {label}")
 }
 
 /// What an install needs to know, whether it came from [`MANIFEST`] or from
@@ -492,19 +519,40 @@ pub struct ArchiveInstall<'a> {
 }
 
 /// Downloads, checksum-verifies, and extracts a portable binary package,
-/// emitting [`PROGRESS_EVENT`] as it goes.
+/// reporting through `progress` as it goes.
 ///
 /// The archive goes to a temporary file, hashed as it arrives, rather than
 /// into memory: PostgreSQL's is close to 400 MB.
-pub async fn install_archive(app: &AppHandle, spec: &ArchiveInstall<'_>) -> Result<(), AppError> {
+///
+/// Stops at `progress`'s cancel token between download chunks, before
+/// extracting and between archive entries, with [`AppError::Cancelled`].
+/// Nothing half done is left: the temporary file goes on every way out, and
+/// a folder that was being extracted into is removed, since it would read as
+/// an installed version on the next scan.
+pub async fn install_archive(
+    progress: &Progress,
+    spec: &ArchiveInstall<'_>,
+) -> Result<(), AppError> {
+    let what = installing(spec.label);
+    progress.check_cancelled(&what)?;
     std::fs::create_dir_all(&spec.dest_dir)
         .map_err(|e| AppError::Io(format!("could not create {}: {e}", spec.dest_dir.display())))?;
 
     let archive = TempDownload::new(spec.id);
-    let (digest, size) = download_to_file(app, spec.id, spec.download_url, &archive.path).await?;
+    let downloaded =
+        download_to_file(progress, spec.id, &what, spec.download_url, &archive.path).await;
+    let (digest, size) = match downloaded {
+        Ok(done) => done,
+        Err(err) => {
+            // Created above for nothing; only an extraction can have put
+            // anything in it.
+            let _ = std::fs::remove_dir(&spec.dest_dir);
+            return Err(err);
+        }
+    };
 
     emit_progress(
-        app,
+        progress,
         &InstallProgress {
             id: spec.id.to_string(),
             stage: InstallStage::Verifying,
@@ -513,9 +561,13 @@ pub async fn install_archive(app: &AppHandle, spec: &ArchiveInstall<'_>) -> Resu
         },
     );
     check_digest(spec.id, spec.sha256, &digest)?;
+    if let Err(err) = progress.check_cancelled(&what) {
+        let _ = std::fs::remove_dir(&spec.dest_dir);
+        return Err(err);
+    }
 
     emit_progress(
-        app,
+        progress,
         &InstallProgress {
             id: spec.id.to_string(),
             stage: InstallStage::Extracting,
@@ -527,11 +579,19 @@ pub async fn install_archive(app: &AppHandle, spec: &ArchiveInstall<'_>) -> Resu
     let archive_path = archive.path.clone();
     let extract_dir = spec.dest_dir.clone();
     let keep: Vec<String> = spec.keep.iter().map(|prefix| prefix.to_string()).collect();
+    let cancel = progress.cancel_token().clone();
+    let extract_what = what.clone();
     let extracted = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&archive_path).map_err(|e| {
             AppError::Extract(format!("could not reopen the downloaded archive: {e}"))
         })?;
-        extract(std::io::BufReader::new(file), &extract_dir, &keep)
+        extract(
+            std::io::BufReader::new(file),
+            &extract_dir,
+            &keep,
+            &cancel,
+            &extract_what,
+        )
     })
     .await
     .map_err(|e| AppError::Extract(format!("extraction task panicked: {e}")))?;
@@ -554,7 +614,7 @@ pub async fn install_archive(app: &AppHandle, spec: &ArchiveInstall<'_>) -> Resu
     }
 
     emit_progress(
-        app,
+        progress,
         &InstallProgress {
             id: spec.id.to_string(),
             stage: InstallStage::Done,
@@ -568,7 +628,7 @@ pub async fn install_archive(app: &AppHandle, spec: &ArchiveInstall<'_>) -> Resu
 
 /// Installs a pinned [`MANIFEST`] entry. Idempotent — if the executable is
 /// already present this returns immediately without hitting the network.
-pub async fn install(app: &AppHandle, id: &str) -> Result<BinaryStatus, AppError> {
+pub async fn install(progress: &Progress, id: &str) -> Result<BinaryStatus, AppError> {
     let pkg = find(id)?;
 
     if is_installed(pkg) {
@@ -576,7 +636,7 @@ pub async fn install(app: &AppHandle, id: &str) -> Result<BinaryStatus, AppError
     }
 
     install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: pkg.id,
             label: pkg.name,
@@ -592,12 +652,19 @@ pub async fn install(app: &AppHandle, id: &str) -> Result<BinaryStatus, AppError
     Ok(status_of(pkg))
 }
 
-/// Downloads `url`, emitting [`PROGRESS_EVENT`] as bytes arrive.
+/// Downloads `url`, emitting [`PROGRESS_EVENT`] as bytes arrive, and
+/// stopping with [`AppError::Cancelled`] if `progress` is cancelled.
 ///
 /// `pub(crate)` rather than private: `services::share` reuses this directly
 /// for cloudflared's bare `.exe` release, which has no archive for
 /// [`install_archive`] to extract.
-pub(crate) async fn download(app: &AppHandle, id: &str, url: &str) -> Result<Vec<u8>, AppError> {
+pub(crate) async fn download(
+    progress: &Progress,
+    id: &str,
+    url: &str,
+) -> Result<Vec<u8>, AppError> {
+    let what = installing(id);
+    progress.check_cancelled(&what)?;
     let response = reqwest::get(url)
         .await
         .map_err(|e| AppError::Download(format!("{url}: {e}")))?;
@@ -612,14 +679,16 @@ pub(crate) async fn download(app: &AppHandle, id: &str, url: &str) -> Result<Vec
     let total_bytes = response.content_length();
     let mut downloaded = Vec::with_capacity(total_bytes.unwrap_or(0) as usize);
     let mut stream = response.bytes_stream();
-    let mut progress = DownloadProgress::new(app, id, total_bytes);
+    let mut reporter = DownloadProgress::new(progress, id, total_bytes);
 
     while let Some(chunk) = stream.next().await {
+        progress.check_cancelled(&what)?;
         let chunk = chunk.map_err(|e| AppError::Download(format!("{url}: {e}")))?;
         downloaded.extend_from_slice(&chunk);
-        progress.report(downloaded.len() as u64);
+        reporter.report(downloaded.len() as u64);
     }
-    progress.finish(downloaded.len() as u64);
+    progress.check_cancelled(&what)?;
+    reporter.finish(downloaded.len() as u64);
 
     Ok(downloaded)
 }
@@ -627,9 +696,14 @@ pub(crate) async fn download(app: &AppHandle, id: &str, url: &str) -> Result<Vec
 /// Downloads `url` into `dest`, hashing it on the way, and returns its
 /// SHA-256 (lowercase hex) and size. [`download`]'s counterpart for archives
 /// too large to hold in memory.
+///
+/// Stops with [`AppError::Cancelled`] (naming `what`) between chunks once
+/// `progress` is cancelled, even after the last one, so a cancel that came
+/// in while the final chunk arrived still wins.
 async fn download_to_file(
-    app: &AppHandle,
+    progress: &Progress,
     id: &str,
+    what: &str,
     url: &str,
     dest: &Path,
 ) -> Result<(String, u64), AppError> {
@@ -649,20 +723,22 @@ async fn download_to_file(
     );
     let mut hasher = Sha256::new();
     let mut written = 0u64;
-    let mut progress = DownloadProgress::new(app, id, response.content_length());
+    let mut reporter = DownloadProgress::new(progress, id, response.content_length());
     let mut stream = response.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
+        progress.check_cancelled(what)?;
         let chunk = chunk.map_err(|e| AppError::Download(format!("{url}: {e}")))?;
         hasher.update(&chunk);
         file.write_all(&chunk)
             .map_err(|e| AppError::Io(format!("could not write {}: {e}", dest.display())))?;
         written += chunk.len() as u64;
-        progress.report(written);
+        reporter.report(written);
     }
+    progress.check_cancelled(what)?;
     file.flush()
         .map_err(|e| AppError::Io(format!("could not write {}: {e}", dest.display())))?;
-    progress.finish(written);
+    reporter.finish(written);
 
     Ok((hex::encode(hasher.finalize()), written))
 }
@@ -677,16 +753,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Emits [`InstallStage::Downloading`] events for one download, at most every
 /// [`PROGRESS_INTERVAL`].
 struct DownloadProgress<'a> {
-    app: &'a AppHandle,
+    progress: &'a Progress,
     id: &'a str,
     total_bytes: Option<u64>,
     last: Option<Instant>,
 }
 
 impl<'a> DownloadProgress<'a> {
-    fn new(app: &'a AppHandle, id: &'a str, total_bytes: Option<u64>) -> Self {
+    fn new(progress: &'a Progress, id: &'a str, total_bytes: Option<u64>) -> Self {
         Self {
-            app,
+            progress,
             id,
             total_bytes,
             last: None,
@@ -712,7 +788,7 @@ impl<'a> DownloadProgress<'a> {
 
     fn emit(&self, downloaded_bytes: u64) {
         emit_progress(
-            self.app,
+            self.progress,
             &InstallProgress {
                 id: self.id.to_string(),
                 stage: InstallStage::Downloading,
@@ -775,14 +851,21 @@ fn wanted(entry_name: &str, keep: &[String]) -> bool {
 
 /// Extracts a zip archive into `dest_dir`, rejecting any entry whose path
 /// would escape it (zip-slip), and skipping any `keep` doesn't ask for.
+///
+/// Checks `cancel` before each entry and stops with [`AppError::Cancelled`]
+/// (naming `what`); cleaning up `dest_dir` is the caller's, as for any other
+/// failure here.
 pub(crate) fn extract<R: Read + Seek>(
     reader: R,
     dest_dir: &Path,
     keep: &[String],
+    cancel: &CancelToken,
+    what: &str,
 ) -> Result<(), AppError> {
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| AppError::Extract(e.to_string()))?;
 
     for i in 0..archive.len() {
+        cancel.check(what)?;
         let mut entry = archive
             .by_index(i)
             .map_err(|e| AppError::Extract(e.to_string()))?;
@@ -822,6 +905,165 @@ pub(crate) fn extract<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Installs from a real (loopback) HTTP download, through the same
+    /// `install_archive` every runtime uses, cancelled at a chosen stage.
+    mod cancelling {
+        use std::io::{Cursor, Write};
+        use std::sync::{Arc, Mutex};
+
+        use serde_json::Value;
+
+        use super::super::*;
+        use crate::services::activity::Actor;
+        use crate::services::ctx::EventSink;
+        use crate::services::progress::{CancelToken, Progress};
+        use crate::utils::test_http::{serve, Reply};
+
+        /// Keeps every install event, and cancels the install as soon as it
+        /// reports `stage`.
+        struct CancelAt {
+            stage: &'static str,
+            token: Mutex<Option<CancelToken>>,
+            stages: Mutex<Vec<String>>,
+        }
+
+        impl EventSink for CancelAt {
+            fn emit(&self, _event: &str, payload: Value) {
+                let stage = payload["stage"].as_str().unwrap_or_default().to_string();
+                if stage == self.stage {
+                    if let Some(token) = self.token.lock().unwrap().as_ref() {
+                        token.cancel();
+                    }
+                }
+                self.stages.lock().unwrap().push(stage);
+            }
+            fn record_telemetry(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: crate::services::telemetry::Payload,
+            ) {
+            }
+        }
+
+        /// A zip big enough to arrive in many chunks, with the executable
+        /// the install looks for.
+        fn archive() -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut buf);
+                let stored = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                writer.start_file("tool.exe", stored).unwrap();
+                writer.write_all(b"MZ").unwrap();
+                for i in 0..64 {
+                    writer
+                        .start_file(format!("lib/part-{i}.bin"), stored)
+                        .unwrap();
+                    writer.write_all(&vec![i as u8; 64 * 1024]).unwrap();
+                }
+                writer.finish().unwrap();
+            }
+            buf.into_inner()
+        }
+
+        fn temp_downloads(id: &str) -> Vec<PathBuf> {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(&format!("rezure-{id}-"))
+                                && name.ends_with(".download")
+                        })
+                })
+                .collect()
+        }
+
+        /// Runs one install cancelled at `stage`; returns its result, the
+        /// stages reported, and where it was installing to.
+        fn install_cancelled_at(
+            stage: &'static str,
+        ) -> (Result<(), AppError>, Vec<String>, PathBuf, String) {
+            let bytes = archive();
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            let server = serve(vec![("/tool.zip", Reply::bytes(&bytes))]);
+            let id = format!("cancel-test-{}", uuid::Uuid::new_v4());
+            let dest = std::env::temp_dir().join(format!("rezure-{id}-dest"));
+
+            let sink = Arc::new(CancelAt {
+                stage,
+                token: Mutex::new(None),
+                stages: Mutex::new(Vec::new()),
+            });
+            let progress = Progress::new(sink.clone(), Actor::Ui);
+            *sink.token.lock().unwrap() = Some(progress.cancel_token().clone());
+
+            let url = format!("{}/tool.zip", server.base_url);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(install_archive(
+                &progress,
+                &ArchiveInstall {
+                    id: &id,
+                    label: "Tool 1.0",
+                    download_url: &url,
+                    sha256: &sha256,
+                    dest_dir: dest.clone(),
+                    exe_relative_path: "tool.exe",
+                    keep: &[],
+                },
+            ));
+            let stages = sink.stages.lock().unwrap().clone();
+            (result, stages, dest, id)
+        }
+
+        #[test]
+        fn an_uncancelled_install_completes() {
+            let (result, stages, dest, id) = install_cancelled_at("never");
+            assert!(result.is_ok(), "{result:?}");
+            assert!(dest.join("tool.exe").is_file());
+            assert_eq!(stages.last().map(String::as_str), Some("done"));
+            assert!(temp_downloads(&id).is_empty());
+            std::fs::remove_dir_all(&dest).unwrap();
+        }
+
+        #[test]
+        fn cancelled_while_downloading_leaves_no_temp_file_and_no_folder() {
+            let (result, stages, dest, id) = install_cancelled_at("downloading");
+
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, AppError::Cancelled(what) if what == "installing Tool 1.0"),
+                "{err:?}"
+            );
+            assert!(!stages.iter().any(|stage| stage == "extracting"));
+            assert!(
+                temp_downloads(&id).is_empty(),
+                "the download was left behind"
+            );
+            assert!(!dest.exists(), "an empty install folder was left behind");
+        }
+
+        #[test]
+        fn cancelled_while_extracting_removes_what_was_extracted() {
+            let (result, stages, dest, id) = install_cancelled_at("extracting");
+
+            assert!(matches!(result, Err(AppError::Cancelled(_))), "{result:?}");
+            assert!(stages.iter().any(|stage| stage == "extracting"));
+            assert!(!stages.iter().any(|stage| stage == "done"));
+            assert!(
+                temp_downloads(&id).is_empty(),
+                "the download was left behind"
+            );
+            assert!(!dest.exists(), "a half-extracted folder was left behind");
+        }
+    }
 
     #[test]
     fn copy_dir_recursive_reproduces_nested_files_and_folders() {

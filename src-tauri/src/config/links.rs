@@ -187,7 +187,10 @@ pub fn remove(store: &mut LinkStore, id: &str) -> Result<(), AppError> {
     let before = store.links.len();
     store.links.retain(|link| link.id != id);
     if store.links.len() == before {
-        return Err(AppError::ProjectNotFound(id.to_string()));
+        return Err(AppError::ProjectNotFound {
+            id: id.to_string(),
+            available: store.links.iter().map(|link| link.id.clone()).collect(),
+        });
     }
     Ok(())
 }
@@ -270,7 +273,7 @@ mod tests {
         let mut store = LinkStore::default();
         assert!(matches!(
             remove(&mut store, "nope"),
-            Err(AppError::ProjectNotFound(_))
+            Err(AppError::ProjectNotFound { .. })
         ));
     }
 

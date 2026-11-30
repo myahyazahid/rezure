@@ -41,7 +41,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::localdb_health;
+use super::activity::{Actor, Domain};
+use super::ctx::Ctx;
+use super::telemetry::Payload;
+use super::{lifecycle, localdb_health, msi};
 use super::{Service, ServiceInfo, ServiceStatus};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
@@ -503,6 +506,83 @@ pub fn pipe_path() -> Result<String, AppError> {
         })
 }
 
+/// The key that guards Rezure's LocalDB instance itself — recreating it,
+/// moving it to another release — beside its `service:sqlserver` key.
+pub const INSTANCE_KEY: &str = "localdb";
+
+/// Deletes Rezure's LocalDB instance, creates it afresh and starts it — for
+/// an instance left broken by an earlier failed start. Detaches whatever
+/// databases the old one had; the UI says so before asking.
+pub fn recreate_instance(ctx: &Ctx, actor: Actor) -> Result<ServiceInfo, AppError> {
+    replace_instance(ctx, actor, "recreate", None)
+}
+
+/// Moves Rezure's LocalDB instance to the installed release `package` names
+/// (its `services::msi` package id), by recreating it there. Like
+/// [`recreate_instance`] this detaches the old instance's databases, and
+/// ones from a newer release can't be attached to an older one.
+pub fn switch_release(ctx: &Ctx, package: &str, actor: Actor) -> Result<ServiceInfo, AppError> {
+    let folder = resolve_release(package)?;
+    replace_instance(ctx, actor, "switch", Some(folder))
+}
+
+/// The LocalDB folder of the release `package` names, if it's one Rezure
+/// offers and it's installed. An unknown one lists the releases there are.
+fn resolve_release(package: &str) -> Result<u32, AppError> {
+    let releases: Vec<&msi::MsiPackage> = msi::PACKAGES
+        .iter()
+        .filter(|pkg| pkg.localdb_folder().is_some())
+        .collect();
+    let Some(pkg) = releases.iter().find(|pkg| pkg.id == package) else {
+        return Err(AppError::InvalidChoice {
+            what: "LocalDB release".to_string(),
+            value: package.to_string(),
+            available: releases.iter().map(|pkg| pkg.id.to_string()).collect(),
+        });
+    };
+    if !pkg.is_installed() {
+        return Err(AppError::BinaryNotInstalled(pkg.name.to_string()));
+    }
+    pkg.localdb_folder()
+        .ok_or_else(|| AppError::UnknownBinary(package.to_string()))
+}
+
+/// [`recreate`] (on `folder`'s release, or the current one), holding both
+/// the instance's and the service's keys, then started — reported as a
+/// start when the user asked, and recorded either way.
+fn replace_instance(
+    ctx: &Ctx,
+    actor: Actor,
+    operation: &str,
+    folder: Option<u32>,
+) -> Result<ServiceInfo, AppError> {
+    let service = ctx.services.find(SERVICE_ID)?;
+    let reported = actor == Actor::Ui;
+    let result = lifecycle::with_keys(
+        ctx,
+        &service,
+        &[INSTANCE_KEY],
+        actor.clone(),
+        operation,
+        |s| {
+            recreate(folder)?;
+            Ok(s.info())
+        },
+    );
+    if reported {
+        match &result {
+            Ok(info) => ctx.record_telemetry(
+                "service.start",
+                Some(&info.name),
+                Payload::StackOf(info.clone()),
+            ),
+            Err(err) => ctx.record_error(err, &format!("localdb.{operation}"), SERVICE_ID),
+        }
+    }
+    lifecycle::record(ctx, actor, Domain::LocalDb, operation, SERVICE_ID, &result);
+    result
+}
+
 /// The LocalDB instance, on the Services page.
 pub struct LocalDbService;
 
@@ -582,6 +662,23 @@ impl Service for LocalDbService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_release_lists_the_ones_rezure_offers() {
+        let err = resolve_release("sqllocaldb-1999").unwrap_err();
+        match err {
+            AppError::InvalidChoice {
+                what, available, ..
+            } => {
+                assert_eq!(what, "LocalDB release");
+                assert!(!available.is_empty());
+                assert!(available
+                    .iter()
+                    .all(|id| msi::find(id).and_then(|pkg| pkg.localdb_folder()).is_some()));
+            }
+            other => panic!("expected InvalidChoice, got {other:?}"),
+        }
+    }
 
     const RUNNING: &str = "Name:               Rezure\r\n\
         Version:            16.0.1000.6\r\n\

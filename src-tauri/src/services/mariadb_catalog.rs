@@ -27,9 +27,12 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::AppHandle;
 
 use super::binaries::{self, ArchiveInstall};
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
+use crate::services::progress::Progress;
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -219,7 +222,7 @@ async fn find(version: &str) -> Result<MariaDbRelease, AppError> {
 ///
 /// Idempotent: a version already on disk returns without touching the
 /// network.
-pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
+pub async fn install(progress: &Progress, version: &str) -> Result<(), AppError> {
     if binaries::discover("mariadb", "mysqld.exe")
         .iter()
         .any(|installed| installed.version == version)
@@ -238,7 +241,7 @@ pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
     let exe_relative = format!("mariadb-{}-winx64/bin/mysqld.exe", release.version);
 
     binaries::install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: &format!("mariadb-{}", release.version),
             label: "MariaDB",
@@ -248,6 +251,19 @@ pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
             exe_relative_path: &exe_relative,
             keep: &[],
         },
+    )
+    .await
+}
+
+/// Installs MariaDB `version` — see [`install`] — holding its install key.
+pub async fn install_version(ctx: &Ctx, version: &str, actor: Actor) -> Result<(), AppError> {
+    installs::run(
+        ctx,
+        "mariadb",
+        version,
+        Domain::DbProfiles,
+        actor,
+        |progress| async move { install(&progress, version).await },
     )
     .await
 }

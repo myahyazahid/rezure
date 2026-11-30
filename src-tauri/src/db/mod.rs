@@ -10,7 +10,7 @@ pub mod projects;
 pub mod telemetry;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
@@ -82,11 +82,16 @@ pub fn init() -> Result<Connection, AppError> {
 }
 
 /// Tauri-managed state holding the single SQLite connection.
-pub struct DbState(pub Mutex<Connection>);
+///
+/// A cheap handle: every clone shares the same connection (and the same
+/// lock), so the copy an action function carries in its `Ctx` (see
+/// `services::ctx`) is the connection commands get through `State`.
+#[derive(Clone)]
+pub struct DbState(pub Arc<Mutex<Connection>>);
 
 impl DbState {
     pub fn new(conn: Connection) -> Self {
-        Self(Mutex::new(conn))
+        Self(Arc::new(Mutex::new(conn)))
     }
 }
 

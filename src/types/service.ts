@@ -1,3 +1,5 @@
+import type { Actor } from './activity'
+
 export type ServiceStatus = 'running' | 'stopped' | 'starting' | 'stopping'
 
 export interface ServiceInfo {
@@ -29,6 +31,20 @@ export interface ServiceInfo {
   /** How to reach a service with no TCP port — SQL Server LocalDB's named
    *  pipe, `(localdb)\Rezure`. Shown in place of the port. */
   endpoint: string | null
+  /** Who is starting, stopping or restarting it right now, if anyone. Only
+   *  on rows from `list_services`; an action's own result leaves it out. */
+  busy?: ServiceBusy | null
+}
+
+/** Who holds a service's lock — mirrors `services::ops_lock::Holder`. */
+export interface ServiceBusy {
+  /** What's being done, as a short verb: `start`, `restart`. */
+  operation: string
+  actor: Actor
+  /** When it began, in milliseconds since the Unix epoch. */
+  since: number
+  /** The same in words: "being restarted by the supervisor (…)". */
+  description: string
 }
 
 /** One row of the Manage services list — mirrors

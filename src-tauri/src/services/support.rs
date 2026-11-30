@@ -271,6 +271,48 @@ pub async fn fetch_ticket_history(device_id: &str) -> Result<Vec<TicketHistoryIt
     Ok(items.into_iter().map(TicketHistoryItem::from).collect())
 }
 
+/// The Support page's form: only the fields the frontend can't derive
+/// itself — the device id and versions are filled in by [`submit`], never
+/// trusted from the caller.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitTicketPayload {
+    pub client_ticket_id: String,
+    pub category: String,
+    pub title: String,
+    pub description: String,
+    pub attachment_paths: Vec<String>,
+    pub include_system_info: bool,
+    pub log_text: Option<String>,
+}
+
+/// Sends the ticket `payload` describes from this device, with the app and
+/// OS versions only when the user ticked "include system info" — see
+/// [`submit_ticket`].
+pub async fn submit(
+    payload: SubmitTicketPayload,
+    device_id: &str,
+    app_version: &str,
+) -> Result<(), AppError> {
+    let (app_version, os_version) = if payload.include_system_info {
+        (Some(app_version), sysinfo::System::long_os_version())
+    } else {
+        (None, None)
+    };
+    submit_ticket(
+        device_id,
+        &payload.client_ticket_id,
+        &payload.category,
+        &payload.title,
+        &payload.description,
+        app_version,
+        os_version.as_deref(),
+        &payload.attachment_paths,
+        payload.log_text.as_deref(),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -34,10 +34,9 @@
 
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
-
 use super::binaries::{self, BinaryStatus, InstallProgress, InstallStage};
 use super::{mssql_localdb, odbc};
+use crate::services::progress::Progress;
 use crate::utils::elevation::{self, Elevated};
 use crate::utils::error::AppError;
 use crate::utils::paths;
@@ -213,9 +212,9 @@ fn staging_dir() -> Result<PathBuf, AppError> {
     Ok(dir)
 }
 
-fn progress(app: &AppHandle, id: &str, stage: InstallStage) {
+fn report(progress: &Progress, id: &str, stage: InstallStage) {
     binaries::emit_progress(
-        app,
+        progress,
         &InstallProgress {
             id: id.to_string(),
             stage,
@@ -291,7 +290,11 @@ fn explain_exit_code(code: i32, log: &Path) -> Option<String> {
 /// Idempotent: a package already present returns without touching the
 /// network or raising a prompt. `license_accepted` must be true — see the
 /// module docs.
-pub async fn install(app: &AppHandle, id: &str, license_accepted: bool) -> Result<(), AppError> {
+pub async fn install(
+    progress: &Progress,
+    id: &str,
+    license_accepted: bool,
+) -> Result<(), AppError> {
     let pkg = find(id).ok_or_else(|| AppError::UnknownBinary(id.to_string()))?;
     if !license_accepted {
         return Err(AppError::LicenseNotAccepted(pkg.name.to_string()));
@@ -300,16 +303,16 @@ pub async fn install(app: &AppHandle, id: &str, license_accepted: bool) -> Resul
         return Ok(());
     }
 
-    let bytes = binaries::download(app, pkg.id, pkg.download_url).await?;
-    progress(app, pkg.id, InstallStage::Verifying);
+    let bytes = binaries::download(progress, pkg.id, pkg.download_url).await?;
+    report(progress, pkg.id, InstallStage::Verifying);
     binaries::verify_checksum(pkg.id, pkg.sha256, &bytes)?;
 
-    progress(app, pkg.id, InstallStage::Installing);
+    report(progress, pkg.id, InstallStage::Installing);
     tokio::task::spawn_blocking(move || run_installer(pkg, &bytes))
         .await
         .map_err(|e| AppError::Io(format!("installer task panicked: {e}")))??;
 
-    progress(app, pkg.id, InstallStage::Done);
+    report(progress, pkg.id, InstallStage::Done);
     log::info!("installed {} {}", pkg.name, pkg.version);
     Ok(())
 }

@@ -7,7 +7,7 @@
 //! and write the in-memory copy, and every write is mirrored to disk.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -336,11 +336,46 @@ fn save_to(path: &Path, settings: &Settings) -> Result<(), AppError> {
         .map_err(|e| AppError::Settings(format!("could not write {}: {e}", path.display())))
 }
 
-pub struct SettingsState(pub Mutex<Settings>);
+/// Tauri-managed state holding the settings loaded at startup.
+///
+/// A cheap handle: every clone shares the same settings, so the copy an
+/// action function carries in its `Ctx` (see `services::ctx`) sees the same
+/// value as the one commands get through `State`.
+///
+/// The second field says where a change is written: `settings.json`, or
+/// nowhere for a test's copy (see [`SettingsState::in_memory`]). Write
+/// through [`SettingsState::persist`] rather than [`save`] directly, so a
+/// test can exercise a change without touching the user's file.
+#[derive(Clone)]
+pub struct SettingsState(pub Arc<Mutex<Settings>>, Persistence);
+
+/// Where [`SettingsState::persist`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persistence {
+    /// `settings.json` — see [`path`].
+    Disk,
+    /// Nowhere: the settings live only as long as the state.
+    Memory,
+}
 
 impl SettingsState {
     pub fn new(settings: Settings) -> Self {
-        Self(Mutex::new(settings))
+        Self(Arc::new(Mutex::new(settings)), Persistence::Disk)
+    }
+
+    /// Settings that are never written anywhere, for a test.
+    pub fn in_memory(settings: Settings) -> Self {
+        Self(Arc::new(Mutex::new(settings)), Persistence::Memory)
+    }
+
+    /// Writes `next` where these settings live. The caller then makes it
+    /// current, under the same lock it read the old value with, so a failed
+    /// write changes nothing.
+    pub fn persist(&self, next: &Settings) -> Result<(), AppError> {
+        match self.1 {
+            Persistence::Disk => save(next),
+            Persistence::Memory => Ok(()),
+        }
     }
 }
 

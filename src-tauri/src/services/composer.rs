@@ -20,10 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
-use tauri::AppHandle;
 
 use super::binaries::{self, InstalledRuntime};
 use super::composer_catalog;
+use super::resolve;
+use super::runtime::{self, Runtime};
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
+use crate::services::php_path::{self, Tool};
+use crate::services::progress::Progress;
 use crate::utils::error::AppError;
 
 const FAMILY: &str = "composer";
@@ -36,6 +42,34 @@ pub struct ComposerVersionStatus {
     pub version: String,
     pub installed: bool,
     pub active: bool,
+}
+
+/// The installed Composer version `version` names: exactly, or as the one
+/// installed version it's the start of (`2.8` for 2.8.4). An error lists the installed
+/// versions, or says which ones a short version fits — see
+/// `services::resolve`.
+pub fn resolve_installed(version: &str) -> Result<InstalledRuntime, AppError> {
+    resolve::version(
+        "Composer version",
+        version,
+        installed()
+            .into_iter()
+            .map(|runtime| (runtime.version.clone(), runtime))
+            .collect(),
+        |version, available| AppError::ComposerVersionNotFound { version, available },
+    )
+}
+
+/// The error for `version` not being installed, listing the versions that
+/// are.
+pub fn not_installed(version: &str) -> AppError {
+    AppError::ComposerVersionNotFound {
+        version: version.to_string(),
+        available: installed()
+            .into_iter()
+            .map(|runtime| runtime.version)
+            .collect(),
+    }
 }
 
 /// Every Composer version currently on disk, newest first.
@@ -83,18 +117,12 @@ pub fn active_exe() -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == active)
         .map(|runtime| runtime.exe)
-        .ok_or_else(|| AppError::CatalogVersionNotFound {
-            runtime: "composer".to_string(),
-            version: active,
-        })
+        .ok_or_else(|| not_installed(&active))
 }
 
 pub fn set_active(version: &str) -> Result<Vec<ComposerVersionStatus>, AppError> {
     if !installed().iter().any(|runtime| runtime.version == version) {
-        return Err(AppError::CatalogVersionNotFound {
-            runtime: "composer".to_string(),
-            version: version.to_string(),
-        });
+        return Err(not_installed(version));
     }
     *active_cell().lock().unwrap() = version.to_string();
     Ok(list())
@@ -190,7 +218,7 @@ pub fn bin_dir() -> Option<PathBuf> {
 /// (which always extracts). There's no extraction stage to report because
 /// there's nothing to extract.
 pub async fn install(
-    app: &AppHandle,
+    progress: &Progress,
     version: &str,
 ) -> Result<Vec<ComposerVersionStatus>, AppError> {
     if installed().iter().any(|runtime| runtime.version == version) {
@@ -201,18 +229,18 @@ pub async fn install(
     let sha256 = composer_catalog::checksum_for(&release).await?;
 
     let id = format!("composer-{version}");
-    let bytes = binaries::download(app, &id, &release.download_url).await?;
+    let bytes = binaries::download(progress, &id, &release.download_url).await?;
     binaries::verify_checksum(&id, &sha256, &bytes)?;
     write_version(version, &bytes)?;
 
     Ok(list())
 }
 
-/// Same download-verify-write as [`install`], but with no [`AppHandle`] and
+/// Same download-verify-write as [`install`], but with no [`Progress`] and
 /// no progress events — for `services::scaffold::ensure_composer`'s lazy
 /// self-heal, which never reported progress for this even before this
 /// module existed (there was no per-version download to report on) and has
-/// no `AppHandle` in scope to report through.
+/// no `Progress` in scope to report through.
 pub async fn install_silent(version: &str) -> Result<PathBuf, AppError> {
     if let Some(existing) = installed().into_iter().find(|r| r.version == version) {
         return Ok(existing.exe);
@@ -233,6 +261,39 @@ pub async fn install_silent(version: &str) -> Result<PathBuf, AppError> {
 
     binaries::verify_checksum(&format!("composer-{version}"), &sha256, &bytes)?;
     write_version(version, &bytes)
+}
+
+/// Switches the active Composer version, re-pointing the global
+/// `composer` link when it's on — see `runtime::switch_active`.
+pub fn switch_active(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<ComposerVersionStatus>, AppError> {
+    runtime::switch_active(ctx, Runtime::Composer, version, actor)?;
+    Ok(list())
+}
+
+/// Installs Composer `version` — see [`install`] — holding its install key,
+/// then re-points the global `composer` link: the first install is what
+/// gives an already-enabled link something to point at.
+pub async fn install_version(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<ComposerVersionStatus>, AppError> {
+    let versions = installs::run(
+        ctx,
+        "composer",
+        version,
+        Domain::Composer,
+        actor,
+        |progress| async move { install(&progress, version).await },
+    )
+    .await?;
+    // Reads the registry and may create a junction, both through PowerShell.
+    let _ = tokio::task::spawn_blocking(|| php_path::refresh_tool_link(Tool::Composer)).await;
+    Ok(versions)
 }
 
 #[cfg(test)]
@@ -276,7 +337,7 @@ mod tests {
     fn set_active_rejects_a_version_that_isnt_on_disk() {
         assert!(matches!(
             set_active("0.0.0-not-installed"),
-            Err(AppError::CatalogVersionNotFound { .. })
+            Err(AppError::ComposerVersionNotFound { .. })
         ));
     }
 }

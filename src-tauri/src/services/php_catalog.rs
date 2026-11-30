@@ -173,7 +173,10 @@ pub async fn find(version: &str) -> Result<PhpRelease, AppError> {
         .await?
         .into_iter()
         .find(|release| release.version == version)
-        .ok_or_else(|| AppError::PhpVersionNotFound(version.to_string()))
+        .ok_or_else(|| AppError::CatalogVersionNotFound {
+            runtime: "PHP".to_string(),
+            version: version.to_string(),
+        })
 }
 
 #[cfg(test)]

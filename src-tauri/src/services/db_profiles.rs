@@ -17,8 +17,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::Serialize;
 
+use super::activity::{Actor, Change, Domain};
 use super::binaries::{self, InstalledRuntime};
+use super::ctx::Ctx;
 use super::db_engine::{self, Engine, SERVER_EXE};
+use super::{lifecycle, ops_lock, resolve, ServiceHandle, ServiceStatus};
 use crate::config::profiles::{self, NewProfile, Profile, ProfileSource, ProfileStore};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
@@ -118,6 +121,22 @@ fn persist(store: &ProfileStore) {
 /// The profile the server runs against right now.
 pub fn active() -> Option<Profile> {
     store().active().cloned()
+}
+
+/// The profile `query` names: its id, or its name ignoring case. For input
+/// that didn't come from the profile list — see `services::resolve`.
+pub fn resolve(query: &str) -> Result<Profile, AppError> {
+    resolve_among(query, &store().profiles)
+}
+
+fn resolve_among(query: &str, profiles: &[Profile]) -> Result<Profile, AppError> {
+    let choices = profiles
+        .iter()
+        .map(|p| resolve::Choice::new(p.id.clone(), p.name.clone(), p.clone()))
+        .collect();
+    resolve::by_name("database profile", query, choices, |id, available| {
+        AppError::ProfileNotFound { id, available }
+    })
 }
 
 pub fn list() -> Vec<ProfileStatus> {
@@ -403,8 +422,9 @@ pub fn check_can_switch_to(profile: &Profile) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Points the switcher at `id` after [`check_can_switch_to`] has passed.
-/// Restarting the server is the caller's job — see `commands::db_profiles`.
+/// Points the switcher at `id` after [`check_can_switch_to`] has passed,
+/// and saves that. Only the store: stopping and starting the server around
+/// it, and rolling back when the new datadir won't start, is [`switch`]'s.
 pub fn set_active(id: &str) -> Result<Profile, AppError> {
     let mut store = store();
     let profile = store.find(id)?.clone();
@@ -665,9 +685,313 @@ fn server_version(exe: &Path) -> Option<String> {
     binaries::version_from_folder_name(token)
 }
 
+// ------------------------------------------------------------------ actions
+
+/// The key for which profile the database server runs on, and the profile
+/// list itself.
+pub const PROFILE_KEY: &str = "db_profile";
+
+/// The database service's id in `ServiceManager` — see
+/// `ProcessService::mariadb`. Still `mariadb` for continuity even though
+/// the profile behind it may be MySQL.
+pub const DB_SERVICE: &str = "mariadb";
+
+/// What a switch did, beyond changing which profile is active.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchResult {
+    pub profiles: Vec<ProfileStatus>,
+    /// True when the server is up and serving the new profile.
+    pub running: bool,
+    /// Set when the profile switched but the server wouldn't start on it.
+    ///
+    /// Only reachable when nothing was running beforehand: if a server that
+    /// *was* running fails to come back, the whole switch is rolled back and
+    /// this returns an error instead.
+    pub start_error: Option<String>,
+}
+
+/// The parts of a switch that read or write the saved profiles and the
+/// Databases page's target. Behind a trait so the switch's sequence can be
+/// tested without the real `profiles.json`, `connections.json` or datadirs.
+pub trait ProfileSystem {
+    /// The profile `query` names — see [`resolve`].
+    fn resolve(&self, query: &str) -> Result<Profile, AppError>;
+    /// Whether `target` can be switched to — see [`check_can_switch_to`].
+    fn check(&self, target: &Profile) -> Result<(), AppError>;
+    /// The active profile.
+    fn active(&self) -> Option<Profile>;
+    /// Makes `id` the active profile, and saves that.
+    fn set_active(&self, id: &str) -> Result<(), AppError>;
+    /// Points the Databases page back at the local server.
+    fn use_local_server(&self);
+    /// Every profile, for the result.
+    fn list(&self) -> Vec<ProfileStatus>;
+}
+
+/// The real [`ProfileSystem`]: the saved profile store and connections.
+pub struct SavedProfiles;
+
+impl ProfileSystem for SavedProfiles {
+    fn resolve(&self, query: &str) -> Result<Profile, AppError> {
+        resolve(query)
+    }
+    fn check(&self, target: &Profile) -> Result<(), AppError> {
+        check_can_switch_to(target)
+    }
+    fn active(&self) -> Option<Profile> {
+        active()
+    }
+    fn set_active(&self, id: &str) -> Result<(), AppError> {
+        set_active(id).map(|_| ())
+    }
+    fn use_local_server(&self) {
+        super::connections::clear_active();
+    }
+    fn list(&self) -> Vec<ProfileStatus> {
+        list()
+    }
+}
+
+/// Points the one database server at the datadir of the profile `query`
+/// names.
+///
+/// The sequence, and why it's in this order:
+///
+/// 1. **Gate first.** [`check_can_switch_to`] refuses a datadir written by
+///    the other engine, one with no compatible binary installed, or one
+///    another application still has open — *before* anything is stopped,
+///    so a refused switch costs the user nothing.
+/// 2. **Local again.** Picking a datadir is the user saying they want to
+///    look at local data; a remote connection left selected would list
+///    another server's schemas under a switcher that claims this profile.
+/// 3. **Stop cleanly.** `ProcessService::stop` asks the server to shut down
+///    and only force-kills if it won't.
+/// 4. **Point and start.** The datadir, port and binary are re-resolved from
+///    the now-active profile at spawn time. The server is started even if it
+///    was stopped beforehand: picking a profile is the user saying they want
+///    to use that database.
+/// 5. **Roll back on failure.** If the new profile won't start *and there
+///    was a working server before*, the previous profile is made active
+///    again and restarted, so a failed switch leaves a database rather than
+///    none ([`AppError::SwitchRolledBack`]). When nothing was running there
+///    is nothing to restore: the chosen profile stays selected and the start
+///    failure is reported in the result.
+///
+/// Holds `db_profile`, the server's key and `config:connections` for the
+/// whole of it. The stop and starts are recorded as the server's; the
+/// switch itself under `DbProfiles`. Blocks for as long as a clean shutdown
+/// takes.
+pub fn switch(ctx: &Ctx, query: &str, actor: Actor) -> Result<SwitchResult, AppError> {
+    switch_on(ctx, &SavedProfiles, query, actor)
+}
+
+fn switch_on(
+    ctx: &Ctx,
+    system: &dyn ProfileSystem,
+    query: &str,
+    actor: Actor,
+) -> Result<SwitchResult, AppError> {
+    let target = system.resolve(query)?;
+    let service = ctx.services.find(DB_SERVICE)?;
+    let _held = ctx.ops.acquire(
+        &[
+            PROFILE_KEY.to_string(),
+            ops_lock::service_key(DB_SERVICE),
+            super::connections::CONNECTIONS_KEY.to_string(),
+        ],
+        actor.clone(),
+        "switch",
+        lifecycle::mode_for(&actor),
+    )?;
+
+    let result = switch_locked(ctx, system, &target, &service, &actor);
+
+    let change = Change::new(actor, Domain::DbProfiles, "switch", &target.id);
+    ctx.record_activity(match &result {
+        Ok(SwitchResult {
+            start_error: Some(err),
+            ..
+        }) => change.detail(format!("{} - not started: {err}", target.name)),
+        Ok(_) => change.detail(target.name.clone()),
+        Err(err) => change.failed(err.to_string()),
+    });
+    result
+}
+
+/// [`switch`]'s steps, with its keys held.
+fn switch_locked(
+    ctx: &Ctx,
+    system: &dyn ProfileSystem,
+    target: &Profile,
+    service: &ServiceHandle,
+    actor: &Actor,
+) -> Result<SwitchResult, AppError> {
+    system.check(target)?;
+    system.use_local_server();
+
+    let previous = system.active();
+    let was_running = service.info().status == ServiceStatus::Running;
+    if was_running {
+        let stopped = service.stop();
+        lifecycle::record(
+            ctx,
+            actor.clone(),
+            Domain::Services,
+            "stop",
+            DB_SERVICE,
+            &stopped,
+        );
+        stopped?;
+    }
+
+    system.set_active(&target.id)?;
+
+    let started = service.start();
+    lifecycle::record(
+        ctx,
+        actor.clone(),
+        Domain::Services,
+        "start",
+        DB_SERVICE,
+        &started,
+    );
+    let start_err = match started {
+        Ok(_) => {
+            return Ok(SwitchResult {
+                profiles: system.list(),
+                running: true,
+                start_error: None,
+            })
+        }
+        Err(err) => err,
+    };
+
+    // Nothing was running, so there is no working database to restore — and
+    // the profile the user picked is still the one they want.
+    if !was_running {
+        return Ok(SwitchResult {
+            profiles: system.list(),
+            running: false,
+            start_error: Some(start_err.to_string()),
+        });
+    }
+
+    // There was a working database a moment ago. Put it back.
+    let restored = previous.as_ref().map(|profile| profile.name.clone());
+    if let Some(previous) = &previous {
+        if let Err(err) = system.set_active(&previous.id) {
+            log::error!("rollback couldn't reselect the previous profile: {err}");
+        }
+        let restarted = service.start();
+        lifecycle::record(
+            ctx,
+            actor.clone(),
+            Domain::Services,
+            "start",
+            DB_SERVICE,
+            &restarted,
+        );
+        if let Err(err) = restarted {
+            log::error!("rollback failed to restart the previous profile: {err}");
+        }
+    }
+    Err(AppError::SwitchRolledBack {
+        restored: restored.unwrap_or_else(|| "the previous profile".to_string()),
+        reason: start_err.to_string(),
+    })
+}
+
+/// Saves a new profile — the datadir's engine and a named build are checked
+/// first, see [`add`] — and returns every profile.
+pub fn add_profile(
+    ctx: &Ctx,
+    request: AddProfile,
+    actor: Actor,
+) -> Result<Vec<ProfileStatus>, AppError> {
+    let name = request.name.clone();
+    let held = ctx.ops.acquire(
+        &[PROFILE_KEY],
+        actor.clone(),
+        "add",
+        lifecycle::mode_for(&actor),
+    )?;
+    let result = add(request);
+    drop(held);
+    lifecycle::record(ctx, actor, Domain::DbProfiles, "add", &name, &result);
+    result?;
+    Ok(list())
+}
+
+/// Forgets the profile `query` names (its datadir is left alone) and
+/// returns every profile left.
+pub fn remove_profile(
+    ctx: &Ctx,
+    query: &str,
+    actor: Actor,
+) -> Result<Vec<ProfileStatus>, AppError> {
+    let profile = resolve(query)?;
+    let held = ctx.ops.acquire(
+        &[PROFILE_KEY],
+        actor.clone(),
+        "remove",
+        lifecycle::mode_for(&actor),
+    )?;
+    let result = remove(&profile.id);
+    drop(held);
+    lifecycle::record(
+        ctx,
+        actor,
+        Domain::DbProfiles,
+        "remove",
+        &profile.id,
+        &result,
+    );
+    result?;
+    Ok(list())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(id: &str, name: &str) -> Profile {
+        Profile {
+            id: id.to_string(),
+            name: name.to_string(),
+            datadir_path: format!(r"C:\data\{id}"),
+            engine: Engine::MariaDb,
+            version: "11.8.2".to_string(),
+            port: 3306,
+            source: ProfileSource::Rezure,
+            binary_dir: None,
+            defaults_file: None,
+            is_default: false,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn a_profile_resolves_by_id_or_name_and_lists_them_otherwise() {
+        let profiles = [
+            profile("p-1", "Rezure"),
+            profile("p-2", "Laragon"),
+            profile("p-3", "laragon"),
+        ];
+
+        assert_eq!(resolve_among("p-1", &profiles).unwrap().id, "p-1");
+        assert_eq!(resolve_among("rezure", &profiles).unwrap().id, "p-1");
+
+        let err = resolve_among("xampp", &profiles).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "database profile not found: xampp - choose one of: Rezure (p-1), Laragon (p-2), laragon (p-3)"
+        );
+        assert!(matches!(
+            resolve_among("LARAGON", &profiles),
+            Err(AppError::Ambiguous { .. })
+        ));
+    }
 
     #[test]
     fn a_patch_bump_is_safe_but_a_minor_bump_is_not() {
@@ -994,6 +1318,260 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // -------------------------------------------------------------- switch
+
+    mod switching {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::super::*;
+        use super::profile;
+        use crate::services::activity::Outcome;
+        use crate::services::{Service, ServiceInfo, ServiceManager};
+        use crate::utils::sync::lock;
+
+        type Log = Arc<Mutex<Vec<String>>>;
+
+        /// Saved profiles in memory: which is active is shared with the
+        /// fake server, which can't start on a profile marked broken.
+        struct FakeProfiles {
+            profiles: Vec<Profile>,
+            active: Arc<Mutex<Option<String>>>,
+            refuse: bool,
+            log: Log,
+        }
+
+        impl ProfileSystem for FakeProfiles {
+            fn resolve(&self, query: &str) -> Result<Profile, AppError> {
+                resolve_among(query, &self.profiles)
+            }
+            fn check(&self, target: &Profile) -> Result<(), AppError> {
+                if self.refuse {
+                    return Err(AppError::EngineMismatch {
+                        found: "MySQL".to_string(),
+                        expected: format!("MariaDB for {}", target.name),
+                    });
+                }
+                Ok(())
+            }
+            fn active(&self) -> Option<Profile> {
+                let id = lock(&self.active).clone()?;
+                self.profiles.iter().find(|p| p.id == id).cloned()
+            }
+            fn set_active(&self, id: &str) -> Result<(), AppError> {
+                lock(&self.log).push(format!("select:{id}"));
+                *lock(&self.active) = Some(id.to_string());
+                Ok(())
+            }
+            fn use_local_server(&self) {
+                lock(&self.log).push("use_local".to_string());
+            }
+            fn list(&self) -> Vec<ProfileStatus> {
+                Vec::new()
+            }
+        }
+
+        struct FakeServer {
+            running: AtomicBool,
+            active: Arc<Mutex<Option<String>>>,
+            broken: HashSet<String>,
+            log: Log,
+        }
+
+        impl Service for FakeServer {
+            fn id(&self) -> &str {
+                DB_SERVICE
+            }
+            fn info(&self) -> ServiceInfo {
+                ServiceInfo {
+                    id: DB_SERVICE.to_string(),
+                    name: "MariaDB".to_string(),
+                    category: "Database".to_string(),
+                    status: if self.running.load(Ordering::SeqCst) {
+                        ServiceStatus::Running
+                    } else {
+                        ServiceStatus::Stopped
+                    },
+                    version: String::new(),
+                    port: 3306,
+                    cpu_percent: None,
+                    cpu_history: Vec::new(),
+                    workers: None,
+                    ports: vec![3306],
+                    installed: true,
+                    install_id: None,
+                    web_url: None,
+                    endpoint: None,
+                }
+            }
+            fn start(&self) -> Result<ServiceInfo, AppError> {
+                let on = lock(&self.active).clone().unwrap_or_default();
+                lock(&self.log).push(format!("start:{on}"));
+                if self.broken.contains(&on) {
+                    return Err(AppError::ProcessSpawnFailed {
+                        name: "MariaDB".to_string(),
+                        reason: "the datadir needs crash recovery".to_string(),
+                    });
+                }
+                self.running.store(true, Ordering::SeqCst);
+                Ok(self.info())
+            }
+            fn stop(&self) -> Result<ServiceInfo, AppError> {
+                lock(&self.log).push("stop".to_string());
+                self.running.store(false, Ordering::SeqCst);
+                Ok(self.info())
+            }
+        }
+
+        struct Rig {
+            ctx: Ctx,
+            system: FakeProfiles,
+            server: Arc<FakeServer>,
+            log: Log,
+        }
+
+        impl Rig {
+            fn calls(&self) -> Vec<String> {
+                lock(&self.log).clone()
+            }
+            fn active(&self) -> Option<String> {
+                lock(&self.system.active).clone()
+            }
+            fn running(&self) -> bool {
+                self.server.running.load(Ordering::SeqCst)
+            }
+        }
+
+        /// Profiles "Rezure" (p-1, active) and "Laragon" (p-2); the server
+        /// running or not; `broken` profiles won't start.
+        fn rig(running: bool, broken: &[&str], refuse: bool) -> Rig {
+            let log: Log = Arc::new(Mutex::new(Vec::new()));
+            let active = Arc::new(Mutex::new(Some("p-1".to_string())));
+            let server = Arc::new(FakeServer {
+                running: AtomicBool::new(running),
+                active: Arc::clone(&active),
+                broken: broken.iter().map(|id| id.to_string()).collect(),
+                log: Arc::clone(&log),
+            });
+            let (ctx, _) = Ctx::for_test(ServiceManager::new(vec![server.clone()]));
+            let system = FakeProfiles {
+                profiles: vec![profile("p-1", "Rezure"), profile("p-2", "Laragon")],
+                active,
+                refuse,
+                log: Arc::clone(&log),
+            };
+            Rig {
+                ctx,
+                system,
+                server,
+                log,
+            }
+        }
+
+        #[test]
+        fn a_switch_stops_points_and_starts_the_server() {
+            let r = rig(true, &[], false);
+
+            let result = switch_on(&r.ctx, &r.system, "Laragon", Actor::Ui).unwrap();
+
+            assert!(result.running && result.start_error.is_none());
+            assert_eq!(r.calls(), ["use_local", "stop", "select:p-2", "start:p-2"]);
+            assert_eq!(r.active().as_deref(), Some("p-2"));
+            let actions: Vec<(Domain, String)> = r
+                .ctx
+                .activity
+                .after(0)
+                .into_iter()
+                .map(|e| (e.domain, e.action))
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    (Domain::Services, "stop".to_string()),
+                    (Domain::Services, "start".to_string()),
+                    (Domain::DbProfiles, "switch".to_string()),
+                ]
+            );
+            assert!(r.ctx.ops.holder(PROFILE_KEY).is_none());
+        }
+
+        /// There was a working database: a profile that won't start gives
+        /// it back, and the switch is an error saying so.
+        #[test]
+        fn a_profile_that_wont_start_rolls_back_to_the_one_before() {
+            let r = rig(true, &["p-2"], false);
+
+            let err = switch_on(&r.ctx, &r.system, "p-2", Actor::Ui).unwrap_err();
+
+            match &err {
+                AppError::SwitchRolledBack { restored, reason } => {
+                    assert_eq!(restored, "Rezure");
+                    assert!(reason.contains("crash recovery"), "{reason}");
+                }
+                other => panic!("expected SwitchRolledBack, got {other:?}"),
+            }
+            assert_eq!(
+                r.calls(),
+                [
+                    "use_local",
+                    "stop",
+                    "select:p-2",
+                    "start:p-2",
+                    "select:p-1",
+                    "start:p-1"
+                ]
+            );
+            assert_eq!(r.active().as_deref(), Some("p-1"));
+            assert!(r.running());
+            let switch = r.ctx.activity.after(0).pop().unwrap();
+            assert!(matches!(switch.outcome, Outcome::Failed { .. }));
+        }
+
+        /// Nothing was running, so nothing to give back: the chosen profile
+        /// stays chosen, and the start failure comes back in the result.
+        #[test]
+        fn with_no_server_before_a_failed_start_keeps_the_choice() {
+            let r = rig(false, &["p-2"], false);
+
+            let result = switch_on(&r.ctx, &r.system, "p-2", Actor::Ui).unwrap();
+
+            assert!(!result.running);
+            assert!(result.start_error.unwrap().contains("crash recovery"));
+            assert_eq!(r.calls(), ["use_local", "select:p-2", "start:p-2"]);
+            assert_eq!(r.active().as_deref(), Some("p-2"));
+            assert!(!r.running());
+        }
+
+        /// The gate refuses before anything is touched: the server keeps
+        /// running on the profile it had, and the Databases page keeps its
+        /// target.
+        #[test]
+        fn a_refused_check_stops_nothing() {
+            let r = rig(true, &[], true);
+
+            let err = switch_on(&r.ctx, &r.system, "p-2", Actor::Ui).unwrap_err();
+
+            assert!(matches!(err, AppError::EngineMismatch { .. }), "{err:?}");
+            assert!(r.calls().is_empty());
+            assert!(r.running());
+            assert_eq!(r.active().as_deref(), Some("p-1"));
+            let entries = r.ctx.activity.after(0);
+            assert_eq!(entries.len(), 1);
+            assert!(matches!(entries[0].outcome, Outcome::Failed { .. }));
+        }
+
+        #[test]
+        fn an_unknown_profile_lists_the_ones_there_are() {
+            let r = rig(true, &[], false);
+
+            let err = switch_on(&r.ctx, &r.system, "xampp", Actor::Ui).unwrap_err();
+
+            assert!(matches!(err, AppError::ProfileNotFound { .. }));
+            assert!(r.calls().is_empty());
         }
     }
 }

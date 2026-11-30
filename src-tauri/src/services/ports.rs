@@ -21,7 +21,9 @@ use std::process::Command;
 use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use super::activity::{Actor, Change, Domain};
 use super::binaries;
+use super::ctx::Ctx;
 use super::windows_services::{self, WindowsService};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
@@ -294,6 +296,29 @@ fn label_for(path: Option<&str>) -> Option<&'static str> {
 /// A port can have more than one holder — one process on `127.0.0.1` and
 /// another on `::1` — so this goes round again for the next one, a few
 /// times at most.
+/// The Services page's "take the port back": [`reclaim`]s `port`, then
+/// reports who (if anyone) still holds it. Recorded with whatever held it,
+/// since stopping someone else's process is worth knowing about later.
+pub fn free(
+    ctx: &Ctx,
+    port: u16,
+    disable_autostart: bool,
+    actor: Actor,
+) -> Result<Option<PortHolder>, AppError> {
+    let before = holder(port);
+    let result = reclaim(port, disable_autostart);
+    let mut change = Change::new(actor, Domain::Services, "free_port", port.to_string());
+    if let Some(before) = &before {
+        change = change.detail(before.description.clone());
+    }
+    if let Err(err) = &result {
+        change = change.failed(err.to_string());
+    }
+    ctx.record_activity(change);
+    result?;
+    Ok(holder(port))
+}
+
 pub fn reclaim(port: u16, disable_autostart: bool) -> Result<(), AppError> {
     let mut stopped: Vec<u32> = Vec::new();
     for _ in 0..3 {

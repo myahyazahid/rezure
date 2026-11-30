@@ -31,9 +31,11 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use super::activity::Actor;
+use super::ctx::Ctx;
 use super::windows_service_control;
 use super::windows_services::{self, ServiceState};
-use super::{binaries, postgres, postgres_roles, ServiceManager, ServiceStatus};
+use super::{binaries, lifecycle, postgres, postgres_roles, ServiceStatus};
 use crate::utils::command::HiddenWindow;
 use crate::utils::elevation::{self, Logged};
 use crate::utils::error::AppError;
@@ -553,7 +555,8 @@ fn run_elevated(stem: &str, statements: &str) -> Result<(), AppError> {
 /// takes. Safe to run again: the role is brought in line rather than
 /// re-created, and the first backup of `odoo.conf` is the one kept.
 pub fn connect(
-    manager: &ServiceManager,
+    ctx: &Ctx,
+    actor: Actor,
     dir: &str,
     options: &ConnectOptions,
 ) -> Result<Vec<OdooInstall>, AppError> {
@@ -645,10 +648,7 @@ pub fn connect(
     }
 
     // Now that 5432 is free of Odoo's own server.
-    let server = manager.find(postgres::SERVICE_ID)?;
-    if server.info().status == ServiceStatus::Stopped {
-        server.start()?;
-    }
+    start_postgres(ctx, actor)?;
     postgres_roles::ensure(ODOO_ROLE, Some(&password), true)?;
     Ok(detect())
 }
@@ -656,7 +656,7 @@ pub fn connect(
 /// Puts back the `odoo.conf` [`connect`] replaced, and Odoo's own PostgreSQL
 /// service if it turned that off — stopping Rezure's PostgreSQL first, since
 /// both want port 5432.
-pub fn restore(manager: &ServiceManager, dir: &str) -> Result<Vec<OdooInstall>, AppError> {
+pub fn restore(ctx: &Ctx, actor: Actor, dir: &str) -> Result<Vec<OdooInstall>, AppError> {
     let install = find(dir)?;
     let conf = PathBuf::from(&install.conf_path);
     let backup = backup_path(&conf);
@@ -670,9 +670,9 @@ pub fn restore(manager: &ServiceManager, dir: &str) -> Result<Vec<OdooInstall>, 
     let mut state = read_state();
     let reenable = state.get(&install.conf_path).cloned();
     if reenable.is_some() {
-        let server = manager.find(postgres::SERVICE_ID)?;
+        let server = ctx.services.find(postgres::SERVICE_ID)?;
         if server.info().status != ServiceStatus::Stopped {
-            server.stop()?;
+            lifecycle::stop_unreported(ctx, postgres::SERVICE_ID, actor)?;
         }
     }
 
@@ -741,7 +741,8 @@ fn outcome(result: std::io::Result<windows_service_control::Outcome>) -> Result<
 /// Starting brings Rezure's PostgreSQL up first when Odoo is connected to
 /// it: an Odoo with no database only answers every page with an error.
 pub fn control(
-    manager: &ServiceManager,
+    ctx: &Ctx,
+    actor: Actor,
     dir: &str,
     action: windows_service_control::Action,
 ) -> Result<Vec<OdooInstall>, AppError> {
@@ -749,7 +750,7 @@ pub fn control(
     let install = find(dir)?;
     let service = service_of(&install)?;
     if install.uses_rezure && matches!(action, Action::Start | Action::Restart) {
-        start_postgres(manager)?;
+        start_postgres(ctx, actor)?;
         // Cheap and idempotent, and the one thing that otherwise leaves a
         // started Odoo answering every page with "role does not exist".
         if let Err(err) = ensure_login(&install) {
@@ -764,10 +765,12 @@ pub fn control(
     Ok(detect())
 }
 
-fn start_postgres(manager: &ServiceManager) -> Result<(), AppError> {
-    let server = manager.find(postgres::SERVICE_ID)?;
+/// Starts Rezure's PostgreSQL if it's stopped, through `lifecycle` so it
+/// can't overlap a start or stop from the Services page.
+fn start_postgres(ctx: &Ctx, actor: Actor) -> Result<(), AppError> {
+    let server = ctx.services.find(postgres::SERVICE_ID)?;
     if server.info().status == ServiceStatus::Stopped {
-        server.start()?;
+        lifecycle::start_unreported(ctx, postgres::SERVICE_ID, actor)?;
     }
     Ok(())
 }
@@ -792,9 +795,9 @@ fn ensure_login(install: &OdooInstall) -> Result<(), AppError> {
 /// Recreates Odoo's login on Rezure's PostgreSQL when it has gone missing
 /// (see [`OdooInstall::login_missing`]) — from `odoo.conf` as it stands, so
 /// nothing under Program Files changes and no admin prompt is needed.
-pub fn repair_login(manager: &ServiceManager, dir: &str) -> Result<Vec<OdooInstall>, AppError> {
+pub fn repair_login(ctx: &Ctx, actor: Actor, dir: &str) -> Result<Vec<OdooInstall>, AppError> {
     let install = find(dir)?;
-    start_postgres(manager)?;
+    start_postgres(ctx, actor)?;
     ensure_login(&install)?;
     log::info!("recreated Odoo's login on Rezure's PostgreSQL");
     Ok(detect())

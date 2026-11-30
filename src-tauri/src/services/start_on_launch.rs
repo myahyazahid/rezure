@@ -8,34 +8,40 @@
 //! service here, with Start with Windows on, covers that. Per service rather
 //! than one switch for all, since it's usually one database that's needed.
 
-use crate::config::settings::{self, SettingsState};
-use crate::services::{dev_servers, service_visibility, ServiceManager, ServiceStatus};
+use crate::config::settings;
+use crate::services::activity::{Actor, Change, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::lifecycle;
+use crate::services::{service_visibility, ServiceStatus};
 use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
-/// Marks `id` to start, or not, when Rezure opens. Only the ids the
-/// Services page lists by themselves: a pooled PHP version starts with PHP,
-/// and a dev server only ever for its project.
-pub fn set(
-    manager: &ServiceManager,
-    state: &SettingsState,
-    id: &str,
-    on: bool,
-) -> Result<settings::Settings, AppError> {
-    if service_visibility::group_of(id) != id
-        || dev_servers::is_dev_service(id)
-        || manager.find(id).is_err()
-    {
-        return Err(AppError::ServiceNotFound(id.to_string()));
-    }
+/// Marks the service `query` names to start, or not, when Rezure opens,
+/// and returns the settings as they then stand. Only the ids the Services
+/// page lists by themselves: a pooled PHP version starts with PHP, and a
+/// dev server only ever for its project — see
+/// `service_visibility::resolve_listable`.
+pub fn set(ctx: &Ctx, query: &str, on: bool, actor: Actor) -> Result<settings::Settings, AppError> {
+    let id = service_visibility::resolve_listable(ctx, query)?;
 
-    let mut current = state.0.lock().unwrap();
-    let mut next = current.clone();
-    next.start_on_launch.retain(|s| s != id);
-    if on {
-        next.start_on_launch.push(id.to_string());
-    }
-    settings::save(&next)?;
-    *current = next.clone();
+    let next = {
+        let mut current = lock(&ctx.settings.0);
+        let mut next = current.clone();
+        next.start_on_launch.retain(|s| *s != id);
+        if on {
+            next.start_on_launch.push(id.clone());
+        }
+        ctx.settings.persist(&next)?;
+        *current = next.clone();
+        next
+    };
+    ctx.record_activity(
+        Change::new(actor, Domain::Settings, "start_on_launch", &id).detail(if on {
+            "on"
+        } else {
+            "off"
+        }),
+    );
     Ok(next)
 }
 
@@ -43,12 +49,16 @@ pub fn set(
 /// not installed, or already running (a previous session's orphan is
 /// `start`'s to deal with). A failure is logged and doesn't stop the rest —
 /// the Services page shows each one's state either way.
-pub fn start_marked(manager: &ServiceManager, marked: &[String], hidden: &[String]) {
+///
+/// Each start goes through [`lifecycle::start`] as [`Actor::Startup`], so a
+/// click on the same row while Rezure is still opening waits for it rather
+/// than starting a second server.
+pub fn start_marked(ctx: &Ctx, marked: &[String], hidden: &[String]) {
     for id in marked {
         if hidden.contains(id) {
             continue;
         }
-        let Ok(service) = manager.find(id) else {
+        let Ok(service) = ctx.services.find(id) else {
             log::warn!("{id} is set to start with Rezure but no longer exists");
             continue;
         };
@@ -56,7 +66,7 @@ pub fn start_marked(manager: &ServiceManager, marked: &[String], hidden: &[Strin
         if !info.installed || info.status != ServiceStatus::Stopped {
             continue;
         }
-        match service.start() {
+        match lifecycle::start(ctx, id, Actor::Startup) {
             Ok(_) => log::info!("started {id} on launch"),
             Err(err) => log::warn!("could not start {id} on launch: {err}"),
         }
@@ -66,6 +76,7 @@ pub fn start_marked(manager: &ServiceManager, marked: &[String], hidden: &[Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::ServiceManager;
     use crate::services::{Service, ServiceHandle, ServiceInfo};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -142,7 +153,8 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        start_marked(&manager, &marked, &["sqlserver".to_string()]);
+        let (ctx, _) = Ctx::for_test(manager.clone());
+        start_marked(&ctx, &marked, &["sqlserver".to_string()]);
 
         // postgres only: mariadb isn't marked, mailpit isn't installed, nginx
         // already runs, sqlserver is hidden, and "gone" doesn't exist.
@@ -155,5 +167,34 @@ mod tests {
             manager.find("mariadb").unwrap().info().status,
             ServiceStatus::Stopped
         );
+    }
+
+    /// Marked or unmarked by name, saved, and recorded; a pooled PHP
+    /// version is refused like an unknown id.
+    #[test]
+    fn marking_a_service_saves_it_and_records_who() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(vec![
+            fake("postgres", true, false, &starts),
+            fake("php-8.2.0", true, false, &starts),
+        ]));
+
+        let settings = set(&ctx, "postgres", true, Actor::Ui).unwrap();
+        assert_eq!(settings.start_on_launch, ["postgres"]);
+        assert_eq!(lock(&ctx.settings.0).start_on_launch, ["postgres"]);
+        let entry = &ctx.activity.after(0)[0];
+        assert_eq!(
+            (entry.domain, entry.action.as_str(), entry.detail.as_deref()),
+            (Domain::Settings, "start_on_launch", Some("on"))
+        );
+
+        assert!(set(&ctx, "postgres", false, Actor::Ui)
+            .unwrap()
+            .start_on_launch
+            .is_empty());
+        assert!(matches!(
+            set(&ctx, "php-8.2.0", true, Actor::Ui),
+            Err(AppError::ServiceNotFound { .. })
+        ));
     }
 }

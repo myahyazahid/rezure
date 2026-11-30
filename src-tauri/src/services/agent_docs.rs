@@ -17,16 +17,16 @@
 //! own config. A file there that doesn't start with Rezure's marker belongs
 //! to someone else and is left alone, the same rule `ca_bundle` follows.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::db::projects::{ProjectInfo, ProjectKind};
-use crate::db::{self, DbState};
+use crate::services::ctx::Ctx;
 use crate::services::frameworks::ServeProfile;
-use crate::services::{db_profiles, mssql_localdb, php, postgres, projects};
+use crate::services::{db_profiles, mssql_localdb, php, php_pool, postgres, projects};
 use crate::utils::paths;
 
 /// The full guide, with `{{home}}` and `{{version}}` filled in on write.
@@ -104,7 +104,14 @@ fn refresh(app: &AppHandle) {
             return;
         }
     };
-    let state = gather(app, &home);
+    let ctx = match Ctx::from_app(app) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            log::warn!("agent docs: Rezure isn't ready yet: {err}");
+            return;
+        }
+    };
+    let state = gather(&ctx, &app.package_info().version.to_string(), &home);
 
     write_owned(&home.join("AGENTS.md"), &render_agents_md(&state));
     write_owned(&home.join("CLAUDE.md"), &render_claude_md());
@@ -114,32 +121,24 @@ fn refresh(app: &AppHandle) {
     );
 }
 
-fn gather(app: &AppHandle, home: &Path) -> MachineState {
+fn gather(ctx: &Ctx, app_version: &str, home: &Path) -> MachineState {
     let active_php = php::active_id();
     let installed_php: BTreeSet<String> = php::installed()
         .into_iter()
         .map(|runtime| runtime.version)
         .collect();
 
-    let pins = app
-        .try_state::<DbState>()
-        .and_then(|db| {
-            let conn = db.0.lock().unwrap();
-            db::projects::fetch_php_versions(&conn)
-                .map_err(|err| log::warn!("agent docs: can't read PHP pins: {err}"))
-                .ok()
-        })
-        .unwrap_or_default();
-
-    let scanned = projects::scan_projects().unwrap_or_else(|err| {
+    // The same listing the Projects page gets, pins included — not a copy
+    // of how it's put together.
+    let listed = projects::list(ctx).unwrap_or_else(|err| {
         log::warn!("agent docs: can't list projects: {err}");
         Vec::new()
     });
 
     MachineState {
         home: home.display().to_string(),
-        app_version: app.package_info().version.to_string(),
-        projects: project_states(&scanned, &pins, &installed_php, &active_php),
+        app_version: app_version.to_string(),
+        projects: project_states(&listed, &installed_php, &active_php),
         active_php,
         database: db_profiles::active().map(|profile| DatabaseState {
             engine: profile.engine.label(),
@@ -153,22 +152,18 @@ fn gather(app: &AppHandle, home: &Path) -> MachineState {
     }
 }
 
-/// Which PHP serves each project, resolved the way `php_pool` does: a pin
-/// counts only while that version is installed.
+/// Which PHP serves each listed project (its `php_version` is its pin):
+/// `php_pool::effective_pin`, the rule the pool itself serves by.
 fn project_states(
-    scanned: &[ProjectInfo],
-    pins: &HashMap<String, Option<String>>,
+    listed: &[ProjectInfo],
     installed_php: &BTreeSet<String>,
     active_php: &str,
 ) -> Vec<ProjectState> {
-    scanned
+    listed
         .iter()
         .filter(|project| !project.missing && !project.domain_invalid)
         .map(|project| {
-            let pin = pins
-                .get(&project.id)
-                .and_then(|pin| pin.as_deref())
-                .filter(|version| installed_php.contains(*version));
+            let pin = php_pool::effective_pin(project.php_version.as_deref(), installed_php);
             ProjectState {
                 name: project.name.clone(),
                 domain: project.domain.clone(),
@@ -404,6 +399,12 @@ mod tests {
         }
     }
 
+    /// `project` pinned to PHP `version`, as `projects::list` hands it over.
+    fn pinned(mut project: ProjectInfo, version: &str) -> ProjectInfo {
+        project.php_version = Some(version.to_string());
+        project
+    }
+
     fn state(projects: Vec<ProjectState>) -> MachineState {
         MachineState {
             home: r"C:\rezure".to_string(),
@@ -458,16 +459,12 @@ mod tests {
     fn a_pin_counts_only_while_that_version_is_installed() {
         let scanned = vec![
             project("blog", ProjectKind::Scanned),
-            project("legacy", ProjectKind::Scanned),
-            project("gone", ProjectKind::Linked),
+            pinned(project("legacy", ProjectKind::Scanned), "7.4.33"),
+            pinned(project("gone", ProjectKind::Linked), "5.6.40"),
         ];
-        let pins = HashMap::from([
-            ("legacy".to_string(), Some("7.4.33".to_string())),
-            ("gone".to_string(), Some("5.6.40".to_string())),
-        ]);
         let installed = BTreeSet::from(["8.3.33".to_string(), "7.4.33".to_string()]);
 
-        let states = project_states(&scanned, &pins, &installed, "8.3.33");
+        let states = project_states(&scanned, &installed, "8.3.33");
 
         assert_eq!(
             (states[0].php.as_str(), states[0].pinned),
@@ -490,12 +487,7 @@ mod tests {
         let mut invalid = project("bad", ProjectKind::Scanned);
         invalid.domain_invalid = true;
 
-        let states = project_states(
-            &[missing, invalid],
-            &HashMap::new(),
-            &BTreeSet::new(),
-            "8.3.33",
-        );
+        let states = project_states(&[missing, invalid], &BTreeSet::new(), "8.3.33");
 
         assert!(states.is_empty());
     }
@@ -651,14 +643,16 @@ mod tests {
         fresh.dev_port = None;
         fresh.docroot = fresh.path.clone();
 
-        let scanned = vec![blog, legacy, gone, spa, fresh];
-        let pins = HashMap::from([
-            ("legacy".to_string(), Some("7.4.33".to_string())),
-            ("gone".to_string(), Some("5.6.40".to_string())),
-        ]);
+        let scanned = vec![
+            blog,
+            pinned(legacy, "7.4.33"),
+            pinned(gone, "5.6.40"),
+            spa,
+            fresh,
+        ];
         let installed = BTreeSet::from(["8.3.33".to_string(), "7.4.33".to_string()]);
 
-        let mut machine = state(project_states(&scanned, &pins, &installed, "8.3.33"));
+        let mut machine = state(project_states(&scanned, &installed, "8.3.33"));
         machine.database = Some(DatabaseState {
             engine: "MySQL",
             version: "8.4.3".to_string(),

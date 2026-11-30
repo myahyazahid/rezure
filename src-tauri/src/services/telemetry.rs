@@ -173,6 +173,11 @@ impl TelemetryClient {
 /// Takes the database lock, so it must not run on a thread that may already
 /// hold it — see the crash sink in `services::process`, which calls this
 /// from its own thread for that reason.
+///
+/// Action functions in `services/` record through their
+/// [`Ctx`](crate::services::ctx::Ctx) instead (`Ctx::record_telemetry`,
+/// `Ctx::record_error`), which comes here in the app and is recorded for
+/// inspection in tests.
 pub fn record(app: &AppHandle, event_type: &str, event_name: Option<&str>, context: Option<Value>) {
     let (Some(settings), Some(device), Some(db)) = (
         app.try_state::<SettingsState>(),
@@ -221,11 +226,40 @@ pub fn record_crash(app: &AppHandle, service_id: &str) {
     );
 }
 
-fn error_context(action: &str, service_id: &str) -> Value {
+/// An `error.report`'s payload: what was being done to which service.
+pub(crate) fn error_context(action: &str, service_id: &str) -> Value {
     json!({ "action": action, "service": service_id })
 }
 
-/// Queues a `project.linked` or `project.framework_changed` event: which
+/// What an event recorded through a [`Ctx`](crate::services::ctx::Ctx)
+/// carries as its `payload`.
+#[derive(Debug, Clone)]
+pub enum Payload {
+    /// None: the key is left off the wire.
+    None,
+    /// A payload that's already built.
+    Json(Value),
+    /// The stack in use when this service came up — see [`stack_context`].
+    ///
+    /// Left for the sink to build rather than built by the caller, because
+    /// building it reads this machine's installed runtimes and database
+    /// profiles (and the first read of the profiles can write their file).
+    /// The app's sink builds it; a test's sink keeps it as it is.
+    StackOf(ServiceInfo),
+}
+
+impl Payload {
+    /// The payload as it goes out, building a [`Payload::StackOf`] now.
+    pub fn build(self) -> Option<Value> {
+        match self {
+            Self::None => None,
+            Self::Json(value) => Some(value),
+            Self::StackOf(info) => stack_context(&info),
+        }
+    }
+}
+
+/// A `project.linked` or `project.framework_changed` event: which
 /// framework detection found, and what the user chose instead (`null`:
 /// they kept detection). Together these show where detection gets projects
 /// wrong, and which frameworks people use that Rezure doesn't know yet.
@@ -233,14 +267,11 @@ fn error_context(action: &str, service_id: &str) -> Value {
 /// Framework ids only, never the project's name, path or domain — and only
 /// built-in ids verbatim, since an id the user defined themselves can name
 /// their company or their client (see `Registry::reportable_id`).
-pub fn record_framework(
-    app: &AppHandle,
-    event_type: &str,
-    detected: &str,
-    choice: Option<&FrameworkOverride>,
-) {
+///
+/// Returns the event's name and payload, for `Ctx::record_telemetry`.
+pub fn framework_event(detected: &str, choice: Option<&FrameworkOverride>) -> (String, Payload) {
     let (effective, context) = framework_context(&frameworks::registry(), detected, choice);
-    record(app, event_type, Some(&effective), Some(context));
+    (effective, Payload::Json(context))
 }
 
 /// The event's name (the framework the project ended up served as) and its

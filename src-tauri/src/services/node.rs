@@ -37,6 +37,10 @@ use std::sync::{Mutex, OnceLock};
 use serde::Serialize;
 
 use super::binaries::{self, InstalledRuntime};
+use super::resolve;
+use super::runtime::{self, Runtime};
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::utils::error::AppError;
 
 const FAMILY: &str = "node";
@@ -58,6 +62,34 @@ pub struct NodeVersionStatus {
     /// [`npm_version_in`]. `None` when it can't be read — a hand-dropped
     /// build without npm, or a damaged install.
     pub npm: Option<String>,
+}
+
+/// The installed Node.js version `version` names: exactly, or as the one
+/// installed version it's the start of (`20` for 20.11.1). An error lists the installed
+/// versions, or says which ones a short version fits — see
+/// `services::resolve`.
+pub fn resolve_installed(version: &str) -> Result<InstalledRuntime, AppError> {
+    resolve::version(
+        "Node.js version",
+        version,
+        installed()
+            .into_iter()
+            .map(|runtime| (runtime.version.clone(), runtime))
+            .collect(),
+        |version, available| AppError::NodeVersionNotFound { version, available },
+    )
+}
+
+/// The error for `version` not being installed, listing the versions that
+/// are.
+pub fn not_installed(version: &str) -> AppError {
+    AppError::NodeVersionNotFound {
+        version: version.to_string(),
+        available: installed()
+            .into_iter()
+            .map(|runtime| runtime.version)
+            .collect(),
+    }
 }
 
 /// Every Node.js version currently on disk, newest first.
@@ -99,7 +131,7 @@ pub fn active_id() -> String {
 /// Switches the global active version. Rejects anything not on disk.
 pub fn set_active(version: &str) -> Result<Vec<NodeVersionStatus>, AppError> {
     if !installed().iter().any(|runtime| runtime.version == version) {
-        return Err(AppError::NodeVersionNotFound(version.to_string()));
+        return Err(not_installed(version));
     }
     *active_cell().lock().unwrap() = version.to_string();
     Ok(list())
@@ -152,7 +184,7 @@ pub fn bin_dir_for(version: &str) -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == version)
         .and_then(|runtime| runtime.exe.parent().map(Path::to_path_buf))
-        .ok_or_else(|| AppError::NodeVersionNotFound(version.to_string()))
+        .ok_or_else(|| not_installed(version))
 }
 
 /// The folder that should go first on a project terminal's `PATH` — the
@@ -167,6 +199,20 @@ pub fn terminal_bin_dir(pinned: Option<&str>) -> Option<PathBuf> {
         None => Some(active_id()).filter(|active| !active.is_empty())?,
     };
     bin_dir_for(&version).ok()
+}
+
+/// Switches the global active Node.js version — see
+/// `runtime::switch_active`. There's no service to restart: what changes is
+/// what a project terminal that hasn't pinned its own version resolves
+/// `node`/`npm`/`npx` as, and, when "Use Rezure's PHP everywhere" is on, the
+/// `current\node` link every other terminal goes through.
+pub fn switch_active(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<NodeVersionStatus>, AppError> {
+    runtime::switch_active(ctx, Runtime::Node, version, actor)?;
+    Ok(list())
 }
 
 #[cfg(test)]
@@ -195,14 +241,14 @@ mod tests {
     #[test]
     fn set_active_rejects_a_version_that_isnt_on_disk() {
         let err = set_active("0.0.0-not-installed").unwrap_err();
-        assert!(matches!(err, AppError::NodeVersionNotFound(_)));
+        assert!(matches!(err, AppError::NodeVersionNotFound { .. }));
     }
 
     #[test]
     fn bin_dir_for_rejects_a_version_that_isnt_on_disk() {
         assert!(matches!(
             bin_dir_for("0.0.0-not-installed"),
-            Err(AppError::NodeVersionNotFound(_))
+            Err(AppError::NodeVersionNotFound { .. })
         ));
     }
 

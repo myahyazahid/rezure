@@ -556,7 +556,7 @@ fn php_dir_for(php_version: &str) -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == php_version)
         .map(|runtime| runtime.dir)
-        .ok_or_else(|| AppError::PhpVersionNotFound(php_version.to_string()))
+        .ok_or_else(|| super::php::not_installed(php_version))
 }
 
 /// Whether `ext/php_<id>.dll` (or PHP 7's `php_<id>2.dll` GD spelling) is
@@ -817,7 +817,7 @@ mod tests {
     fn set_enabled_rejects_a_php_version_that_isnt_installed() {
         assert!(matches!(
             set_enabled("0.0.0-rezure-test-not-installed", "sodium", true),
-            Err(AppError::PhpVersionNotFound(_))
+            Err(AppError::PhpVersionNotFound { .. })
         ));
     }
 

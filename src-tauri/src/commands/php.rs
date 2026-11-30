@@ -5,46 +5,20 @@ use std::path::PathBuf;
 
 use tauri::AppHandle;
 
-use serde::Serialize;
-use tauri::State;
-
-use crate::config::settings::{self, SettingsState};
-use crate::services::binaries;
+use crate::services::activity::Actor;
 use crate::services::ca_bundle::{self, CaBundleStatus};
+use crate::services::ctx::Ctx;
 use crate::services::doctor::{self, ProjectDiagnosis, TlsCheck};
-use crate::services::localdb_health;
-use crate::services::mssql_localdb;
-use crate::services::php::{self, PhpVersionStatus};
+use crate::services::php::{self, PhpSwitchResult, PhpVersionStatus};
 use crate::services::php_catalog::{self, PhpRelease};
 use crate::services::php_ext::{self, ExtensionStatus};
 use crate::services::php_ext_toggle::{self, ExtensionToggle};
 use crate::services::php_ini;
 use crate::services::php_path::{self, PhpPathStatus};
-use crate::services::postgres;
-use crate::services::{ServiceManager, ServiceStatus};
 use crate::utils::error::AppError;
-
-/// The PHP service's id in [`ServiceManager`] — see `ProcessService::php`.
-const PHP_SERVICE: &str = "php";
 
 fn joined(e: tokio::task::JoinError) -> AppError {
     AppError::Io(format!("background task panicked: {e}"))
-}
-
-/// What a version switch did, beyond changing the active version.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PhpSwitchResult {
-    pub versions: Vec<PhpVersionStatus>,
-    /// True when the running PHP service was restarted onto the new version.
-    /// False when it wasn't running — there was nothing to reload.
-    pub restarted: bool,
-    /// Set when the restart itself failed. Reported *beside* the result
-    /// rather than as a failed command: the switch already happened, so
-    /// returning an error would leave the UI showing the old version as
-    /// active while the backend had already moved on. The user needs to see
-    /// both — the version changed, and PHP is now down.
-    pub restart_error: Option<String>,
 }
 
 /// The PHP versions on disk — downloaded by Rezure or dropped into the
@@ -55,66 +29,18 @@ pub fn list_php_versions() -> Vec<PhpVersionStatus> {
     php::list()
 }
 
-/// Switches the active PHP version and reloads the service so the change
-/// takes effect immediately.
-///
-/// `services::process` resolves the PHP binary at spawn time, so a running
-/// `php-cgi` keeps serving the old version until it restarts. Doing that
-/// here means the Switch page's promise ("pick the version each new vhost
-/// should use") is true the moment it's clicked, instead of quietly
-/// requiring a manual restart nothing in the UI asks for.
-///
-/// Only PHP is restarted: nginx reaches its workers over
-/// `127.0.0.1:9100–9103` (`php_pool::DEFAULT_BASE_PORT`) per request and
-/// reconnects on its own once the new processes have rebound those ports, so
-/// bouncing nginx too would drop live requests for nothing.
+/// Switches the active PHP version and restarts a running PHP service on
+/// it — see `php::switch_active`. Off the async runtime, since a restart
+/// can take a moment.
 #[tauri::command]
 pub async fn set_active_php_version(
     id: String,
-    manager: State<'_, ServiceManager>,
-    settings: State<'_, SettingsState>,
+    app: AppHandle,
 ) -> Result<PhpSwitchResult, AppError> {
-    let versions = php::set_active(&id)?;
-
-    // Persisted so the choice survives a restart — best-effort: the switch
-    // itself already succeeded, so a settings-write failure shouldn't turn
-    // into a failed command, just an unpersisted choice for this session.
-    {
-        let mut current = settings.0.lock().unwrap();
-        current.active_php_version = Some(id.clone());
-        if let Err(err) = settings::save(&current) {
-            log::warn!("failed to persist the active PHP version: {err}");
-        }
-    }
-
-    // When the global PATH link is on, it has to follow the switch — that's
-    // the whole reason it exists. Best-effort: a link problem must not make
-    // the switch itself look like it failed, and `status()` reports the
-    // link as out of sync if this didn't take.
-    if php_path::status().map(|s| s.on_path).unwrap_or(false) {
-        if let Err(err) = php_path::sync() {
-            log::warn!("failed to re-point the PHP PATH link: {err}");
-        }
-    }
-
-    let service = manager.find(PHP_SERVICE)?;
-    if service.info().status != ServiceStatus::Running {
-        return Ok(PhpSwitchResult {
-            versions,
-            restarted: false,
-            restart_error: None,
-        });
-    }
-
-    let restart = tokio::task::spawn_blocking(move || service.restart())
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || php::switch_active(&ctx, &id, Actor::Ui))
         .await
-        .map_err(joined)?;
-
-    Ok(PhpSwitchResult {
-        versions,
-        restarted: restart.is_ok(),
-        restart_error: restart.err().map(|e| e.to_string()),
-    })
+        .map_err(joined)?
 }
 
 /// The versions php.net currently publishes for Windows. Hits the network
@@ -129,7 +55,7 @@ pub async fn install_php_version(
     app: AppHandle,
     version: String,
 ) -> Result<Vec<PhpVersionStatus>, AppError> {
-    php::install(&app, &version).await
+    php::install_version(&Ctx::from_app(&app)?, &version, Actor::Ui).await
 }
 
 /// Copies a PHP build the user downloaded themselves into the drop-in
@@ -140,8 +66,12 @@ pub async fn add_php_from_folder(path: String) -> Result<Vec<PhpVersionStatus>, 
 }
 
 #[tauri::command]
-pub async fn remove_php_version(version: String) -> Result<Vec<PhpVersionStatus>, AppError> {
-    tokio::task::spawn_blocking(move || php::remove(&version))
+pub async fn remove_php_version(
+    version: String,
+    app: AppHandle,
+) -> Result<Vec<PhpVersionStatus>, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || php::remove_version(&ctx, &version, Actor::Ui))
         .await
         .map_err(joined)?
 }
@@ -150,21 +80,13 @@ pub async fn remove_php_version(version: String) -> Result<Vec<PhpVersionStatus>
 /// without digging through docs.
 #[tauri::command]
 pub fn php_drop_in_dir() -> Result<String, AppError> {
-    Ok(binaries::user_bin_root()?.join("php").display().to_string())
+    Ok(php::drop_in_dir()?.display().to_string())
 }
 
 /// Creates the drop-in folder if needed and opens it in Explorer.
 #[tauri::command]
 pub fn open_php_drop_in_dir() -> Result<(), AppError> {
-    let dir = binaries::user_bin_root()?.join("php");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
-    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
-        AppError::OpenFailed {
-            target: "the PHP folder".to_string(),
-            reason: e.to_string(),
-        }
-    })
+    php::open_drop_in_dir()
 }
 
 /// Which PECL extensions Rezure can add to this PHP version, and which are
@@ -187,8 +109,7 @@ pub async fn install_php_extension(
     id: String,
     php_version: String,
 ) -> Result<Vec<ExtensionStatus>, AppError> {
-    php_ext::install(&app, &id, &php_version).await?;
-    php_ext::status_for(&php_version)
+    php_ext::install_extension(&Ctx::from_app(&app)?, &id, &php_version, Actor::Ui).await
 }
 
 /// Every bundled extension Rezure knows about, for one PHP version: whether
@@ -218,50 +139,15 @@ pub async fn set_bundled_php_extension(
         .map_err(joined)?
 }
 
-/// Reads a project's `ext-*` requirements back against the active PHP.
-///
-/// Lives with the PHP commands rather than the project ones because that is
-/// what it answers a question about: the project side is just the
-/// `composer.json` it reads. Spawns `php -m`, so it goes through
-/// `spawn_blocking` like every other command here that shells out.
-///
-/// When the project mails a local SMTP server, whether Mailpit is there to
-/// catch it is filled in here — and likewise LocalDB for a project on SQL
-/// Server, and PostgreSQL for one on `pgsql`: `doctor` reads the project,
-/// the `ServiceManager` knows the services.
+/// Reads a project's requirements back against the active PHP and
+/// Rezure's services — see `doctor::check_project`. Spawns `php -m`, so off
+/// the async runtime.
 #[tauri::command]
-pub async fn diagnose_project(
-    id: String,
-    manager: State<'_, ServiceManager>,
-) -> Result<ProjectDiagnosis, AppError> {
-    let mut diagnosis = tokio::task::spawn_blocking(move || doctor::diagnose_project(&id))
+pub async fn diagnose_project(id: String, app: AppHandle) -> Result<ProjectDiagnosis, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || doctor::check_project(&ctx, &id))
         .await
-        .map_err(joined)??;
-    if let (Some(mail), Ok(mailpit)) = (diagnosis.mail.as_mut(), manager.find("mailpit")) {
-        let info = mailpit.info();
-        mail.mailpit_installed = info.installed;
-        mail.mailpit_running = info.status == ServiceStatus::Running;
-    }
-    if let (Some(sql_server), Ok(localdb)) = (
-        diagnosis.sql_server.as_mut(),
-        manager.find(mssql_localdb::SERVICE_ID),
-    ) {
-        let info = localdb.info();
-        sql_server.localdb_installed = info.installed;
-        sql_server.localdb_running = info.status == ServiceStatus::Running;
-        if sql_server.uses_localdb && info.installed {
-            sql_server.localdb_health = Some(localdb_health::check());
-        }
-    }
-    if let (Some(setup), Ok(service)) = (
-        diagnosis.postgres.as_mut(),
-        manager.find(postgres::SERVICE_ID),
-    ) {
-        let info = service.info();
-        setup.postgres_installed = info.installed;
-        setup.postgres_running = info.status == ServiceStatus::Running;
-    }
-    Ok(diagnosis)
+        .map_err(joined)?
 }
 
 /// Whether the active PHP can verify an HTTPS certificate — the
@@ -299,13 +185,7 @@ pub fn php_config_dir() -> Result<String, AppError> {
 /// Creates the settings folder if needed and opens it in Explorer.
 #[tauri::command]
 pub fn open_php_config_dir() -> Result<(), AppError> {
-    let dir = php_ini::ensure_conf_d()?;
-    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
-        AppError::OpenFailed {
-            target: "the PHP settings folder".to_string(),
-            reason: e.to_string(),
-        }
-    })
+    php::open_config_dir()
 }
 
 /// Whether Rezure's PHP is on the user's PATH, where the link points, and

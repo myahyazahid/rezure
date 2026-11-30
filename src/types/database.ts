@@ -1,3 +1,4 @@
+import type { OperationTag } from './activity'
 import type { ServerKind } from './dbConnection'
 
 export interface DatabaseInfo {
@@ -41,7 +42,7 @@ export interface DatabaseServerInfo {
 
 /** Emitted on `database://export-progress` while `exportDatabase` runs. See
  *  `services::database::ExportProgress` on the Rust side. */
-export interface ExportProgress {
+export interface ExportProgress extends OperationTag {
   name: string
   bytesWritten: number
   /** A `.sql` dump is text written from the schema's raw storage size, so

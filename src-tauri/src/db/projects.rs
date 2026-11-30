@@ -232,7 +232,7 @@ pub fn set_php_version(conn: &Connection, id: &str, version: Option<&str>) -> Re
 }
 
 /// One project's PHP version override — the single-row counterpart of
-/// [`fetch_php_versions`], for `commands::projects::open_project_terminal`,
+/// [`fetch_php_versions`], for `projects::open_terminal`,
 /// same reasoning as [`node_version_for`].
 pub fn php_version_for(conn: &Connection, id: &str) -> Result<Option<String>, AppError> {
     conn.query_row(

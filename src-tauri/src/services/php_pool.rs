@@ -109,10 +109,18 @@ pub fn wanted_versions(
 ) -> BTreeSet<String> {
     projects
         .iter()
-        .filter_map(|p| p.php_version.as_deref())
-        .filter(|version| *version != global_active && installed.contains(*version))
+        .filter_map(|p| effective_pin(p.php_version.as_deref(), installed))
+        .filter(|version| *version != global_active)
         .map(|version| version.to_string())
         .collect()
+}
+
+/// The version a project's PHP pin actually serves it on: the pin while
+/// that version is installed, `None` — the global active version — once
+/// it isn't. The one rule for "which PHP serves this project", shared by
+/// the pool and by everything that reports it (`AGENTS.md`).
+pub fn effective_pin<'a>(pin: Option<&'a str>, installed: &BTreeSet<String>) -> Option<&'a str> {
+    pin.filter(|version| installed.contains(*version))
 }
 
 /// Assigns a port block to every version in `wanted`, returned as each

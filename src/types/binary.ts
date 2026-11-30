@@ -1,3 +1,5 @@
+import type { OperationTag } from './activity'
+
 export interface BinaryStatus {
   id: string
   name: string
@@ -12,7 +14,7 @@ export interface BinaryStatus {
  *  user's UAC prompt, with no byte count to show. */
 export type InstallStage = 'downloading' | 'verifying' | 'extracting' | 'installing' | 'done'
 
-export interface InstallProgress {
+export interface InstallProgress extends OperationTag {
   id: string
   stage: InstallStage
   downloadedBytes: number

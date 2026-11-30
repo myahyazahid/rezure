@@ -47,9 +47,9 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use super::dev_server_failure::StartFailure;
 use super::frameworks::{self, PortMode, Registry, ServeProfile};
-use super::process::{LogSink, LogStream};
+use super::logs::{LogLine, LogSink, LogStream, Logs, LOG_EVENT};
 use super::{database, db_profiles, launcher, localdb_bridge, node, php_pool, postgres, process};
-use super::{ports, ServiceManager, ServiceStatus};
+use super::{ports, ServiceInfo, ServiceManager, ServiceStatus};
 use crate::config::dev_servers::{self as config, DevServerConfig, DevServerStore};
 use crate::config::links;
 use crate::db::projects::ProjectInfo;
@@ -812,10 +812,42 @@ pub fn command(spec: &DevSpec) -> Result<Command, AppError> {
         .env("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", &spec.domain);
     Ok(cmd)
 }
+/// How long a start already under way elsewhere is waited on. Longer than
+/// the dev server's own limit, which ends it first.
+const JOIN_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(320);
 
-/// Runs `<package manager> install` in `spec`'s project, sending its output
-/// to `sink` under the dev server's own id, so it shows in the same log.
-pub fn install(spec: &DevSpec, sink: &LogSink) -> Result<(), AppError> {
+/// Starts project `project_id`'s dev server and waits until it answers.
+///
+/// Goes through `lifecycle::start`, so a start already under way (the
+/// dialog's, while Open is clicked) is waited for rather than raced, and
+/// the start is recorded with `actor`. Still checks the status after: a
+/// server that went down while starting is an error, said in the dialog's
+/// words. Blocks, so run it off the async runtime.
+pub fn start_and_wait(
+    ctx: &crate::services::ctx::Ctx,
+    project_id: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<ServiceInfo, AppError> {
+    let id = service_id(project_id);
+    let mut info = crate::services::lifecycle::start(ctx, &id, actor)?;
+    let deadline = std::time::Instant::now() + JOIN_START_TIMEOUT;
+    while info.status == ServiceStatus::Starting && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        info = ctx.services.find(&id)?.info();
+    }
+    match info.status {
+        ServiceStatus::Running => Ok(info),
+        _ => Err(AppError::DevServerFailed {
+            name: info.name,
+            reason: "it stopped while starting - see its log in Dev servers".to_string(),
+        }),
+    }
+}
+
+/// Runs `<package manager> install` in `spec`'s project, keeping its output
+/// in `logs` under the dev server's own id, so it shows in the same log, and
+/// passing each line on to `sink`.
+pub fn install(spec: &DevSpec, logs: &Logs, sink: &LogSink) -> Result<(), AppError> {
     let failed = |reason: String| AppError::DevServerFailed {
         name: spec.name.clone(),
         reason,
@@ -826,7 +858,7 @@ pub fn install(spec: &DevSpec, sink: &LogSink) -> Result<(), AppError> {
     })?;
     let line = format!("{} install", spec.package_manager.command());
     let id = service_id(&spec.project_id);
-    sink(&id, LogStream::Stdout, &format!("> {line}"));
+    sink(&logs.push(&id, LogStream::Stdout, &format!("> {line}")));
 
     let mut child = shell_command(&line, &spec.dir, &path)
         .stdin(Stdio::null())
@@ -840,11 +872,11 @@ pub fn install(spec: &DevSpec, sink: &LogSink) -> Result<(), AppError> {
         child
             .stdout
             .take()
-            .map(|out| forward(sink.clone(), id.clone(), LogStream::Stdout, out)),
+            .map(|out| forward(logs, sink, &id, LogStream::Stdout, out)),
         child
             .stderr
             .take()
-            .map(|err| forward(sink.clone(), id.clone(), LogStream::Stderr, err)),
+            .map(|err| forward(logs, sink, &id, LogStream::Stderr, err)),
     ]
     .into_iter()
     .flatten()
@@ -864,15 +896,17 @@ pub fn install(spec: &DevSpec, sink: &LogSink) -> Result<(), AppError> {
 }
 
 fn forward(
-    sink: LogSink,
-    id: String,
+    logs: &Logs,
+    sink: &LogSink,
+    id: &str,
     stream: LogStream,
     reader: impl Read + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
+    let (logs, sink, id) = (logs.clone(), sink.clone(), id.to_string());
     std::thread::spawn(move || {
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
-            sink(&id, stream, &line);
+            sink(&logs.push(&id, stream, &line));
         }
     })
 }
@@ -1033,6 +1067,205 @@ pub fn set_config(
         config::save(&store)?;
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ actions
+//
+// The Dev servers dialog's actions (TahapFND-11). Each returns the dialog's
+// rows as they stand afterwards, which means a `projects::sync` first: the
+// sync is what registers, rebuilds and drops dev servers to match the
+// projects, so a row read without it can be stale.
+
+/// The key for `dev-servers.json`: each project's dev server settings.
+pub const CONFIG_KEY: &str = "config:dev_servers";
+
+/// Every `proxy` project's dev server, after `projects::sync` has brought
+/// the registered ones up to date with the projects.
+pub fn refresh_and_list(
+    ctx: &crate::services::ctx::Ctx,
+    actor: crate::services::activity::Actor,
+) -> Vec<DevServerRow> {
+    let specs = super::projects::sync(ctx, actor);
+    rows(&specs, &ctx.services)
+}
+
+/// Each registered dev server's status by project id — cheap enough to
+/// poll, unlike [`refresh_and_list`], which rescans the projects.
+pub fn statuses(
+    ctx: &crate::services::ctx::Ctx,
+) -> std::collections::HashMap<String, ServiceStatus> {
+    ctx.services
+        .handles()
+        .into_iter()
+        .filter_map(|service| {
+            let project = project_id_of(service.id())?.to_string();
+            Some((project, service.info().status))
+        })
+        .collect()
+}
+
+/// The dev server spec of the project `project` names, as it is now — or
+/// why it has none.
+fn spec_for(
+    ctx: &crate::services::ctx::Ctx,
+    project: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<DevSpec, AppError> {
+    let project = super::projects::resolve(ctx, project)?;
+    let specs = super::projects::sync(ctx, actor);
+    specs
+        .into_iter()
+        .find(|spec| spec.project_id == project.id)
+        .ok_or(AppError::NotADevServerProject(project.name))
+}
+
+fn record_dev<T>(
+    ctx: &crate::services::ctx::Ctx,
+    actor: crate::services::activity::Actor,
+    operation: &str,
+    project_id: &str,
+    result: &Result<T, AppError>,
+) {
+    crate::services::lifecycle::record(
+        ctx,
+        actor,
+        crate::services::activity::Domain::DevServers,
+        operation,
+        &service_id(project_id),
+        result,
+    );
+}
+
+/// Saves the dev server settings of the project `project` names, live at
+/// once: the vhost moves to a new port, and a stopped dev server is rebuilt
+/// with them (a running one at its next stop). Holds `config:dev_servers`
+/// and the project's key while it saves.
+pub fn configure(
+    ctx: &crate::services::ctx::Ctx,
+    project: &str,
+    change: DevServerChange,
+    actor: crate::services::activity::Actor,
+) -> Result<Vec<DevServerRow>, AppError> {
+    let project = super::projects::resolve(ctx, project)?;
+    let all = ctx.hosting.scan()?;
+    let running = ctx
+        .services
+        .find(&service_id(&project.id))
+        .is_ok_and(|service| service.info().status != ServiceStatus::Stopped);
+    let held = ctx.ops.acquire(
+        &[
+            CONFIG_KEY.to_string(),
+            super::projects::project_key(&project.id),
+        ],
+        actor.clone(),
+        "configure",
+        crate::services::ops_lock::Mode::Wait(std::time::Duration::from_secs(60)),
+    )?;
+    let result = set_config(&project, &all, change, running);
+    drop(held);
+    record_dev(ctx, actor.clone(), "configure", &project.id, &result);
+    result?;
+    Ok(refresh_and_list(ctx, actor))
+}
+
+/// Starts the dev server of the project `project` names and waits until it
+/// answers — see [`start_and_wait`]. Blocks.
+pub fn start_server(
+    ctx: &crate::services::ctx::Ctx,
+    project: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<Vec<DevServerRow>, AppError> {
+    let spec = spec_for(ctx, project, actor.clone())?;
+    start_and_wait(ctx, &spec.project_id, actor.clone())?;
+    Ok(refresh_and_list(ctx, actor))
+}
+
+/// Stops project `project_id`'s dev server through `lifecycle`. Takes the
+/// id as the dialog has it, so a dev server whose project just went can
+/// still be stopped. Blocks.
+pub fn stop_server(
+    ctx: &crate::services::ctx::Ctx,
+    project_id: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<Vec<DevServerRow>, AppError> {
+    crate::services::lifecycle::stop(ctx, &service_id(project_id), actor.clone())?;
+    Ok(refresh_and_list(ctx, actor))
+}
+
+/// Stops every dev server that's running. A failure is logged and doesn't
+/// stop the rest. Blocks.
+pub fn stop_all_servers(
+    ctx: &crate::services::ctx::Ctx,
+    actor: crate::services::activity::Actor,
+) -> Vec<DevServerRow> {
+    for service in ctx.services.handles() {
+        if !is_dev_service(service.id()) || service.info().status == ServiceStatus::Stopped {
+            continue;
+        }
+        if let Err(err) = crate::services::lifecycle::stop(ctx, service.id(), actor.clone()) {
+            log::warn!("failed to stop {}: {err}", service.id());
+        }
+    }
+    refresh_and_list(ctx, actor)
+}
+
+/// Runs the package manager's `install` in the project `project` names, its
+/// output going to the dev server's log through a `Progress` (each line
+/// tagged with the operation, the last one kept as its status). Holds the
+/// project's `install:dependencies@<id>` key, so two installs into the same
+/// folder can't run at once. Blocks.
+pub fn install_dependencies(
+    ctx: &crate::services::ctx::Ctx,
+    project: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<Vec<DevServerRow>, AppError> {
+    let spec = spec_for(ctx, project, actor.clone())?;
+    let held = ctx.ops.acquire(
+        &[crate::services::installs::install_key(
+            "dependencies",
+            &spec.project_id,
+        )],
+        actor.clone(),
+        "install",
+        crate::services::ops_lock::Mode::Try,
+    )?;
+    let progress = ctx.progress(actor.clone());
+    let sink: LogSink = std::sync::Arc::new(move |line: &LogLine| {
+        progress.emit(LOG_EVENT, line);
+        progress.step("installing", None, Some(line.text.clone()));
+    });
+    let result = install(&spec, &ctx.logs, &sink);
+    drop(held);
+    record_dev(
+        ctx,
+        actor.clone(),
+        "install_dependencies",
+        &spec.project_id,
+        &result,
+    );
+    result?;
+    Ok(refresh_and_list(ctx, actor))
+}
+
+/// Stops the dev server running for the project `project` names outside
+/// Rezure (one started from a terminal), so Rezure's own can start in its
+/// place. Blocks.
+pub fn stop_outside_server(
+    ctx: &crate::services::ctx::Ctx,
+    project: &str,
+    actor: crate::services::activity::Actor,
+) -> Result<Vec<DevServerRow>, AppError> {
+    let spec = spec_for(ctx, project, actor.clone())?;
+    let result = stop_outside(&spec);
+    record_dev(
+        ctx,
+        actor.clone(),
+        "stop_outside",
+        &spec.project_id,
+        &result,
+    );
+    result?;
+    Ok(refresh_and_list(ctx, actor))
 }
 
 #[cfg(test)]

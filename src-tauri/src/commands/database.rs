@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use tauri::AppHandle;
 
+use crate::commands::ui_progress;
 use crate::services::database::{self, DatabaseInfo, ServerInfo};
 use crate::services::db_clients::{self, DbClientInfo};
 use crate::utils::error::AppError;
@@ -57,7 +58,8 @@ pub async fn drop_database(name: String) -> Result<(), AppError> {
 /// see `database::watch_export`.
 #[tauri::command]
 pub async fn export_database(app: AppHandle, name: String) -> Result<String, AppError> {
-    let dump = tokio::task::spawn_blocking(move || database::export_database(Some(&app), &name))
+    let progress = ui_progress(&app)?;
+    let dump = tokio::task::spawn_blocking(move || database::export_database(&progress, &name))
         .await
         .map_err(joined)??;
     Ok(dump.display().to_string())
@@ -81,15 +83,7 @@ pub async fn import_sql(name: String, file: String) -> Result<(), AppError> {
 /// Reveals the exports folder in Explorer.
 #[tauri::command]
 pub fn open_dumps_folder() -> Result<(), AppError> {
-    let dir = database::dumps_dir()?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
-    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
-        AppError::OpenFailed {
-            target: "the exports folder".to_string(),
-            reason: e.to_string(),
-        }
-    })
+    database::open_dumps_dir()
 }
 
 /// The SQL clients installed on this machine — what the "Open" menu offers.

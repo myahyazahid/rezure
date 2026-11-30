@@ -2,8 +2,23 @@
 //! project, framework recognised by `services::frameworks` (with the user's
 //! own choice from `config::project_frameworks` winning over detection). The
 //! filesystem is the source of truth for *which* projects exist, rescanned on
-//! every `list_projects` call; `commands::projects` merges in each project's
-//! SQLite history (`db::projects`) afterward.
+//! every listing; [`list`] merges in each project's SQLite history and pins
+//! (`db::projects`) afterward.
+//!
+//! The action functions every caller shares — [`sync`], [`list`],
+//! [`refresh_and_list`], linking, deleting, pinning, opening — are in
+//! `actions` and re-exported here; what they do to the outside world (the
+//! scan, the vhost files, nginx, the Recycle Bin) goes through
+//! [`Hosting`], so they can be tested without it. TahapFND-08 in
+//! `docs/v3/rezure-app-v3.8-phases-tasks.md`.
+
+mod actions;
+mod hosting;
+
+pub use actions::*;
+#[cfg(test)]
+pub use hosting::FakeHosting;
+pub use hosting::{Hosting, Nginx};
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -11,8 +26,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::ctx::Ctx;
 use super::frameworks::{self, FrameworkCatalog, Registry, ServeProfile};
 use super::hosts;
+use super::resolve;
+use super::runtime::Runtime;
 use crate::config::dev_servers::{self, DevServerStore};
 use crate::config::links::{self, LinkStore};
 use crate::config::project_frameworks::{self, FrameworkOverride, OverrideStore};
@@ -83,10 +101,92 @@ pub fn scan_projects() -> Result<Vec<ProjectInfo>, AppError> {
 /// trusting a domain or path passed in alongside it — the scan is the one
 /// source of truth for what a project's real domain is right now.
 pub fn find(id: &str) -> Result<ProjectInfo, AppError> {
-    scan_projects()?
+    let mut projects = scan_projects()?;
+    match projects.iter().position(|project| project.id == id) {
+        Some(index) => Ok(projects.swap_remove(index)),
+        None => Err(not_found(id, &projects)),
+    }
+}
+
+/// The error for `id` naming none of `projects`, listing them.
+pub fn not_found(id: &str, projects: &[ProjectInfo]) -> AppError {
+    AppError::ProjectNotFound {
+        id: id.to_string(),
+        available: projects
+            .iter()
+            .map(|project| resolve::label(&project.id, &project.name))
+            .collect(),
+    }
+}
+
+/// The project `query` names: its id, or its name, domain or folder ignoring
+/// case. For input that didn't come from the project list — see
+/// `services::resolve`. Scans through `ctx`'s [`Hosting`].
+pub fn resolve(ctx: &Ctx, query: &str) -> Result<ProjectInfo, AppError> {
+    resolve_among(query, ctx.hosting.scan()?)
+}
+
+/// [`resolve`] among `projects` rather than a fresh scan.
+fn resolve_among(query: &str, projects: Vec<ProjectInfo>) -> Result<ProjectInfo, AppError> {
+    let query = if looks_like_path(query) {
+        normalize_path(query)
+    } else {
+        query.to_string()
+    };
+    let choices = projects
         .into_iter()
-        .find(|project| project.id == id)
-        .ok_or_else(|| AppError::ProjectNotFound(id.to_string()))
+        .map(|project| {
+            let domain = project.domain.clone();
+            let path = normalize_path(&project.path);
+            resolve::Choice::new(project.id.clone(), project.name.clone(), project)
+                .also(domain)
+                .also(path)
+        })
+        .collect();
+    resolve::by_name("project", &query, choices, |id, available| {
+        AppError::ProjectNotFound { id, available }
+    })
+}
+
+/// A request to pin `project` to `version` of `runtime` (`None` clears the
+/// pin), checked before anything is written: the project must exist and the
+/// version be installed. Returns the project's id and the full version to
+/// store, so `8.3` is saved as the 8.3.20 it named.
+///
+/// The project is checked first, so a request wrong on both counts is told
+/// about the project.
+pub fn resolve_pin(
+    ctx: &Ctx,
+    project: &str,
+    runtime: Runtime,
+    version: Option<&str>,
+) -> Result<(String, Option<String>), AppError> {
+    pin_among(project, version, ctx.hosting.scan()?, |version| {
+        runtime.resolve_installed(version)
+    })
+}
+
+fn pin_among(
+    project: &str,
+    version: Option<&str>,
+    projects: Vec<ProjectInfo>,
+    resolve_version: impl FnOnce(&str) -> Result<String, AppError>,
+) -> Result<(String, Option<String>), AppError> {
+    let project = resolve_among(project, projects)?;
+    let version = version.map(resolve_version).transpose()?;
+    Ok((project.id, version))
+}
+
+fn looks_like_path(text: &str) -> bool {
+    text.contains(['\\', '/']) || text.get(1..2) == Some(":")
+}
+
+/// One spelling of a folder: backslashes, no trailing separator.
+fn normalize_path(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string()
 }
 
 /// The linked folders, skipping any that duplicate a domain already taken
@@ -166,7 +266,7 @@ fn linked_projects(
             open_count: 0,
             kind: ProjectKind::Linked,
             missing,
-            // Filled in by `commands::projects::list_projects` from SQLite,
+            // Filled in by `list` from SQLite,
             // same as `last_opened_at`/`open_count` — a scan has no opinion
             // on PHP version.
             php_version: None,
@@ -236,7 +336,7 @@ pub(crate) fn scan_dir(
             docroot: serving.docroot.display().to_string(),
             serve: serving.serve,
             dev_port: dev_port(dev, folder_name, serving.serve),
-            // Filled in by `commands::projects::list_projects` from SQLite —
+            // Filled in by `list` from SQLite —
             // a bare scan has no way to know this.
             last_opened_at: None,
             open_count: 0,
@@ -244,7 +344,7 @@ pub(crate) fn scan_dir(
             // A scanned project is a folder that was just read, so it's
             // there by definition.
             missing: false,
-            // Filled in by `commands::projects::list_projects` from SQLite —
+            // Filled in by `list` from SQLite —
             // a bare scan has no way to know this either.
             php_version: None,
             node_version: None,
@@ -558,8 +658,9 @@ fn parent_suggestion(
 }
 
 /// Registers a folder as a project, with the user's framework `choice` if
-/// they made one. Writes nothing inside the folder.
-pub fn link(
+/// they made one. Writes nothing inside the folder. The registry half of
+/// [`link`], which also serves it.
+pub fn register_link(
     path: &str,
     name: Option<String>,
     domain: Option<String>,
@@ -630,8 +731,8 @@ pub fn link(
 }
 
 /// Forgets a linked project, and the framework and dev server settings chosen
-/// for it. Never touches the folder itself.
-pub fn unlink(id: &str) -> Result<(), AppError> {
+/// for it. Never touches the folder itself. The registry half of [`unlink`].
+pub fn remove_link(id: &str) -> Result<(), AppError> {
     let mut store = links::load();
     links::remove(&mut store, id)?;
     links::save(&store)?;
@@ -648,8 +749,8 @@ pub fn unlink(id: &str) -> Result<(), AppError> {
 /// must also sit directly inside `www_root()`, checked on the real paths,
 /// so nothing that resolves anywhere else (a junction, a hand-edited id) can
 /// be sent to the bin. Stopping its dev server and dropping its vhost are
-/// the command's job, around this.
-pub fn delete(id: &str) -> Result<(), AppError> {
+/// [`delete`]'s job, around this.
+pub fn trash_folder(id: &str) -> Result<(), AppError> {
     let project = find(id)?;
     if project.kind != ProjectKind::Scanned {
         return Err(AppError::ProjectDeleteFailed(format!(
@@ -700,8 +801,9 @@ fn forget_settings(id: &str, what: &str) {
 }
 
 /// Sets, or with `None` clears back to detection, the framework a project is
-/// served as — scanned and linked projects alike.
-pub fn set_framework(
+/// served as — scanned and linked projects alike. The settings half of
+/// [`set_framework`], which also re-serves it.
+pub fn store_framework(
     id: &str,
     choice: Option<FrameworkOverride>,
 ) -> Result<FrameworkChange, AppError> {
@@ -744,6 +846,125 @@ pub fn framework_catalog() -> Result<FrameworkCatalog, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Resolving and pinning, against a scanned folder of its own rather
+    /// than the machine's `www`.
+    mod resolving {
+        use super::super::*;
+
+        struct Www(PathBuf);
+
+        impl Drop for Www {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn projects() -> (Www, Vec<ProjectInfo>) {
+            let root =
+                std::env::temp_dir().join(format!("rezure-resolve-{}", uuid::Uuid::new_v4()));
+            for (folder, file) in [("shop", "index.php"), ("blog", "index.html")] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+                fs::write(root.join(folder).join(file), "").unwrap();
+            }
+            let scanned = scan_dir(
+                &root,
+                &frameworks::builtin_registry(),
+                &OverrideStore::default(),
+                &DevServerStore::default(),
+            )
+            .unwrap();
+            (Www(root), scanned)
+        }
+
+        fn installed_php(version: &str) -> Result<String, AppError> {
+            resolve::version(
+                "PHP version",
+                version,
+                ["8.4.1", "8.3.20"]
+                    .into_iter()
+                    .map(|v| (v.to_string(), v.to_string()))
+                    .collect(),
+                |version, available| AppError::PhpVersionNotFound { version, available },
+            )
+        }
+
+        #[test]
+        fn a_project_resolves_by_id_name_domain_or_folder() {
+            let (www, scanned) = projects();
+            let shop = scanned.iter().find(|p| p.name == "shop").unwrap().clone();
+
+            for query in [
+                shop.id.clone(),
+                "SHOP".to_string(),
+                shop.domain.clone(),
+                shop.path.replace('\\', "/") + "/",
+            ] {
+                let found = resolve_among(&query, scanned.clone()).unwrap();
+                assert_eq!(found.id, shop.id, "query {query:?}");
+            }
+            drop(www);
+        }
+
+        #[test]
+        fn an_unknown_project_lists_the_ones_there_are() {
+            let (_www, scanned) = projects();
+
+            let err = resolve_among("tidak-ada", scanned).unwrap_err();
+
+            match &err {
+                AppError::ProjectNotFound { id, available } => {
+                    assert_eq!(id, "tidak-ada");
+                    assert_eq!(available.len(), 2, "{available:?}");
+                }
+                other => panic!("expected ProjectNotFound, got {other:?}"),
+            }
+            let message = err.to_string();
+            assert!(message.starts_with("project not found: tidak-ada - choose one of: "));
+            assert!(
+                message.contains("shop") && message.contains("blog"),
+                "{message}"
+            );
+        }
+
+        /// The example TahapFND-06 is done by: a pin to a project and a
+        /// version that don't exist is refused before anything is written,
+        /// and says what does exist.
+        #[test]
+        fn a_pin_to_a_missing_project_or_version_is_refused() {
+            let (_www, scanned) = projects();
+
+            let err =
+                pin_among("tidak-ada", Some("9.9"), scanned.clone(), installed_php).unwrap_err();
+            assert!(matches!(err, AppError::ProjectNotFound { .. }), "{err:?}");
+
+            let err = pin_among("shop", Some("9.9"), scanned.clone(), installed_php).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "php version not installed: 9.9 - choose one of: 8.4.1, 8.3.20"
+            );
+        }
+
+        #[test]
+        fn a_valid_pin_is_stored_in_full_and_clearing_needs_no_version() {
+            let (_www, scanned) = projects();
+            let shop_id = scanned
+                .iter()
+                .find(|p| p.name == "shop")
+                .unwrap()
+                .id
+                .clone();
+
+            assert_eq!(
+                pin_among("Shop", Some("8.3"), scanned.clone(), installed_php).unwrap(),
+                (shop_id.clone(), Some("8.3.20".to_string()))
+            );
+            assert_eq!(
+                pin_among("shop", None, scanned, installed_php).unwrap(),
+                (shop_id, None)
+            );
+        }
+    }
 
     /// Delete only ever reaches a folder directly inside `www` — not the
     /// root itself, not a grandchild, not a sibling reached through `..`.
@@ -1099,7 +1320,7 @@ mod tests {
         );
         assert_eq!(preview.stack, "PHP");
 
-        link(&path, None, None, None).expect("linking must succeed");
+        register_link(&path, None, None, None).expect("linking must succeed");
 
         let listed = scan_projects().unwrap();
         let found = listed
@@ -1119,7 +1340,7 @@ mod tests {
             "a folder already linked can't be linked again"
         );
 
-        unlink(&found.id).expect("unlinking must succeed");
+        remove_link(&found.id).expect("unlinking must succeed");
         assert!(
             !scan_projects()
                 .unwrap()

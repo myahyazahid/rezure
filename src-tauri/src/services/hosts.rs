@@ -16,7 +16,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::projects::scan_projects;
+use super::activity::{Actor, Change, Domain};
+use super::ctx::Ctx;
+use super::ops_lock::Mode;
+use super::projects::{self, scan_projects};
 use crate::utils::elevation::{self, Elevated};
 use crate::utils::error::AppError;
 use crate::utils::paths;
@@ -163,6 +166,37 @@ fn elevate_copy(staged: &Path, dest: &Path) -> Result<(), AppError> {
             "the hosts file wasn't updated - was the admin prompt approved?".to_string()
         });
     Err(AppError::HostsUpdateFailed(detail.trim().to_string()))
+}
+/// The key for the `hosts` file.
+pub const HOSTS_KEY: &str = "hosts";
+
+/// Writes every project's domain into the `hosts` file (one UAC prompt, and
+/// none at all when it's already up to date), after syncing the vhosts: a
+/// domain only resolves to something once nginx has a `server` block for
+/// it, so doing one without the other leaves the user on a
+/// connection-refused page having done everything asked of them. Returns
+/// whether the file changed. Holds `hosts`; recorded when it changed or
+/// failed. Blocks on the prompt.
+pub fn sync(ctx: &Ctx, actor: Actor) -> Result<bool, AppError> {
+    projects::sync(ctx, actor.clone());
+    let _held = ctx.ops.acquire(
+        &[HOSTS_KEY],
+        actor.clone(),
+        "sync",
+        Mode::Wait(std::time::Duration::from_secs(60)),
+    )?;
+    let result = sync_hosts_entries();
+    let change = Change::new(actor, Domain::Hosts, "sync", HOSTS_KEY);
+    match &result {
+        Ok(true) => {
+            ctx.record_activity(change);
+        }
+        Ok(false) => {}
+        Err(err) => {
+            ctx.record_activity(change.failed(err.to_string()));
+        }
+    }
+    result
 }
 
 /// Rewrites Rezure's managed block to match the current project scan.

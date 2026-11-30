@@ -15,10 +15,13 @@
 
 use serde::Serialize;
 
-use super::dev_servers;
-use super::{ServiceInfo, ServiceManager, ServiceStatus};
-use crate::config::settings::{self, SettingsState};
+use super::activity::{Actor, Change, Domain};
+use super::ctx::Ctx;
+use super::{dev_servers, lifecycle, resolve};
+use super::{ServiceHandle, ServiceInfo, ServiceStatus};
+use crate::config::settings::SettingsState;
 use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
 /// The services project sites are served through. Removing one is allowed —
 /// someone may only want Rezure for its databases — but the Manage services
@@ -60,7 +63,48 @@ fn is_hidden(hidden: &[String], id: &str) -> bool {
 
 /// The ids the user has removed, as currently in memory.
 pub fn hidden(state: &SettingsState) -> Vec<String> {
-    state.0.lock().unwrap().hidden_services.clone()
+    lock(&state.0).hidden_services.clone()
+}
+
+/// Whether the Services page and Manage services list `id` by itself.
+fn is_listable(id: &str) -> bool {
+    group_of(id) == id && !dev_servers::is_dev_service(id)
+}
+
+/// The listable service `query` names — its id, or its display name
+/// ignoring case — for an action that only applies to those (removing a
+/// service, marking it to start on launch). A pooled PHP version or a dev
+/// server is refused like an unknown id, with the listable ones offered.
+pub fn resolve_listable(ctx: &Ctx, query: &str) -> Result<String, AppError> {
+    let choices = ctx
+        .services
+        .handles()
+        .into_iter()
+        .filter(|service| is_listable(service.id()))
+        .map(|service| {
+            let id = service.id().to_string();
+            resolve::Choice::new(id.clone(), service.info().name, id)
+        })
+        .collect();
+    resolve::by_name("service", query, choices, |id, available| {
+        AppError::ServiceNotFound { id, available }
+    })
+}
+
+/// The ids the Services page and Manage services list by themselves: no
+/// pooled PHP version (it goes with PHP) and no dev server (its project's).
+pub fn listable_ids(handles: &[ServiceHandle]) -> Vec<String> {
+    handles
+        .iter()
+        .map(|s| s.id())
+        .filter(|id| is_listable(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The Manage services list as it stands.
+pub fn managed(ctx: &Ctx) -> Vec<ManagedService> {
+    catalog(&ctx.services.list(), &hidden(&ctx.settings))
 }
 
 /// What the Services page lists: every service that hasn't been removed.
@@ -101,49 +145,113 @@ pub fn catalog(services: &[ServiceInfo], hidden: &[String]) -> Vec<ManagedServic
         .collect()
 }
 
-/// Puts a service back on the Services page, or takes it off.
+/// Puts the service `query` names back on the Services page, or takes it
+/// off, and returns the Manage services list as it then stands.
 ///
 /// Taking it off stops it first — PHP's pooled versions included — so a
-/// removed service never keeps running out of sight. A failed stop leaves
-/// it listed and is returned as the error.
+/// removed service never keeps running out of sight. Each stop holds its
+/// service's key and is recorded like any other stop, but isn't reported to
+/// telemetry (it never was: only the Services page's own Stop is). A failed
+/// stop leaves it listed and is returned as the error.
+///
+/// Only the ids the Manage services list offers: a pooled PHP version is
+/// shown or hidden with PHP, never by itself — see [`resolve_listable`].
 pub fn set_shown(
-    manager: &ServiceManager,
-    state: &SettingsState,
-    id: &str,
+    ctx: &Ctx,
+    query: &str,
     shown: bool,
-) -> Result<(), AppError> {
-    let handles = manager.handles();
-    // Only the ids the Manage services list offers: a pooled PHP version is
-    // shown or hidden with PHP, never by itself.
-    if group_of(id) != id
-        || dev_servers::is_dev_service(id)
-        || !handles.iter().any(|s| s.id() == id)
-    {
-        return Err(AppError::ServiceNotFound(id.to_string()));
-    }
+    actor: Actor,
+) -> Result<Vec<ManagedService>, AppError> {
+    let id = resolve_listable(ctx, query)?;
 
     if !shown {
-        for service in handles.iter().filter(|s| group_of(s.id()) == id) {
+        for service in ctx
+            .services
+            .handles()
+            .iter()
+            .filter(|s| group_of(s.id()) == id)
+        {
             if service.info().status != ServiceStatus::Stopped {
-                service.stop()?;
+                let result =
+                    lifecycle::with_service(ctx, service, actor.clone(), "stop", |s| s.stop());
+                lifecycle::record(
+                    ctx,
+                    actor.clone(),
+                    lifecycle::domain_of(service.id()),
+                    "stop",
+                    service.id(),
+                    &result,
+                );
+                result?;
             }
         }
     }
 
-    let mut current = state.0.lock().unwrap();
-    let mut next = current.clone();
-    next.hidden_services.retain(|h| h != id);
-    if !shown {
-        next.hidden_services.push(id.to_string());
+    {
+        let mut current = lock(&ctx.settings.0);
+        let mut next = current.clone();
+        next.hidden_services.retain(|h| *h != id);
+        if !shown {
+            next.hidden_services.push(id.clone());
+        }
+        ctx.settings.persist(&next)?;
+        *current = next;
     }
-    settings::save(&next)?;
-    *current = next;
-    Ok(())
+    let action = if shown { "show" } else { "hide" };
+    ctx.record_activity(Change::new(actor, Domain::Services, action, &id));
+    Ok(managed(ctx))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::services::{Service, ServiceManager};
+
+    /// A service that's running or not, named after its id in capitals.
+    struct Fake {
+        id: &'static str,
+        running: AtomicBool,
+    }
+
+    impl Fake {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Service for Fake {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn info(&self) -> ServiceInfo {
+            info(
+                self.id,
+                if self.is_running() {
+                    ServiceStatus::Running
+                } else {
+                    ServiceStatus::Stopped
+                },
+            )
+        }
+        fn start(&self) -> Result<ServiceInfo, AppError> {
+            self.running.store(true, Ordering::SeqCst);
+            Ok(self.info())
+        }
+        fn stop(&self) -> Result<ServiceInfo, AppError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(self.info())
+        }
+    }
+
+    fn fake(id: &'static str, running: bool) -> Arc<Fake> {
+        Arc::new(Fake {
+            id,
+            running: AtomicBool::new(running),
+        })
+    }
 
     fn info(id: &str, status: ServiceStatus) -> ServiceInfo {
         ServiceInfo {
@@ -244,14 +352,53 @@ mod tests {
 
     #[test]
     fn only_listed_services_can_be_removed() {
-        let manager = ServiceManager::new(Vec::new());
-        let state = SettingsState::new(Default::default());
-        for id in ["nope", "php-8.2.0"] {
-            assert!(matches!(
-                set_shown(&manager, &state, id, false),
-                Err(AppError::ServiceNotFound(_))
-            ));
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(vec![
+            fake("php", true),
+            fake("php-8.2.0", true),
+            fake("dev-shop", true),
+        ]));
+        for id in ["nope", "php-8.2.0", "dev-shop"] {
+            let err = set_shown(&ctx, id, false, Actor::Ui).unwrap_err();
+            assert!(
+                matches!(&err, AppError::ServiceNotFound { available, .. } if available == &["PHP (php)"]),
+                "{err:?}"
+            );
         }
-        assert!(hidden(&state).is_empty());
+        assert!(hidden(&ctx.settings).is_empty());
+        assert!(ctx.activity.after(0).is_empty());
+    }
+
+    /// Removing a running service stops it (and its pooled versions) under
+    /// their keys, saves the change, and records all of it.
+    #[test]
+    fn removing_a_running_service_stops_it_and_records_why() {
+        let php = fake("php", true);
+        let pooled = fake("php-8.2.0", true);
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(vec![php.clone(), pooled.clone()]));
+
+        let rows = set_shown(&ctx, "PHP", false, Actor::Ui).unwrap();
+
+        assert!(!php.is_running() && !pooled.is_running());
+        assert_eq!(hidden(&ctx.settings), ["php"]);
+        assert!(!rows[0].shown);
+        let actions: Vec<(String, String)> = ctx
+            .activity
+            .after(0)
+            .into_iter()
+            .map(|e| (e.action, e.target))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                ("stop".to_string(), "php".to_string()),
+                ("stop".to_string(), "php-8.2.0".to_string()),
+                ("hide".to_string(), "php".to_string()),
+            ]
+        );
+        // A stop by removing isn't the Services page's Stop: not reported.
+        assert!(sink.telemetry().is_empty());
+
+        set_shown(&ctx, "php", true, Actor::Ui).unwrap();
+        assert!(hidden(&ctx.settings).is_empty());
     }
 }

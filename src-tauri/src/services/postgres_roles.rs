@@ -21,9 +21,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::activity::{Actor, Domain};
+use super::ctx::Ctx;
 use super::database;
 use super::postgres_client::{quote_ident, quote_literal, Client};
-use super::{connections, postgres};
+use super::{connections, lifecycle, postgres};
 use crate::utils::error::AppError;
 
 /// Roles Rezure's server is bootstrapped with — never dropped or changed
@@ -381,6 +383,51 @@ pub fn snippets(
             .to_string(),
         },
     ]
+}
+
+/// Creates the login `new` describes on Rezure's PostgreSQL (and the
+/// database it owns, if asked) — see [`create`] — and returns the logins as
+/// they then stand. Recorded with who asked, never the password.
+pub fn create_role(ctx: &Ctx, new: &NewRole, actor: Actor) -> Result<Vec<PostgresRole>, AppError> {
+    let result = create(new);
+    lifecycle::record(
+        ctx,
+        actor,
+        Domain::Databases,
+        "create_role",
+        &new.name,
+        &result,
+    );
+    result?;
+    list()
+}
+
+/// Sets (or with `None` clears) login `name`'s password — see
+/// [`set_password`]. Recorded with who asked, never the password.
+pub fn set_role_password(
+    ctx: &Ctx,
+    name: &str,
+    password: Option<&str>,
+    actor: Actor,
+) -> Result<(), AppError> {
+    let result = set_password(name, password);
+    lifecycle::record(
+        ctx,
+        actor,
+        Domain::Databases,
+        "set_role_password",
+        name,
+        &result,
+    );
+    result
+}
+
+/// Drops login `name` — see [`drop`] — and returns the logins left.
+pub fn drop_role(ctx: &Ctx, name: &str, actor: Actor) -> Result<Vec<PostgresRole>, AppError> {
+    let result = drop(name);
+    lifecycle::record(ctx, actor, Domain::Databases, "drop_role", name, &result);
+    result?;
+    list()
 }
 
 #[cfg(test)]

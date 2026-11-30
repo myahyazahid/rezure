@@ -40,10 +40,13 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tauri::AppHandle;
 
 use super::binaries::{self, ArchiveInstall};
 use super::{php, php_ini};
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
+use crate::services::progress::Progress;
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -314,7 +317,7 @@ fn php_dir_for(php_version: &str) -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == php_version)
         .map(|runtime| runtime.dir)
-        .ok_or_else(|| AppError::PhpVersionNotFound(php_version.to_string()))
+        .ok_or_else(|| super::php::not_installed(php_version))
 }
 
 /// Every catalog entry, answered for one PHP version.
@@ -350,7 +353,7 @@ pub fn status_for(php_version: &str) -> Result<Vec<ExtensionStatus>, AppError> {
 /// DLL, so it is unpacked into a staging folder and only the DLL is moved
 /// across. Extracting it straight into `ext/` would leave `README.md` and
 /// `liblzf/` sitting among the extension binaries forever.
-pub async fn install(app: &AppHandle, id: &str, php_version: &str) -> Result<(), AppError> {
+pub async fn install(progress: &Progress, id: &str, php_version: &str) -> Result<(), AppError> {
     let extension = find(id)?;
     let php_dir = php_dir_for(php_version)?;
 
@@ -376,7 +379,7 @@ pub async fn install(app: &AppHandle, id: &str, php_version: &str) -> Result<(),
     let _ = std::fs::remove_dir_all(&staging);
 
     binaries::install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: extension.id,
             label: extension.name,
@@ -406,6 +409,28 @@ pub async fn install(app: &AppHandle, id: &str, php_version: &str) -> Result<(),
 
     log::info!("installed {dll} into {}", ext_dir.display());
     Ok(())
+}
+
+/// Installs extension `id` into PHP `php_version` — see [`install`] —
+/// holding that pair's install key, and returns the extensions as they then
+/// stand, so the UI can't be left showing a stale "not installed".
+pub async fn install_extension(
+    ctx: &Ctx,
+    id: &str,
+    php_version: &str,
+    actor: Actor,
+) -> Result<Vec<ExtensionStatus>, AppError> {
+    let package = format!("php-ext-{id}");
+    installs::run(
+        ctx,
+        &package,
+        php_version,
+        Domain::Php,
+        actor,
+        |progress| async move { install(&progress, id, php_version).await },
+    )
+    .await?;
+    status_for(php_version)
 }
 
 #[cfg(test)]

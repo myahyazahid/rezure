@@ -1,33 +1,32 @@
-use tauri::{AppHandle, Manager, State};
+//! The Services page: listing, starting and stopping services, Manage
+//! services, ports, and SQL Server LocalDB's instance. Each command builds
+//! a `Ctx` and makes one call into `services/` — see TahapFND-07 in
+//! `docs/v3/rezure-app-v3.8-phases-tasks.md`.
 
-use crate::config::settings::{Settings, SettingsState};
-use crate::services::dev_servers;
+use tauri::{AppHandle, Manager};
+
+use crate::config::settings::Settings;
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
+use crate::services::lifecycle::{self, ListedService};
 use crate::services::localdb_health::{self, LocalDbHealth};
 use crate::services::ports::{self, PortHolder};
 use crate::services::service_visibility::{self, ManagedService};
 use crate::services::start_on_launch;
-use crate::services::telemetry;
-use crate::services::{msi, mssql_localdb};
-use crate::services::{ServiceInfo, ServiceManager, ServiceStatus};
+use crate::services::{mssql_localdb, ServiceInfo, ServiceManager};
 use crate::utils::error::AppError;
 
 /// The Services page's rows — every service not removed with Manage
-/// services.
+/// services, each with whoever is busy with it.
 #[tauri::command]
-pub fn list_services(
-    manager: State<'_, ServiceManager>,
-    settings: State<'_, SettingsState>,
-) -> Vec<ServiceInfo> {
-    service_visibility::visible(manager.list(), &service_visibility::hidden(&settings))
+pub fn list_services(app: AppHandle) -> Result<Vec<ListedService>, AppError> {
+    Ok(lifecycle::list_visible(&Ctx::from_app(&app)?))
 }
 
 /// The Manage services list: every service, and whether it's on the page.
 #[tauri::command]
-pub fn list_managed_services(
-    manager: State<'_, ServiceManager>,
-    settings: State<'_, SettingsState>,
-) -> Vec<ManagedService> {
-    service_visibility::catalog(&manager.list(), &service_visibility::hidden(&settings))
+pub fn list_managed_services(app: AppHandle) -> Result<Vec<ManagedService>, AppError> {
+    Ok(service_visibility::managed(&Ctx::from_app(&app)?))
 }
 
 /// Adds a service to the Services page or removes it, returning the updated
@@ -39,20 +38,11 @@ pub async fn set_service_shown(
     shown: bool,
     app: AppHandle,
 ) -> Result<Vec<ManagedService>, AppError> {
-    tokio::task::spawn_blocking(move || {
-        let manager = app.state::<ServiceManager>();
-        let settings = app.state::<SettingsState>();
-        service_visibility::set_shown(&manager, &settings, &id, shown)?;
-        Ok(service_visibility::catalog(
-            &manager.list(),
-            &service_visibility::hidden(&settings),
-        ))
+    let ctx = Ctx::from_app(&app)?;
+    blocking("manage services", move || {
+        service_visibility::set_shown(&ctx, &id, shown, Actor::Ui)
     })
     .await
-    .map_err(|e| AppError::ProcessSpawnFailed {
-        name: "manage services".to_string(),
-        reason: format!("background task panicked: {e}"),
-    })?
 }
 
 /// Marks a service to start, or not, as soon as Rezure opens, returning the
@@ -61,70 +51,41 @@ pub async fn set_service_shown(
 pub fn set_service_starts_on_launch(
     id: String,
     on: bool,
-    manager: State<'_, ServiceManager>,
-    settings: State<'_, SettingsState>,
+    app: AppHandle,
 ) -> Result<Settings, AppError> {
-    start_on_launch::set(&manager, &settings, &id, on)
+    start_on_launch::set(&Ctx::from_app(&app)?, &id, on, Actor::Ui)
 }
 
 // Spawning/killing a real process (and, for MariaDB's first run, waiting on
 // `mariadb-install-db`) can briefly block — these are `async` and hand the
 // actual work to `spawn_blocking` so they never tie up the async runtime.
 
-/// Runs a blocking service action off the async runtime. A panicked task
-/// comes back as the same `AppError` a failed action would.
-async fn run_blocking(
-    id: &str,
-    action: impl FnOnce() -> Result<ServiceInfo, AppError> + Send + 'static,
-) -> Result<ServiceInfo, AppError> {
+/// Runs a blocking action off the async runtime. A panicked task comes back
+/// as the same `AppError` a failed action would, naming `what` was running.
+async fn blocking<T: Send + 'static>(
+    what: &str,
+    action: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
     tokio::task::spawn_blocking(action)
         .await
         .map_err(|e| AppError::ProcessSpawnFailed {
-            name: id.to_string(),
+            name: what.to_string(),
             reason: format!("background task panicked: {e}"),
         })?
 }
 
 #[tauri::command]
-pub async fn start_service(
-    id: String,
-    manager: State<'_, ServiceManager>,
-    app: AppHandle,
-) -> Result<ServiceInfo, AppError> {
-    let service = manager.find(&id)?;
-    let result = run_blocking(&id, move || service.start()).await;
-    // A dev server's id and name are its project's — never reported.
-    if dev_servers::is_dev_service(&id) {
-        return result;
-    }
-    match &result {
-        Ok(info) => telemetry::record(
-            &app,
-            "service.start",
-            Some(&info.name),
-            telemetry::stack_context(info),
-        ),
-        Err(err) => telemetry::record_error(&app, err, "service.start", &id),
-    }
-    result
+pub async fn start_service(id: String, app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    let label = id.clone();
+    blocking(&label, move || lifecycle::start(&ctx, &id, Actor::Ui)).await
 }
 
 #[tauri::command]
-pub async fn stop_service(
-    id: String,
-    manager: State<'_, ServiceManager>,
-    app: AppHandle,
-) -> Result<ServiceInfo, AppError> {
-    let service = manager.find(&id)?;
-    let result = run_blocking(&id, move || service.stop()).await;
-    if dev_servers::is_dev_service(&id) {
-        return result;
-    }
-    match &result {
-        Ok(info) => telemetry::record(&app, "service.stop", Some(&info.name), None),
-        Err(err) => telemetry::record_error(&app, err, "service.stop", &id),
-    }
-    result
+pub async fn stop_service(id: String, app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    let label = id.clone();
+    blocking(&label, move || lifecycle::stop(&ctx, &id, Actor::Ui)).await
 }
 
 /// Stops every running service, the same way quitting Rezure does — called
@@ -137,12 +98,11 @@ pub async fn stop_service(
 /// still holding their ports when the new one starts.
 #[tauri::command]
 pub async fn stop_services_for_update(app: AppHandle) -> Result<(), AppError> {
-    tokio::task::spawn_blocking(move || app.state::<ServiceManager>().stop_all())
-        .await
-        .map_err(|e| AppError::ProcessSpawnFailed {
-            name: "services".to_string(),
-            reason: format!("background task panicked: {e}"),
-        })
+    blocking("services", move || {
+        app.state::<ServiceManager>().stop_all();
+        Ok(())
+    })
+    .await
 }
 
 /// Kills the service outright, skipping the clean shutdown `stop_service`
@@ -152,12 +112,10 @@ pub async fn stop_services_for_update(app: AppHandle) -> Result<(), AppError> {
 /// makes the user wait it out with no way to intervene. The frontend
 /// confirms first for anything with state to lose — see `ServiceRow.vue`.
 #[tauri::command]
-pub async fn force_stop_service(
-    id: String,
-    manager: State<'_, ServiceManager>,
-) -> Result<ServiceInfo, AppError> {
-    let service = manager.find(&id)?;
-    run_blocking(&id, move || service.force_stop()).await
+pub async fn force_stop_service(id: String, app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    let label = id.clone();
+    blocking(&label, move || lifecycle::force_stop(&ctx, &id, Actor::Ui)).await
 }
 
 /// Who is holding the port a service wants, so a "port in use" failure can
@@ -173,7 +131,7 @@ pub async fn port_holder(port: u16) -> Option<PortHolder> {
 }
 
 /// Stops whatever is holding `port`, then reports what (if anything) still
-/// is.
+/// is — see `ports::free`.
 ///
 /// This is the "it says the port is taken, take it back" action. A process
 /// is killed; a Windows service is stopped through a UAC prompt, and with
@@ -187,48 +145,27 @@ pub async fn port_holder(port: u16) -> Option<PortHolder> {
 pub async fn free_port(
     port: u16,
     disable_autostart: Option<bool>,
+    app: AppHandle,
 ) -> Result<Option<PortHolder>, AppError> {
-    tokio::task::spawn_blocking(move || {
-        ports::reclaim(port, disable_autostart.unwrap_or(false))?;
-        Ok(ports::holder(port))
+    let ctx = Ctx::from_app(&app)?;
+    blocking("free port", move || {
+        ports::free(&ctx, port, disable_autostart.unwrap_or(false), Actor::Ui)
     })
     .await
-    .map_err(|e| AppError::Io(format!("background task panicked: {e}")))?
 }
 
 /// Opens a running service's web UI (Mailpit's inbox) in the default
-/// browser. The address comes from the service itself, never from the
-/// frontend, so this can only ever open what a service reports serving.
+/// browser — see `lifecycle::open_web_ui`.
 #[tauri::command]
-pub fn open_service_ui(id: String, manager: State<'_, ServiceManager>) -> Result<(), AppError> {
-    let info = manager.find(&id)?.info();
-    let url = info
-        .web_url
-        .ok_or_else(|| AppError::NoWebUi(info.name.clone()))?;
-    if info.status != ServiceStatus::Running {
-        return Err(AppError::ServiceNotRunning(info.name));
-    }
-    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| AppError::OpenFailed {
-        target: url,
-        reason: e.to_string(),
-    })
+pub fn open_service_ui(id: String, app: AppHandle) -> Result<(), AppError> {
+    lifecycle::open_web_ui(&Ctx::from_app(&app)?, &id)
 }
 
 #[tauri::command]
-pub async fn restart_service(
-    id: String,
-    manager: State<'_, ServiceManager>,
-    app: AppHandle,
-) -> Result<ServiceInfo, AppError> {
-    let service = manager.find(&id)?;
-    let result = run_blocking(&id, move || service.restart()).await;
-    if dev_servers::is_dev_service(&id) {
-        return result;
-    }
-    if let Err(err) = &result {
-        telemetry::record_error(&app, err, "service.restart", &id);
-    }
-    result
+pub async fn restart_service(id: String, app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    let label = id.clone();
+    blocking(&label, move || lifecycle::restart(&ctx, &id, Actor::Ui)).await
 }
 
 /// The disk check for SQL Server LocalDB — whether the disk under it has a
@@ -242,80 +179,39 @@ pub async fn localdb_health() -> Result<LocalDbHealth, AppError> {
 }
 
 /// Applies Microsoft's NVMe sector size workaround through one UAC prompt
-/// and returns the disk check as it now stands. Windows has to restart
-/// before it takes effect; the frontend only calls this from a button the
-/// user pressed.
+/// and returns the disk check as it now stands — see
+/// `localdb_health::fix_disk`. Windows has to restart before it takes
+/// effect; the frontend only calls this from a button the user pressed.
 #[tauri::command]
 pub async fn fix_localdb_disk(app: AppHandle) -> Result<LocalDbHealth, AppError> {
-    let result = tokio::task::spawn_blocking(localdb_health::apply_sector_fix)
-        .await
-        .map_err(|e| AppError::Io(format!("background task panicked: {e}")))?;
-    if let Err(err) = &result {
-        telemetry::record_error(&app, err, "localdb.fix_disk", mssql_localdb::SERVICE_ID);
-    }
-    result
+    let ctx = Ctx::from_app(&app)?;
+    blocking(mssql_localdb::SERVICE_ID, move || {
+        localdb_health::fix_disk(&ctx, Actor::Ui)
+    })
+    .await
 }
 
-/// Deletes Rezure's LocalDB instance, creates it afresh and starts it — for
-/// an instance left broken by an earlier failed start. Detaches whatever
-/// databases the old one had; the frontend says so before calling this.
+/// Deletes Rezure's LocalDB instance, creates it afresh and starts it — see
+/// `mssql_localdb::recreate_instance`. Detaches whatever databases the old
+/// one had; the frontend says so before calling this.
 #[tauri::command]
-pub async fn recreate_localdb_instance(
-    manager: State<'_, ServiceManager>,
-    app: AppHandle,
-) -> Result<ServiceInfo, AppError> {
-    let service = manager.find(mssql_localdb::SERVICE_ID)?;
-    let result = run_blocking(mssql_localdb::SERVICE_ID, move || {
-        mssql_localdb::recreate(None)?;
-        Ok(service.info())
+pub async fn recreate_localdb_instance(app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    blocking(mssql_localdb::SERVICE_ID, move || {
+        mssql_localdb::recreate_instance(&ctx, Actor::Ui)
     })
-    .await;
-    match &result {
-        Ok(info) => telemetry::record(
-            &app,
-            "service.start",
-            Some(&info.name),
-            telemetry::stack_context(info),
-        ),
-        Err(err) => {
-            telemetry::record_error(&app, err, "localdb.recreate", mssql_localdb::SERVICE_ID)
-        }
-    }
-    result
+    .await
 }
 
 /// Moves Rezure's LocalDB instance to another installed release — `id` is
-/// the release's package id from `services::msi` — by recreating it there.
-/// Like Recreate instance, this detaches the old instance's databases, and
-/// ones from a newer release can't be attached to an older one; the
-/// frontend says both before calling this.
+/// the release's package id from `services::msi` — see
+/// `mssql_localdb::switch_release`. The frontend says first that this
+/// detaches the old instance's databases.
 #[tauri::command]
-pub async fn switch_localdb_release(
-    id: String,
-    manager: State<'_, ServiceManager>,
-    app: AppHandle,
-) -> Result<ServiceInfo, AppError> {
-    let package = msi::find(&id).ok_or_else(|| AppError::UnknownBinary(id.clone()))?;
-    let folder = package
-        .localdb_folder()
-        .ok_or_else(|| AppError::UnknownBinary(id.clone()))?;
-    if !package.is_installed() {
-        return Err(AppError::BinaryNotInstalled(package.name.to_string()));
-    }
-    let service = manager.find(mssql_localdb::SERVICE_ID)?;
-    let result = run_blocking(mssql_localdb::SERVICE_ID, move || {
-        mssql_localdb::recreate(Some(folder))?;
-        Ok(service.info())
+pub async fn switch_localdb_release(id: String, app: AppHandle) -> Result<ServiceInfo, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    blocking(mssql_localdb::SERVICE_ID, move || {
+        mssql_localdb::switch_release(&ctx, &id, Actor::Ui)
     })
-    .await;
-    match &result {
-        Ok(info) => telemetry::record(
-            &app,
-            "service.start",
-            Some(&info.name),
-            telemetry::stack_context(info),
-        ),
-        Err(err) => telemetry::record_error(&app, err, "localdb.switch", mssql_localdb::SERVICE_ID),
-    }
-    result
+    .await
 }

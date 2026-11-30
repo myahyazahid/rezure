@@ -3,6 +3,7 @@
 //! Every service (Apache/Nginx, MySQL, PHP-FPM, ...) implements the [`Service`]
 //! trait so adding a new one never requires special-casing elsewhere.
 
+pub mod activity;
 pub mod agent_docs;
 pub mod binaries;
 pub mod ca_bundle;
@@ -10,6 +11,7 @@ pub mod changelog;
 pub mod composer;
 pub mod composer_catalog;
 pub mod connections;
+pub mod ctx;
 pub mod database;
 pub mod db_clients;
 pub mod db_engine;
@@ -21,9 +23,12 @@ pub mod donate;
 pub mod donate_images;
 pub mod frameworks;
 pub mod hosts;
+pub mod installs;
 pub mod launcher;
+pub mod lifecycle;
 pub mod localdb_bridge;
 pub mod localdb_health;
+pub mod logs;
 pub mod mariadb_catalog;
 pub mod msi;
 pub mod mssql;
@@ -33,6 +38,7 @@ pub mod node;
 pub mod node_catalog;
 pub mod odbc;
 pub mod odoo;
+pub mod ops_lock;
 pub mod php;
 pub mod php_catalog;
 pub mod php_ext;
@@ -46,11 +52,15 @@ pub mod postgres_catalog;
 pub mod postgres_client;
 pub mod postgres_roles;
 pub mod process;
+pub mod progress;
 pub mod project_stack;
 pub mod projects;
+pub mod resolve;
+pub mod runtime;
 pub mod scaffold;
 pub mod secrets;
 pub mod service_visibility;
+pub mod settings;
 pub mod share;
 pub mod share_proxy;
 pub mod start_on_launch;
@@ -217,7 +227,18 @@ pub type DevServerFactory = Arc<dyn Fn(&dev_servers::DevSpec) -> ServiceHandle +
 /// never removed; pooled `"php-<version>"` entries and projects' dev servers
 /// (`"dev-<project>"`, see [`sync_dev_servers`](Self::sync_dev_servers)) come
 /// and go.
+///
+/// A cheap handle: every clone shares the same registry, so the copy an
+/// action function carries in its [`Ctx`](ctx::Ctx) — on whatever thread —
+/// sees and changes the same services as the one commands get through
+/// `State`.
+#[derive(Clone)]
 pub struct ServiceManager {
+    inner: Arc<Registry>,
+}
+
+/// What every clone of a [`ServiceManager`] shares.
+struct Registry {
     services: Mutex<Vec<ServiceHandle>>,
     php_factory: Option<PhpPoolFactory>,
     dev_factory: Option<DevServerFactory>,
@@ -229,17 +250,26 @@ pub struct ServiceManager {
 impl ServiceManager {
     pub fn new(services: Vec<ServiceHandle>) -> Self {
         Self {
-            services: Mutex::new(services),
-            php_factory: None,
-            dev_factory: None,
-            dev_specs: Mutex::new(BTreeMap::new()),
+            inner: Arc::new(Registry {
+                services: Mutex::new(services),
+                php_factory: None,
+                dev_factory: None,
+                dev_specs: Mutex::new(BTreeMap::new()),
+            }),
         }
     }
 
     /// Attaches the factory [`sync_dev_servers`](Self::sync_dev_servers)
     /// builds a project's dev server with.
+    ///
+    /// Part of building the manager: call it before the first clone. A
+    /// manager that's already shared keeps the factories it has, and the
+    /// call only logs a warning.
     pub fn with_dev_factory(mut self, factory: DevServerFactory) -> Self {
-        self.dev_factory = Some(factory);
+        match Arc::get_mut(&mut self.inner) {
+            Some(registry) => registry.dev_factory = Some(factory),
+            None => log::warn!("dev server factory attached to a shared ServiceManager; ignored"),
+        }
         self
     }
 
@@ -247,28 +277,63 @@ impl ServiceManager {
     /// build a pooled PHP service on demand. Separate from `new` so the
     /// sixteen-odd existing test call sites that construct a `ServiceManager`
     /// without caring about the pool don't all need updating.
+    ///
+    /// Like [`with_dev_factory`](Self::with_dev_factory), only before the
+    /// first clone.
     pub fn with_php_factory(mut self, factory: PhpPoolFactory) -> Self {
-        self.php_factory = Some(factory);
+        match Arc::get_mut(&mut self.inner) {
+            Some(registry) => registry.php_factory = Some(factory),
+            None => log::warn!("PHP pool factory attached to a shared ServiceManager; ignored"),
+        }
         self
     }
 
     pub fn list(&self) -> Vec<ServiceInfo> {
-        lock(&self.services).iter().map(|s| s.info()).collect()
+        lock(&self.inner.services)
+            .iter()
+            .map(|s| s.info())
+            .collect()
     }
 
     /// A snapshot of every registered service, for callers that act on each
     /// one without holding the list's lock for the duration (a start can
     /// take real time — see [`supervisor`]).
     pub fn handles(&self) -> Vec<ServiceHandle> {
-        lock(&self.services).clone()
+        lock(&self.inner.services).clone()
     }
 
+    /// The service registered as exactly `id`. An error lists every id.
     pub fn find(&self, id: &str) -> Result<ServiceHandle, AppError> {
-        lock(&self.services)
+        let services = lock(&self.inner.services);
+        services
             .iter()
             .find(|s| s.id() == id)
             .cloned()
-            .ok_or_else(|| AppError::ServiceNotFound(id.to_string()))
+            .ok_or_else(|| AppError::ServiceNotFound {
+                id: id.to_string(),
+                available: services.iter().map(|s| s.id().to_string()).collect(),
+            })
+    }
+
+    /// The service `query` names: its id, or its display name ignoring case
+    /// (`MariaDB`, `nginx`). For input that didn't come from a list of ids —
+    /// see `services::resolve`.
+    pub fn resolve(&self, query: &str) -> Result<ServiceHandle, AppError> {
+        // The usual case, without asking every service for its name.
+        if let Ok(service) = self.find(query) {
+            return Ok(service);
+        }
+        let choices = self
+            .handles()
+            .into_iter()
+            .map(|service| {
+                let name = service.info().name;
+                resolve::Choice::new(service.id().to_string(), name, service)
+            })
+            .collect();
+        resolve::by_name("service", query, choices, |id, available| {
+            AppError::ServiceNotFound { id, available }
+        })
     }
 
     /// Stops every running service — best-effort, on a normal app exit, so
@@ -277,7 +342,7 @@ impl ServiceManager {
     /// stopping one service must not skip the rest, so errors are logged
     /// rather than propagated.
     pub fn stop_all(&self) {
-        for service in lock(&self.services).iter() {
+        for service in lock(&self.inner.services).iter() {
             if let Err(err) = service.stop() {
                 log::warn!("failed to stop {} on exit: {err}", service.id());
             }
@@ -312,7 +377,7 @@ impl ServiceManager {
     /// A no-op (empty result) if no factory was attached (every test
     /// `ServiceManager` and, in principle, any future headless use).
     pub fn sync_php_pool(&self, wanted: &BTreeSet<String>) -> BTreeMap<String, u16> {
-        let Some(factory) = &self.php_factory else {
+        let Some(factory) = &self.inner.php_factory else {
             return BTreeMap::new();
         };
 
@@ -320,7 +385,7 @@ impl ServiceManager {
         // bound to — the only source `assign_ports` is allowed to keep a
         // still-wanted version's port from.
         let existing: BTreeMap<String, u16> = {
-            let services = lock(&self.services);
+            let services = lock(&self.inner.services);
             services
                 .iter()
                 .filter_map(|s| {
@@ -336,7 +401,7 @@ impl ServiceManager {
         // so it happens with the lock released rather than held for the
         // duration — nothing else needs to observe the half-removed state.
         let stale: Vec<ServiceHandle> = {
-            let mut services = lock(&self.services);
+            let mut services = lock(&self.inner.services);
             let mut stale = Vec::new();
             services.retain(|service| {
                 let Some(version) = service.id().strip_prefix("php-") else {
@@ -360,7 +425,7 @@ impl ServiceManager {
             }
         }
 
-        let mut services = lock(&self.services);
+        let mut services = lock(&self.inner.services);
         let already_registered: HashSet<String> =
             services.iter().map(|s| s.id().to_string()).collect();
         for (version, port) in &assignment {
@@ -385,7 +450,7 @@ impl ServiceManager {
     ///
     /// A no-op if no factory was attached.
     pub fn sync_dev_servers(&self, specs: &[dev_servers::DevSpec]) {
-        let Some(factory) = &self.dev_factory else {
+        let Some(factory) = &self.inner.dev_factory else {
             return;
         };
         let wanted: BTreeMap<String, &dev_servers::DevSpec> = specs
@@ -394,7 +459,7 @@ impl ServiceManager {
             .collect();
 
         let stale: Vec<ServiceHandle> = {
-            let mut services = lock(&self.services);
+            let mut services = lock(&self.inner.services);
             let mut stale = Vec::new();
             services.retain(|service| {
                 if !dev_servers::is_dev_service(service.id()) || wanted.contains_key(service.id()) {
@@ -407,7 +472,7 @@ impl ServiceManager {
             stale
         };
         {
-            let mut known = lock(&self.dev_specs);
+            let mut known = lock(&self.inner.dev_specs);
             known.retain(|id, _| wanted.contains_key(id));
         }
         for service in stale {
@@ -419,8 +484,8 @@ impl ServiceManager {
             }
         }
 
-        let mut services = lock(&self.services);
-        let mut known = lock(&self.dev_specs);
+        let mut services = lock(&self.inner.services);
+        let mut known = lock(&self.inner.dev_specs);
         for (id, spec) in wanted {
             if known.get(&id) == Some(spec) {
                 continue;
@@ -440,7 +505,7 @@ impl ServiceManager {
 
     /// The spec a project's registered dev server was built from.
     pub fn dev_spec(&self, project_id: &str) -> Option<dev_servers::DevSpec> {
-        lock(&self.dev_specs)
+        lock(&self.inner.dev_specs)
             .get(&dev_servers::service_id(project_id))
             .cloned()
     }
@@ -583,6 +648,44 @@ mod tests {
         assert_eq!(manager.find("dev-a").unwrap().info().port, 4410);
         assert_eq!(manager.dev_spec("a").unwrap().port, 4410);
         assert_eq!(ids(&manager), ["nginx", "dev-a"]);
+    }
+
+    /// The fakes report their id as their display name, so "NGINX" is
+    /// nginx's name in another case.
+    #[test]
+    fn a_service_resolves_by_id_or_name_and_lists_the_ids_otherwise() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let manager = manager(&stops);
+        manager.sync_dev_servers(&[spec("shop", 4400)]);
+
+        assert_eq!(manager.resolve("nginx").unwrap().id(), "nginx");
+        assert_eq!(manager.resolve(" NGINX ").unwrap().id(), "nginx");
+        assert_eq!(manager.resolve("dev-shop").unwrap().id(), "dev-shop");
+
+        let err = manager.resolve("apache").err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "service not found: apache - choose one of: nginx, dev-shop"
+        );
+    }
+
+    #[test]
+    fn two_services_with_one_name_are_ambiguous() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let named = |id: &str| -> ServiceHandle {
+            Arc::new(Fake {
+                id: id.to_string(),
+                port: 80,
+                running: AtomicBool::new(false),
+                stops: Arc::clone(&stops),
+            })
+        };
+        let manager = ServiceManager::new(vec![named("Mail"), named("mail")]);
+
+        assert!(matches!(
+            manager.resolve("MAIL"),
+            Err(AppError::Ambiguous { .. })
+        ));
     }
 
     #[test]

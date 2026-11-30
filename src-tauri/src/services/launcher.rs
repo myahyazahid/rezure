@@ -178,6 +178,19 @@ fn spawn_terminal(dir: &Path, env: &TerminalEnv) -> Result<(), AppError> {
         .map_err(|e| open_failed("a terminal", e))
 }
 
+/// Opens a web link in the default browser. Only `http(s)` — anything else
+/// (a `file:` URL, a custom scheme) is refused, so a link from a fetched
+/// config can't make the OS run something.
+pub fn open_link(url: &str) -> Result<(), AppError> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(AppError::Io(format!(
+            "refusing to open non-http(s) URL: {url}"
+        )));
+    }
+    tauri_plugin_opener::open_url(url, None::<&str>)
+        .map_err(|e| AppError::Io(format!("could not open the link: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,7 +199,7 @@ mod tests {
     fn an_unknown_project_id_is_an_error_not_a_launch() {
         let err = resolve("definitely-not-a-real-project-9f3a").unwrap_err();
         assert!(
-            matches!(err, AppError::ProjectNotFound(id) if id == "definitely-not-a-real-project-9f3a"),
+            matches!(err, AppError::ProjectNotFound { id, .. } if id == "definitely-not-a-real-project-9f3a"),
             "an id that isn't in the scan must never reach the OS"
         );
     }

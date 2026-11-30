@@ -2,7 +2,6 @@
 //! portable binary (see [`crate::services::binaries`]) and tracks it with
 //! `sysinfo`.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -12,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -23,6 +21,7 @@ use super::db_profiles;
 use super::dev_server_failure::{self, StartFailure};
 use super::dev_servers::{self, DevSpec};
 use super::frameworks::PortMode;
+use super::logs::{LogLine, LogSink, LogStream, Logs, LOG_EVENT};
 use super::php_ini;
 use super::php_pool;
 use super::ports;
@@ -39,10 +38,6 @@ use crate::utils::error::AppError;
 use crate::utils::paths;
 use crate::utils::sync::lock;
 
-/// Event name the frontend subscribes to via `listen()` for a service's
-/// stdout/stderr, line by line, as it's produced.
-pub const LOG_EVENT: &str = "service://log";
-
 /// How many requests `php-cgi` serves before exiting on its own (default
 /// 500). Set to `0` on every PHP spawn — see `ProcessService::command`.
 const PHP_FCGI_MAX_REQUESTS_ENV: &str = "PHP_FCGI_MAX_REQUESTS";
@@ -54,30 +49,9 @@ pub const MAILPIT_SMTP_PORT: u16 = 1025;
 /// Mailpit's web UI and API — also its own default.
 pub const MAILPIT_WEB_PORT: u16 = 8025;
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LogStream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceLogLine {
-    pub service_id: String,
-    pub stream: LogStream,
-    pub line: String,
-}
-
-/// Where a service's log lines go. Kept as a plain callback (rather than
-/// threading an `AppHandle` through the `Service` trait) so `ProcessService`
-/// stays testable without a running Tauri app — `real_services` is the only
-/// place that wires it up to a real `app.emit`.
-pub type LogSink = Arc<dyn Fn(&str, LogStream, &str) + Send + Sync>;
-
 #[cfg(test)]
 fn no_op_sink() -> LogSink {
-    Arc::new(|_id, _stream, _line| {})
+    Arc::new(|_line| {})
 }
 
 /// Called with a service's id when [`ProcessService::poll_pid`] finds its
@@ -142,8 +116,8 @@ enum Launch {
 /// The category a dev server is listed under.
 pub const DEV_SERVER_CATEGORY: &str = "Dev server";
 
-/// How many of a dev server's last output lines are kept, to say why it
-/// didn't come up. Enough to reach back past a stack trace to the message
+/// How many of a dev server's last output lines are read back, to say why
+/// it didn't come up. Enough to reach back past a stack trace to the message
 /// above it (`dev_server_failure::diagnose` picks that out).
 const TAIL_LINES: usize = 40;
 
@@ -177,10 +151,14 @@ pub struct ProcessService {
     phase: AtomicU8,
     /// When the service last wrote a line of output. See [`OutputClock`].
     output: OutputClock,
-    /// A dev server's last lines of output — what it said before it died is
-    /// usually the whole explanation (a missing module, a syntax error).
-    /// `None` for the other services, whose logs say it already.
-    tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    /// Where its output is kept, line by line, before `log_sink` hears of
+    /// it — its own buffers until [`ProcessService::with_logs`] shares the
+    /// app's (see `services::logs`).
+    logs: Logs,
+    /// [`Logs::last_seq`] when the latest worker was spawned: a dev server's
+    /// output after it is what it said this run — before it died, usually
+    /// the whole explanation (a missing module, a syntax error).
+    spawn_seq: AtomicU64,
     /// Why a dev server's last start failed, until the next start. See
     /// [`Service::start_failure`].
     start_failure: Mutex<Option<StartFailure>>,
@@ -265,7 +243,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         })
     }
@@ -294,7 +273,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         })
     }
@@ -324,7 +304,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         }
     }
@@ -352,7 +333,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         })
     }
@@ -378,14 +360,15 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         })
     }
 
     /// PostgreSQL. Optional like Mailpit: listed before it's installed, with
     /// an Install action on its card — which installs the newest version
-    /// (`commands::binaries::install_binary`).
+    /// (`installs::install_binary`).
     pub fn postgres(log_sink: LogSink) -> Self {
         Self {
             id: postgres::SERVICE_ID.to_string(),
@@ -403,7 +386,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: None,
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         }
     }
@@ -411,18 +395,6 @@ impl ProcessService {
     /// A project's dev server, built from `spec` — see
     /// `ServiceManager::sync_dev_servers`, the only caller.
     pub fn dev_server(spec: &DevSpec, log_sink: LogSink) -> Self {
-        let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
-        let kept = Arc::clone(&tail);
-        let sink: LogSink = Arc::new(move |id, stream, line| {
-            if !line.trim().is_empty() {
-                let mut kept = lock(&kept);
-                if kept.len() == TAIL_LINES {
-                    kept.pop_front();
-                }
-                kept.push_back(line.to_string());
-            }
-            log_sink(id, stream, line);
-        });
         Self {
             id: dev_servers::service_id(&spec.project_id),
             name: spec.name.clone(),
@@ -431,7 +403,7 @@ impl ProcessService {
             workers: 1,
             web_port: None,
             launch: Launch::DevServer(Box::new(spec.clone())),
-            log_sink: sink,
+            log_sink,
             crash_sink: no_op_crash_sink(),
             crashed: AtomicBool::new(false),
             children: empty_slots(1),
@@ -439,7 +411,8 @@ impl ProcessService {
             cpu_history: Mutex::new(Vec::new()),
             phase: AtomicU8::new(PHASE_IDLE),
             output: OutputClock::default(),
-            tail: Some(tail),
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
             start_failure: Mutex::new(None),
         }
     }
@@ -451,6 +424,14 @@ impl ProcessService {
     /// they never exercise.
     pub fn with_crash_sink(mut self, crash_sink: CrashSink) -> Self {
         self.crash_sink = crash_sink;
+        self
+    }
+
+    /// Keeps this service's output in `logs`, the app's shared buffers,
+    /// rather than its own. A separate step for the same reason as
+    /// [`ProcessService::with_crash_sink`].
+    pub fn with_logs(mut self, logs: Logs) -> Self {
+        self.logs = logs;
         self
     }
 
@@ -743,12 +724,14 @@ impl ProcessService {
         }
     }
 
-    /// Spawns a thread per stream that forwards each line to `log_sink` as
-    /// it's written, until the pipe closes (the process exits or is
-    /// killed) — no shutdown signal needed, it just runs out of input.
+    /// Spawns a thread per stream that keeps each line in `logs` and passes
+    /// it on to `log_sink` as it's written, until the pipe closes (the
+    /// process exits or is killed) — no shutdown signal needed, it just runs
+    /// out of input.
     fn spawn_log_readers(&self, child: &mut Child) {
         if let Some(stdout) = child.stdout.take() {
             spawn_log_reader(
+                self.logs.clone(),
                 self.log_sink.clone(),
                 self.output.clone(),
                 self.id.clone(),
@@ -758,6 +741,7 @@ impl ProcessService {
         }
         if let Some(stderr) = child.stderr.take() {
             spawn_log_reader(
+                self.logs.clone(),
                 self.log_sink.clone(),
                 self.output.clone(),
                 self.id.clone(),
@@ -858,6 +842,7 @@ impl ProcessService {
 }
 
 fn spawn_log_reader(
+    logs: Logs,
     sink: LogSink,
     output: OutputClock,
     service_id: String,
@@ -868,7 +853,7 @@ fn spawn_log_reader(
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
             output.touch();
-            sink(&service_id, stream, &line);
+            sink(&logs.push(&service_id, stream, &line));
         }
     });
 }
@@ -1497,12 +1482,15 @@ impl ProcessService {
     /// `what` happened to a dev server, read against what it said before —
     /// see `dev_server_failure::diagnose`.
     fn diagnose(&self, what: String, spec: &DevSpec) -> StartFailure {
-        let lines: Vec<String> = self
-            .tail
-            .as_ref()
-            .map(|tail| lock(tail).iter().cloned().collect())
-            .unwrap_or_default();
-        dev_server_failure::diagnose(what, &lines, &spec.dir, spec.package_manager)
+        let said: Vec<String> = self
+            .logs
+            .after(Some(&self.id), self.spawn_seq.load(Ordering::SeqCst))
+            .into_iter()
+            .filter(|line| !line.text.trim().is_empty())
+            .map(|line| line.text)
+            .collect();
+        let lines = &said[said.len().saturating_sub(TAIL_LINES)..];
+        dev_server_failure::diagnose(what, lines, &spec.dir, spec.package_manager)
     }
 
     /// How [`wait_until_accepting`] tells a just-spawned database is ready.
@@ -1528,7 +1516,7 @@ impl ProcessService {
             Launch::Database => request_graceful_shutdown(&exe, pid, self.current_port()),
             // The active version's data directory — which is the running
             // one's, because switching versions stops the service first
-            // (`postgres::switch`).
+            // (`postgres::switch_active`).
             Launch::Postgres => postgres::data_dir(&postgres::active_id())
                 .is_ok_and(|dir| postgres::request_shutdown(&exe, &dir)),
             _ => false,
@@ -1545,9 +1533,7 @@ impl ProcessService {
         // The quiet timeout in `wait_until_accepting` counts from here until
         // the first line of output arrives.
         self.output.touch();
-        if let Some(tail) = &self.tail {
-            lock(tail).clear();
-        }
+        self.spawn_seq.store(self.logs.last_seq(), Ordering::SeqCst);
         *lock(&self.start_failure) = None;
 
         // A pooled PHP service's folder (`data/php-<version>`) is never created
@@ -1713,16 +1699,14 @@ pub(super) fn kill_process_tree(pid: u32) {
 /// `binaries::MANIFEST`. Panics only if that manifest and these hardcoded
 /// ids drift apart, which `tests::every_service_matches_the_manifest`
 /// catches at build time.
-pub fn real_services(app: AppHandle) -> ServiceManager {
+///
+/// Every service keeps its output in `logs`, the buffers the app manages,
+/// and each line is then sent to the frontend as [`LOG_EVENT`].
+pub fn real_services(app: AppHandle, logs: Logs) -> ServiceManager {
     let log_app = app.clone();
     let dev_app = app.clone();
-    let sink: LogSink = Arc::new(move |service_id, stream, line| {
-        let payload = ServiceLogLine {
-            service_id: service_id.to_string(),
-            stream,
-            line: line.to_string(),
-        };
-        if let Err(err) = log_app.emit(LOG_EVENT, payload) {
+    let sink: LogSink = Arc::new(move |line: &LogLine| {
+        if let Err(err) = log_app.emit(LOG_EVENT, line) {
             log::warn!("failed to emit service log line: {err}");
         }
     });
@@ -1782,33 +1766,43 @@ pub fn real_services(app: AppHandle) -> ServiceManager {
         Arc::new(
             ProcessService::nginx(sink.clone())
                 .expect("nginx must be in binaries::MANIFEST")
-                .with_crash_sink(crash_sink.clone()),
+                .with_crash_sink(crash_sink.clone())
+                .with_logs(logs.clone()),
         ),
         Arc::new(
             ProcessService::mariadb(sink.clone())
                 .expect("mariadb must be in binaries::MANIFEST")
-                .with_crash_sink(crash_sink.clone()),
+                .with_crash_sink(crash_sink.clone())
+                .with_logs(logs.clone()),
         ),
         Arc::new(
             ProcessService::php(sink.clone())
                 .expect("php must be in binaries::MANIFEST")
-                .with_crash_sink(crash_sink.clone()),
+                .with_crash_sink(crash_sink.clone())
+                .with_logs(logs.clone()),
         ),
         Arc::new(
             ProcessService::mailpit(sink.clone())
                 .expect("mailpit must be in binaries::MANIFEST")
-                .with_crash_sink(crash_sink.clone()),
+                .with_crash_sink(crash_sink.clone())
+                .with_logs(logs.clone()),
         ),
         // Not a `ProcessService`: LocalDB runs its own process, which Rezure
         // starts and stops through `SqlLocalDB.exe` — see its module docs.
         Arc::new(super::mssql_localdb::LocalDbService),
-        Arc::new(ProcessService::postgres(sink).with_crash_sink(crash_sink)),
+        Arc::new(
+            ProcessService::postgres(sink)
+                .with_crash_sink(crash_sink)
+                .with_logs(logs.clone()),
+        ),
     ];
 
+    let php_pool_logs = logs.clone();
     let php_factory: super::PhpPoolFactory = Arc::new(move |version, port| {
         Arc::new(
             ProcessService::php_pinned(version, port, php_pool_sink.clone())
-                .with_crash_sink(php_pool_crash_sink.clone()),
+                .with_crash_sink(php_pool_crash_sink.clone())
+                .with_logs(php_pool_logs.clone()),
         )
     });
 
@@ -1837,7 +1831,8 @@ pub fn real_services(app: AppHandle) -> ServiceManager {
     let dev_factory: super::DevServerFactory = Arc::new(move |spec| {
         Arc::new(
             ProcessService::dev_server(spec, dev_sink.clone())
-                .with_crash_sink(dev_crash_sink.clone()),
+                .with_crash_sink(dev_crash_sink.clone())
+                .with_logs(logs.clone()),
         )
     });
 
@@ -1849,6 +1844,7 @@ pub fn real_services(app: AppHandle) -> ServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::logs::Level;
 
     #[test]
     fn every_service_matches_the_manifest() {
@@ -1866,7 +1862,8 @@ mod tests {
     #[test]
     #[ignore]
     fn postgres_starts_and_stops_cleanly() {
-        let service = ProcessService::postgres(Arc::new(|_, _, line| println!("  | {line}")));
+        let service =
+            ProcessService::postgres(Arc::new(|line: &LogLine| println!("  | {}", line.text)));
         let info = service.start().unwrap();
         assert_eq!(info.status, ServiceStatus::Running);
 
@@ -1918,7 +1915,8 @@ mod tests {
         let old_data = postgres::data_dir(&from).unwrap();
         assert!(old_data.join("postmaster.pid").is_file());
 
-        assert!(postgres::switch(&manager, &to).unwrap(), "it was running");
+        let (ctx, _) = crate::services::ctx::Ctx::for_test(manager.clone());
+        postgres::switch_active(&ctx, &to, crate::services::activity::Actor::Ui).unwrap();
         let info = service.info();
         println!("{from} -> {}: {:?}", info.version, info.status);
         assert_eq!(
@@ -2259,8 +2257,8 @@ mod tests {
     fn start_and_stop_a_real_mariadb() {
         let received = Arc::new(Mutex::new(Vec::new()));
         let recorded = received.clone();
-        let sink: LogSink = Arc::new(move |_id, _stream, line| {
-            recorded.lock().unwrap().push(line.to_string());
+        let sink: LogSink = Arc::new(move |line: &LogLine| {
+            recorded.lock().unwrap().push(line.text.clone());
         });
 
         let service = ProcessService::mariadb(sink).unwrap();
@@ -2376,8 +2374,8 @@ mod tests {
     /// — moved to the new version's own `php-cgi.exe`.
     ///
     /// This is the mechanism behind the Switch page's auto-reload:
-    /// `commands::php::set_active_php_version` does exactly this pair
-    /// (`set_active` then `restart`) when the service is up. Needs at least
+    /// `runtime::switch_active` does exactly this pair (activate, then
+    /// `restart`) when the service is up. Needs at least
     /// two installed PHP versions. Run with:
     /// `cargo test --lib services::process::tests::switching_php_version_reloads_onto_the_new_binary -- --ignored --nocapture`
     #[test]
@@ -2727,7 +2725,7 @@ mod tests {
         let port = free_port();
         let spec = dev_spec(&dir, port, PortMode::Env);
         let service =
-            ProcessService::dev_server(&spec, Arc::new(|_, _, line| println!("  | {line}")));
+            ProcessService::dev_server(&spec, Arc::new(|line| println!("  | {}", line.text)));
 
         let info = service.start().expect("the dev server must start");
         assert_eq!(info.status, ServiceStatus::Running);
@@ -2748,18 +2746,28 @@ mod tests {
     /// answer has to win: once both calls return, the service must not be
     /// running.
     ///
-    /// Today it loses. `start_missing` keeps the process it just spawned in
-    /// a local `spawned` list until the server answers, so the stop finds
-    /// `children` empty, kills nothing and reports Stopped at once; the
-    /// start then finishes waiting and registers the process as running.
-    /// The same window exists for the databases, which are waited on the
-    /// same way. Recorded in TahapFND-01 and fixed by `ops_lock` in
-    /// TahapFND-04, which should drop the `#[ignore]` (it also needs Node,
-    /// like the other dev server tests). Run with
+    /// `start_missing` keeps the process it just spawned in a local
+    /// `spawned` list until the server answers, so a stop that reaches the
+    /// service in that window finds `children` empty and kills nothing; the
+    /// start then registers the process as running. TahapFND-01 proved it
+    /// here: `stop returned Ok(Starting), start returned Ok(Running), final:
+    /// Running`. The same window exists for the databases.
+    ///
+    /// Fixed in TahapFND-04 one level up, not inside `ProcessService`: both
+    /// calls go through `services::lifecycle`, which holds the service's key
+    /// in `ops_lock` for the whole start, so the stop waits for it and then
+    /// stops. Still `#[ignore]` only because it needs Node, like the other
+    /// dev server tests; the same race is covered without Node by
+    /// `lifecycle::tests::a_stop_during_a_start_waits_for_it_then_stops`.
+    /// Run with
     /// `cargo test --lib services::process::tests::a_stop_during_start_leaves_the_service_stopped -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn a_stop_during_start_leaves_the_service_stopped() {
+        use crate::services::activity::Actor;
+        use crate::services::ctx::Ctx;
+        use crate::services::{lifecycle, ServiceManager};
+
         // Answers only after a few seconds, so the stop lands mid-start.
         let dir = node_project(
             "stop-during-start",
@@ -2767,21 +2775,24 @@ mod tests {
         );
         let port = free_port();
         let spec = dev_spec(&dir, port, PortMode::Env);
-        let service = Arc::new(ProcessService::dev_server(
+        let service: ServiceHandle = Arc::new(ProcessService::dev_server(
             &spec,
-            Arc::new(|_, _, line| println!("  | {line}")),
+            Arc::new(|line: &LogLine| println!("  | {}", line.text)),
         ));
+        let id = service.id().to_string();
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(vec![Arc::clone(&service)]));
 
         let starter = {
-            let service = Arc::clone(&service);
-            std::thread::spawn(move || service.start())
+            let ctx = ctx.clone();
+            let id = id.clone();
+            std::thread::spawn(move || lifecycle::start(&ctx, &id, Actor::Ui))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while service.info().status != ServiceStatus::Starting && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         let status_when_stopping = service.info().status;
-        let stopped = service.stop().map(|info| info.status);
+        let stopped = lifecycle::stop(&ctx, &id, Actor::Ui).map(|info| info.status);
         let started = starter.join().unwrap().map(|info| info.status);
         let final_status = service.info().status;
         println!(
@@ -2797,10 +2808,14 @@ mod tests {
             ServiceStatus::Starting,
             "the stop must land while the start is in progress"
         );
-        assert_ne!(
+        assert_eq!(
             final_status,
-            ServiceStatus::Running,
+            ServiceStatus::Stopped,
             "the stop pressed during the start was ignored: stop returned {stopped:?}, start returned {started:?}"
+        );
+        assert!(
+            !dev_server_answers(port),
+            "nothing may be left listening once the stop has returned"
         );
     }
 
@@ -2842,5 +2857,80 @@ mod tests {
         println!("{err}");
         assert!(err.contains("Cannot find module vite"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each line a service writes is in the shared buffers, with its level,
+    /// by the time the sink (in the app: the `service://log` event) hears of
+    /// it — so a Logs page that loads the backlog and then listens can't
+    /// miss a line between the two.
+    #[test]
+    fn output_is_kept_in_the_buffers_before_the_sink_hears_of_it() {
+        let logs = Logs::new();
+        let kept = logs.clone();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let seen = heard.clone();
+        let sink: LogSink = Arc::new(move |line: &LogLine| {
+            let buffered = kept.backlog(Some("mariadb"), 10).contains(line);
+            seen.lock().unwrap().push((line.clone(), buffered));
+        });
+        spawn_log_reader(
+            logs.clone(),
+            sink,
+            OutputClock::default(),
+            "mariadb".to_string(),
+            LogStream::Stderr,
+            std::io::Cursor::new(
+                b"[Note] ready for connections
+[ERROR] bind failed
+"
+                .to_vec(),
+            ),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while heard.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let heard = heard.lock().unwrap();
+        assert!(heard.iter().all(|(_, buffered)| *buffered));
+        let levels: Vec<Level> = heard.iter().map(|(line, _)| line.level).collect();
+        assert_eq!(levels, [Level::Info, Level::Error]);
+        assert_eq!(
+            logs.backlog(Some("mariadb"), 10),
+            heard
+                .iter()
+                .map(|(line, _)| line.clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    /// Why a dev server didn't come up is read from what it said since its
+    /// latest spawn, not from an earlier run's output or another source's.
+    #[test]
+    fn a_dev_server_is_diagnosed_from_this_runs_output_only() {
+        let logs = Logs::new();
+        let dir = std::env::temp_dir().join("rezure-test-diagnose-missing");
+        let spec = dev_spec(&dir, free_port(), PortMode::Env);
+        let service = ProcessService::dev_server(&spec, no_op_sink()).with_logs(logs.clone());
+        let id = service.id.clone();
+
+        logs.push(&id, LogStream::Stderr, "Error: an earlier run's failure");
+        service.spawn_seq.store(logs.last_seq(), Ordering::SeqCst);
+        logs.push(
+            "php",
+            LogStream::Stderr,
+            "PHP Fatal error: not the dev server",
+        );
+        logs.push(&id, LogStream::Stdout, "");
+        logs.push(&id, LogStream::Stderr, "Error: Cannot find module 'vite'");
+
+        let failure = service.diagnose("it exited (exit code: 1)".to_string(), &spec);
+        let said = failure.output.join(
+            "
+",
+        );
+        assert!(said.contains("Cannot find module 'vite'"), "{said}");
+        assert!(!said.contains("earlier run"), "{said}");
+        assert!(!said.contains("not the dev server"), "{said}");
     }
 }

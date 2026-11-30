@@ -41,7 +41,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tauri::AppHandle;
+use super::progress::Progress;
 
 use super::database::{self, DatabaseInfo, DbClient, ExportProgress, ServerInfo};
 use super::projects::scan_projects;
@@ -579,7 +579,7 @@ impl DbClient for Client {
     /// `--no-owner --no-privileges`, so the dump imports into a database of
     /// another name, owned by another role — what Import offers — without
     /// failing on `ALTER … OWNER TO` a role the target doesn't have.
-    fn export_database(&self, app: Option<&AppHandle>, name: &str) -> Result<PathBuf, AppError> {
+    fn export_database(&self, progress: &Progress, name: &str) -> Result<PathBuf, AppError> {
         let dir = database::dumps_dir()?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
@@ -617,22 +617,20 @@ impl DbClient for Client {
         // is watched from another, as the other exports do.
         let done = AtomicBool::new(false);
         let output = std::thread::scope(|scope| {
-            if let Some(app) = app {
-                scope.spawn(|| {
-                    while !done.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(400));
-                        let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                        database::emit_export_progress(
-                            app,
-                            &ExportProgress {
-                                name: name.to_string(),
-                                bytes_written,
-                                estimated_total_bytes,
-                            },
-                        );
-                    }
-                });
-            }
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                    database::emit_export_progress(
+                        progress,
+                        &ExportProgress {
+                            name: name.to_string(),
+                            bytes_written,
+                            estimated_total_bytes,
+                        },
+                    );
+                }
+            });
             let output = command.output();
             done.store(true, Ordering::SeqCst);
             output
@@ -815,7 +813,9 @@ mod tests {
         assert_eq!(entry.collation, "UTF8");
         assert_eq!(entry.table_count, 1);
 
-        let dump = client.export_database(None, name).unwrap();
+        let dump = client
+            .export_database(&database::test_progress(), name)
+            .unwrap();
         println!("dump: {}", dump.display());
         client.import(copy, &dump).unwrap();
         let rows = client

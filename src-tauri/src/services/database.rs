@@ -40,8 +40,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use super::progress::{self, CancelToken, Progress};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
 
 use super::connections;
 use super::db_engine::{self, Engine};
@@ -452,7 +452,7 @@ pub(super) trait DbClient {
     fn create_database(&self, name: &str, collation: &str) -> Result<(), AppError>;
     fn drop_database(&self, name: &str) -> Result<(), AppError>;
     /// Writes a dump of `name` to the dumps folder and returns its path.
-    fn export_database(&self, app: Option<&AppHandle>, name: &str) -> Result<PathBuf, AppError>;
+    fn export_database(&self, progress: &Progress, name: &str) -> Result<PathBuf, AppError>;
     /// Loads `file` into `name`, creating it if need be.
     fn import(&self, name: &str, file: &Path) -> Result<(), AppError>;
 }
@@ -857,15 +857,15 @@ pub fn drop_database(name: &str) -> Result<(), AppError> {
     active_client()?.drop_database(name)
 }
 
-/// Dumps `name` and returns the path of the file written.
+/// Dumps `name` and returns the path of the file written, reporting
+/// [`EXPORT_PROGRESS_EVENT`] through `progress` as the file grows.
 ///
-/// `app` is `None` only from the `#[ignore]`d integration test at the bottom
-/// of this module, which has no running Tauri app to emit progress through.
-/// Every real caller goes through `commands::database::export_database`,
-/// which always has one.
-pub fn export_database(app: Option<&AppHandle>, name: &str) -> Result<PathBuf, AppError> {
+/// A MySQL/MariaDB dump stops when `progress` is cancelled (or through
+/// [`cancel_export`]), and leaves no file behind. PostgreSQL's and SQL
+/// Server's can't be stopped part-way yet.
+pub fn export_database(progress: &Progress, name: &str) -> Result<PathBuf, AppError> {
     validate_identifier(name, "database")?;
-    active_client()?.export_database(app, name)
+    active_client()?.export_database(progress, name)
 }
 
 /// Loads a dump into `name`, creating the database if it isn't there yet —
@@ -971,7 +971,7 @@ impl DbClient for Conn {
     /// pulled from staging and one taken locally are otherwise
     /// indistinguishable in the dumps folder, and importing the wrong one is
     /// silent.
-    fn export_database(&self, app: Option<&AppHandle>, name: &str) -> Result<PathBuf, AppError> {
+    fn export_database(&self, progress: &Progress, name: &str) -> Result<PathBuf, AppError> {
         let dir = dumps_dir()?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
@@ -1016,7 +1016,7 @@ impl DbClient for Conn {
             name.to_string(),
             RunningExport {
                 child,
-                cancelled: false,
+                cancel: progress.cancel_token().clone(),
             },
         );
 
@@ -1024,7 +1024,7 @@ impl DbClient for Conn {
         // here regardless of how `watch_export` returned, so a failed or
         // cancelled dump can't leave a dead entry that shadows the next export
         // of the same database.
-        let result = watch_export(app, self, name, &dest, estimated_total_bytes);
+        let result = watch_export(progress, self, name, &dest, estimated_total_bytes);
         exports().remove(name);
         result
     }
@@ -1121,23 +1121,38 @@ pub struct ExportProgress {
 }
 
 /// Event name the frontend subscribes to via `listen()` for export progress.
+/// Each payload is an [`ExportProgress`] plus the operation's `operationId`
+/// and `actor` (see `services::progress`).
 pub const EXPORT_PROGRESS_EVENT: &str = "database://export-progress";
 
-pub(super) fn emit_export_progress(app: &AppHandle, progress: &ExportProgress) {
-    // Best-effort — a dropped event shouldn't abort an otherwise-fine
-    // export, it just costs the progress bar one tick.
-    if let Err(err) = app.emit(EXPORT_PROGRESS_EVENT, progress) {
-        log::warn!("failed to emit export progress: {err}");
-    }
+/// Reports `update` through `progress`: as an [`EXPORT_PROGRESS_EVENT`], and
+/// as the operation's current step. Best-effort — a dropped event shouldn't
+/// abort an otherwise-fine export, it just costs the progress bar one tick.
+pub(super) fn emit_export_progress(progress: &Progress, update: &ExportProgress) {
+    progress.emit(EXPORT_PROGRESS_EVENT, update);
+    // The total is an estimate (see `ExportProgress`), so never 100 until
+    // the export has actually returned.
+    let percent = progress::percent(update.bytes_written, update.estimated_total_bytes)
+        .map(|percent| percent.min(99));
+    progress.step("exporting", percent, None);
+}
+
+/// A progress reporter for the export tests here and in the other clients,
+/// which have no running app to report to.
+#[cfg(test)]
+pub(crate) fn test_progress() -> Progress {
+    let (ctx, _) = super::ctx::Ctx::for_test(super::ServiceManager::new(Vec::new()));
+    ctx.progress(super::activity::Actor::Ui)
 }
 
 /// A dump in flight, tracked so [`cancel_export`] has something to kill.
 struct RunningExport {
     child: Child,
-    /// Set by [`cancel_export`], so once the killed process actually exits
-    /// [`watch_export`] can tell "the user stopped this" apart from "the
-    /// client crashed" — the exit status alone can't distinguish them.
-    cancelled: bool,
+    /// The export's own cancel token. Cancelled by [`cancel_export`] or by
+    /// whoever else holds the export's `Progress`; once the killed process
+    /// exits, it's what lets [`watch_export`] tell "stopped on purpose"
+    /// from "the client crashed" — the exit status alone can't.
+    cancel: CancelToken,
 }
 
 fn export_registry() -> &'static Mutex<HashMap<String, RunningExport>> {
@@ -1157,7 +1172,7 @@ fn exports() -> MutexGuard<'static, HashMap<String, RunningExport>> {
 pub fn cancel_export(name: &str) -> bool {
     match exports().get_mut(name) {
         Some(export) => {
-            export.cancelled = true;
+            export.cancel.cancel();
             let _ = export.child.kill();
             true
         }
@@ -1193,8 +1208,12 @@ fn schema_size_bytes(conn: &Conn, name: &str) -> Result<u64, AppError> {
 /// file this writes is already the most direct measurement of progress
 /// there is — no extra plumbing, and it works identically for a local
 /// export that has no tunnel at all.
+///
+/// A cancel through the export's token alone (not [`cancel_export`], which
+/// also kills) is noticed here, at the next poll, and kills the dump the
+/// same way.
 fn watch_export(
-    app: Option<&AppHandle>,
+    progress: &Progress,
     conn: &Conn,
     name: &str,
     dest: &Path,
@@ -1203,17 +1222,15 @@ fn watch_export(
     loop {
         std::thread::sleep(EXPORT_POLL_INTERVAL);
 
-        if let Some(app) = app {
-            let bytes_written = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-            emit_export_progress(
-                app,
-                &ExportProgress {
-                    name: name.to_string(),
-                    bytes_written,
-                    estimated_total_bytes,
-                },
-            );
-        }
+        let bytes_written = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        emit_export_progress(
+            progress,
+            &ExportProgress {
+                name: name.to_string(),
+                bytes_written,
+                estimated_total_bytes,
+            },
+        );
 
         let mut guard = exports();
         // Only `export_database` ever removes its own entry, and it does so
@@ -1224,10 +1241,15 @@ fn watch_export(
             .expect("export_database's own registry entry is missing");
         let status = match export.child.try_wait() {
             Ok(Some(status)) => status,
-            Ok(None) => continue,
+            Ok(None) => {
+                if export.cancel.is_cancelled() {
+                    let _ = export.child.kill();
+                }
+                continue;
+            }
             Err(e) => return Err(AppError::DatabaseQueryFailed(e.to_string())),
         };
-        let cancelled = export.cancelled;
+        let cancelled = export.cancel.is_cancelled();
         let mut stderr = Vec::new();
         if let Some(mut pipe) = export.child.stderr.take() {
             let _ = pipe.read_to_end(&mut stderr);
@@ -1300,6 +1322,19 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Opens the exports folder in Explorer, creating it first if needed.
+pub fn open_dumps_dir() -> Result<(), AppError> {
+    let dir = dumps_dir()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
+    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
+        AppError::OpenFailed {
+            target: "the exports folder".to_string(),
+            reason: e.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1680,6 +1715,36 @@ mod tests {
         assert_eq!(escape_option_value("plain"), "plain");
     }
 
+    /// The Databases page's bar reads the same fields as before, now beside
+    /// the operation's id and actor; the step never claims 100% on an
+    /// estimate.
+    #[test]
+    fn export_progress_is_tagged_and_never_done_before_it_is() {
+        let (ctx, sink) =
+            crate::services::ctx::Ctx::for_test(crate::services::ServiceManager::new(Vec::new()));
+        let progress = ctx.progress(crate::services::activity::Actor::Ui);
+
+        emit_export_progress(
+            &progress,
+            &ExportProgress {
+                name: "shop".to_string(),
+                bytes_written: 300,
+                estimated_total_bytes: Some(200),
+            },
+        );
+
+        let (event, payload) = &sink.emitted()[0];
+        assert_eq!(event, EXPORT_PROGRESS_EVENT);
+        assert_eq!(payload["name"], "shop");
+        assert_eq!(payload["bytesWritten"], 300);
+        assert_eq!(payload["estimatedTotalBytes"], 200);
+        assert_eq!(payload["operationId"], progress.operation_id());
+        assert_eq!(payload["actor"]["kind"], "ui");
+        let status = progress.status().unwrap();
+        assert_eq!(status.step, "exporting");
+        assert_eq!(status.percent, Some(99));
+    }
+
     /// The ordinary race: the user clicks Cancel just as the dump finishes
     /// on its own. This must read as "nothing to stop", not as an error.
     #[test]
@@ -1741,7 +1806,7 @@ mod tests {
         assert_eq!(created.collation, "utf8mb4_unicode_ci");
         assert_eq!(created.table_count, 0);
 
-        let dump = export_database(None, name).unwrap();
+        let dump = export_database(&test_progress(), name).unwrap();
         assert!(dump.is_file(), "export must leave a real file behind");
         println!("dumped to {}", dump.display());
 
@@ -1773,7 +1838,7 @@ mod tests {
         execute(&format!("CREATE TABLE `{source}`.`t` (id INT PRIMARY KEY)")).unwrap();
         execute(&format!("INSERT INTO `{source}`.`t` VALUES (1)")).unwrap();
 
-        let dump = export_database(None, source).unwrap();
+        let dump = export_database(&test_progress(), source).unwrap();
 
         // Gone, so a dump that still names `source` internally has nothing
         // to silently resurrect — if the bug were back, it would reappear

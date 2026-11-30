@@ -3,11 +3,12 @@
 //! Connecting and restoring stop and start services and wait on a UAC
 //! prompt, so both run off the async runtime.
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::services::odoo::{self, ConnectOptions, OdooInstall};
 use crate::services::windows_service_control::Action;
-use crate::services::ServiceManager;
 use crate::utils::error::AppError;
 
 fn joined(e: tokio::task::JoinError) -> AppError {
@@ -28,16 +29,16 @@ pub async fn connect_odoo(
     options: ConnectOptions,
     app: AppHandle,
 ) -> Result<Vec<OdooInstall>, AppError> {
-    tokio::task::spawn_blocking(move || {
-        odoo::connect(&app.state::<ServiceManager>(), &dir, &options)
-    })
-    .await
-    .map_err(joined)?
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || odoo::connect(&ctx, Actor::Ui, &dir, &options))
+        .await
+        .map_err(joined)?
 }
 
 #[tauri::command]
 pub async fn restore_odoo(dir: String, app: AppHandle) -> Result<Vec<OdooInstall>, AppError> {
-    tokio::task::spawn_blocking(move || odoo::restore(&app.state::<ServiceManager>(), &dir))
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || odoo::restore(&ctx, Actor::Ui, &dir))
         .await
         .map_err(joined)?
 }
@@ -62,7 +63,8 @@ pub async fn control_odoo(
     action: Action,
     app: AppHandle,
 ) -> Result<Vec<OdooInstall>, AppError> {
-    tokio::task::spawn_blocking(move || odoo::control(&app.state::<ServiceManager>(), &dir, action))
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || odoo::control(&ctx, Actor::Ui, &dir, action))
         .await
         .map_err(joined)?
 }
@@ -79,7 +81,8 @@ pub async fn allow_odoo_control(dir: String) -> Result<Vec<OdooInstall>, AppErro
 /// Recreates Odoo's login on Rezure's PostgreSQL from odoo.conf.
 #[tauri::command]
 pub async fn repair_odoo_login(dir: String, app: AppHandle) -> Result<Vec<OdooInstall>, AppError> {
-    tokio::task::spawn_blocking(move || odoo::repair_login(&app.state::<ServiceManager>(), &dir))
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || odoo::repair_login(&ctx, Actor::Ui, &dir))
         .await
         .map_err(joined)?
 }

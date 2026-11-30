@@ -1,8 +1,11 @@
 use tauri::AppHandle;
 
+use crate::services::activity::Actor;
 use crate::services::binaries::{self, BinaryStatus, InstalledVersionStatus};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
 use crate::services::mariadb_catalog::{self, MariaDbRelease};
-use crate::services::{connections, localdb_bridge, msi, postgres, postgres_catalog};
+use crate::services::msi;
 use crate::utils::error::AppError;
 
 #[tauri::command]
@@ -12,41 +15,21 @@ pub fn list_binaries() -> Vec<BinaryStatus> {
 
 /// Installs a package by id — a portable zip from `binaries::MANIFEST`, one
 /// of the Windows installers in `services::msi`, or `postgres`: the newest
-/// PostgreSQL, for the Install button on its service card.
-///
-/// `accept_license` only matters for the latter, and is only ever sent by
-/// the frontend after the user ticked the box beside the license link.
+/// PostgreSQL — see `installs::install_binary`. `accept_license` is only
+/// ever sent after the user ticked the box beside the license link.
 #[tauri::command]
 pub async fn install_binary(
     app: AppHandle,
     id: String,
     accept_license: Option<bool>,
 ) -> Result<BinaryStatus, AppError> {
-    if id == postgres::SERVICE_ID {
-        let version = postgres_catalog::install_latest(&app, &id).await?;
-        // Like LocalDB below: the server is only useful on the Databases page
-        // through the connection that points at it.
-        connections::ensure_postgres();
-        return Ok(BinaryStatus {
-            id,
-            name: postgres::SERVICE_NAME.to_string(),
-            version,
-            installed: true,
-            license_url: None,
-        });
-    }
-    let Some(package) = msi::find(&id) else {
-        return binaries::install(&app, &id).await;
-    };
-    msi::install(&app, &id, accept_license.unwrap_or(false)).await?;
-    // LocalDB is only useful on the Databases page through the connection
-    // that points at it; adding it here means it's there the moment the
-    // install finishes, not after the next restart. Any release counts.
-    if package.localdb_folder().is_some() {
-        connections::ensure_localdb();
-        localdb_bridge::start();
-    }
-    Ok(msi::status_of(package))
+    installs::install_binary(
+        &Ctx::from_app(&app)?,
+        &id,
+        accept_license.unwrap_or(false),
+        Actor::Ui,
+    )
+    .await
 }
 
 /// Every SQL Server LocalDB release Rezure offers, with which are installed
@@ -81,5 +64,5 @@ pub async fn list_mariadb_catalog(refresh: bool) -> Result<Vec<MariaDbRelease>, 
 /// can be pointed at it immediately.
 #[tauri::command]
 pub async fn install_mariadb_version(app: AppHandle, version: String) -> Result<(), AppError> {
-    mariadb_catalog::install(&app, &version).await
+    mariadb_catalog::install_version(&Ctx::from_app(&app)?, &version, Actor::Ui).await
 }

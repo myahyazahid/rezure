@@ -16,7 +16,7 @@
 //! never passed a checksum, and the UI says so.
 //!
 //! The active version is process-wide in-memory state (a `OnceLock<Mutex<_>>`
-//! rather than a manager threaded through every call). `commands::php::set_active_php_version`
+//! rather than a manager threaded through every call). [`switch_active`]
 //! mirrors a switch into `config::settings::Settings::active_php_version`,
 //! and `lib.rs`'s setup restores it on the next launch — if that version is
 //! no longer installed, [`active_from`]'s self-healing fallback picks the
@@ -27,11 +27,16 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
-use tauri::AppHandle;
 
 use super::binaries::{self, ArchiveInstall, InstalledRuntime};
 use super::php_catalog;
 use super::php_ini;
+use super::resolve;
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
+use crate::services::progress::Progress;
+use crate::services::runtime::{self, Runtime};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 
@@ -54,6 +59,34 @@ pub struct PhpVersionStatus {
     /// Folder this version lives in, shown as a tooltip so it's obvious
     /// which copy is which.
     pub path: String,
+}
+
+/// The installed PHP version `version` names: exactly, or as the one
+/// installed version it's the start of (`8.3` for 8.3.20). An error lists the installed
+/// versions, or says which ones a short version fits — see
+/// `services::resolve`.
+pub fn resolve_installed(version: &str) -> Result<InstalledRuntime, AppError> {
+    resolve::version(
+        "PHP version",
+        version,
+        installed()
+            .into_iter()
+            .map(|runtime| (runtime.version.clone(), runtime))
+            .collect(),
+        |version, available| AppError::PhpVersionNotFound { version, available },
+    )
+}
+
+/// The error for `version` not being installed, listing the versions that
+/// are.
+pub fn not_installed(version: &str) -> AppError {
+    AppError::PhpVersionNotFound {
+        version: version.to_string(),
+        available: installed()
+            .into_iter()
+            .map(|runtime| runtime.version)
+            .collect(),
+    }
 }
 
 /// Every PHP version currently on disk, newest first.
@@ -110,7 +143,7 @@ pub fn active_exe() -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == active)
         .map(|runtime| runtime.exe)
-        .ok_or(AppError::PhpVersionNotFound(active))
+        .ok_or_else(|| not_installed(&active))
 }
 
 /// A specific version's own `php.exe`, regardless of which one is active —
@@ -122,7 +155,7 @@ pub fn exe_for(version: &str) -> Result<PathBuf, AppError> {
         .into_iter()
         .find(|runtime| runtime.version == version)
         .map(|runtime| runtime.exe)
-        .ok_or_else(|| AppError::PhpVersionNotFound(version.to_string()))
+        .ok_or_else(|| not_installed(version))
 }
 
 /// The `php.exe` a project with this pin is served by: the pinned version
@@ -152,7 +185,7 @@ pub fn terminal_bin_dir(pinned: Option<&str>) -> Option<PathBuf> {
 /// is a separate, explicit step.
 pub fn set_active(version: &str) -> Result<Vec<PhpVersionStatus>, AppError> {
     if !installed().iter().any(|runtime| runtime.version == version) {
-        return Err(AppError::PhpVersionNotFound(version.to_string()));
+        return Err(not_installed(version));
     }
     *active_cell().lock().unwrap() = version.to_string();
     Ok(list())
@@ -175,7 +208,10 @@ pub fn list() -> Vec<PhpVersionStatus> {
 }
 
 /// Downloads and installs a version from php.net's catalog.
-pub async fn install(app: &AppHandle, version: &str) -> Result<Vec<PhpVersionStatus>, AppError> {
+pub async fn install(
+    progress: &Progress,
+    version: &str,
+) -> Result<Vec<PhpVersionStatus>, AppError> {
     if installed().iter().any(|runtime| runtime.version == version) {
         return Ok(list());
     }
@@ -187,7 +223,7 @@ pub async fn install(app: &AppHandle, version: &str) -> Result<Vec<PhpVersionSta
     let php_dir = dest_dir.clone();
 
     binaries::install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: &release.version,
             label: "PHP",
@@ -328,13 +364,107 @@ pub fn remove(version: &str) -> Result<Vec<PhpVersionStatus>, AppError> {
     let runtime = installed()
         .into_iter()
         .find(|runtime| runtime.version == version)
-        .ok_or_else(|| AppError::PhpVersionNotFound(version.to_string()))?;
+        .ok_or_else(|| not_installed(version))?;
 
     std::fs::remove_dir_all(&runtime.dir)
         .map_err(|e| AppError::Io(format!("could not remove {}: {e}", runtime.dir.display())))?;
 
     // `active_id` re-picks on its own once the folder is gone.
     Ok(list())
+}
+
+/// What a PHP switch did, beyond changing the active version — the Switch
+/// page's answer.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhpSwitchResult {
+    pub versions: Vec<PhpVersionStatus>,
+    /// True when the running PHP service was restarted onto the new version.
+    /// False when it wasn't running — there was nothing to reload.
+    pub restarted: bool,
+    /// Set when the restart itself failed. Reported *beside* the result
+    /// rather than as a failed command: the switch already happened, so
+    /// returning an error would leave the UI showing the old version as
+    /// active while the backend had already moved on. The user needs to see
+    /// both — the version changed, and PHP is now down.
+    pub restart_error: Option<String>,
+}
+
+/// Switches the active PHP version, and restarts a running PHP service so
+/// the change takes effect immediately — see `runtime::switch_active`.
+///
+/// Only PHP is restarted: nginx reaches its workers over
+/// `127.0.0.1:9100–9103` (`php_pool::DEFAULT_BASE_PORT`) per request and
+/// reconnects on its own once the new processes have rebound those ports, so
+/// bouncing nginx too would drop live requests for nothing.
+pub fn switch_active(ctx: &Ctx, version: &str, actor: Actor) -> Result<PhpSwitchResult, AppError> {
+    let outcome = runtime::switch_active(ctx, Runtime::Php, version, actor)?;
+    Ok(PhpSwitchResult {
+        versions: list(),
+        restarted: outcome.restarted,
+        restart_error: outcome.restart_error.map(|err| err.to_string()),
+    })
+}
+
+/// Installs PHP `version` from php.net's catalog — see [`install`] —
+/// holding its install key, with a `Progress` for `actor`.
+pub async fn install_version(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<PhpVersionStatus>, AppError> {
+    installs::run(
+        ctx,
+        FAMILY,
+        version,
+        Domain::Php,
+        actor,
+        |progress| async move { install(&progress, version).await },
+    )
+    .await
+}
+
+/// Deletes the installed PHP version `version` names — see [`remove`] —
+/// holding its install key, so it can't go while it's being installed.
+pub fn remove_version(
+    ctx: &Ctx,
+    version: &str,
+    actor: Actor,
+) -> Result<Vec<PhpVersionStatus>, AppError> {
+    let version = resolve_installed(version)?.version;
+    installs::remove(ctx, FAMILY, &version, Domain::Php, actor, || {
+        remove(&version)
+    })
+}
+
+/// The drop-in folder for PHP builds the user unpacks themselves.
+pub fn drop_in_dir() -> Result<PathBuf, AppError> {
+    Ok(binaries::user_bin_root()?.join(FAMILY))
+}
+
+/// Opens [`drop_in_dir`] in Explorer, creating it first if needed.
+pub fn open_drop_in_dir() -> Result<(), AppError> {
+    let dir = drop_in_dir()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Io(format!("could not create {}: {e}", dir.display())))?;
+    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
+        AppError::OpenFailed {
+            target: "the PHP folder".to_string(),
+            reason: e.to_string(),
+        }
+    })
+}
+
+/// Opens the shared PHP settings folder (`conf.d`) in Explorer, creating it
+/// first if needed — see `php_ini::ensure_conf_d`.
+pub fn open_config_dir() -> Result<(), AppError> {
+    let dir = php_ini::ensure_conf_d()?;
+    tauri_plugin_opener::open_path(dir.display().to_string(), None::<&str>).map_err(|e| {
+        AppError::OpenFailed {
+            target: "the PHP settings folder".to_string(),
+            reason: e.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -379,7 +509,7 @@ mod tests {
     #[test]
     fn set_active_rejects_a_version_that_isnt_on_disk() {
         let err = set_active("1.0.0-not-installed").unwrap_err();
-        assert!(matches!(err, AppError::PhpVersionNotFound(_)));
+        assert!(matches!(err, AppError::PhpVersionNotFound { .. }));
     }
 
     /// A pin to a version that's since been removed must behave like no pin,
@@ -408,7 +538,7 @@ mod tests {
     fn remove_rejects_a_version_that_isnt_on_disk() {
         assert!(matches!(
             remove("1.0.0-not-installed"),
-            Err(AppError::PhpVersionNotFound(_))
+            Err(AppError::PhpVersionNotFound { .. })
         ));
     }
 

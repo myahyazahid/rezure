@@ -31,6 +31,7 @@ pub fn run() {
             ))
             .plugin(tauri_plugin_notification::init())
             .invoke_handler(tauri::generate_handler![
+                commands::logs::log_backlog,
                 commands::services::list_services,
                 commands::services::list_managed_services,
                 commands::services::set_service_shown,
@@ -302,9 +303,19 @@ pub fn run() {
                 // Same for Rezure's own PostgreSQL, once a version is on disk.
                 services::connections::ensure_postgres();
 
+                // Before anything that records a change (the supervisor just
+                // below, every action function) — see `services::activity`.
+                app.manage(services::activity::Activity::new());
+                // Same for the resource locks every action takes its keys
+                // from — see `services::ops_lock`.
+                app.manage(services::ops_lock::OpsLock::new());
+                // Where every service keeps its output — see
+                // `services::logs`. Shared with the services just below.
+                let logs = services::logs::Logs::new();
+                app.manage(logs.clone());
                 // Needs a live `AppHandle` (to emit `service://log` events),
                 // which only exists once the app is actually starting up.
-                app.manage(services::real_services(app.handle().clone()));
+                app.manage(services::real_services(app.handle().clone(), logs));
                 // Brings PHP back after a crash without waiting on the UI —
                 // see `services::supervisor`.
                 services::supervisor::spawn(app.handle().clone());
@@ -489,11 +500,12 @@ pub fn run() {
                         // Projects page is opened, and "Start all" on the
                         // Services page silently skips them — every pinned
                         // project then answers 502.
-                        commands::projects::sync_vhosts_and_reload(
-                            &app.state::<services::ServiceManager>(),
-                            &app.state::<db::DbState>(),
-                            "on startup",
-                        );
+                        match services::ctx::Ctx::from_app(app.handle()) {
+                            Ok(ctx) => {
+                                services::projects::sync(&ctx, services::activity::Actor::Startup);
+                            }
+                            Err(err) => log::warn!("vhosts not synced on startup: {err}"),
+                        }
 
                         // AGENTS.md & co. in the Rezure home, so AI coding
                         // agents know Rezure (not Laragon) serves the projects.
@@ -571,19 +583,22 @@ pub fn run() {
                 // connections, and the window shouldn't wait with it.
                 let launch_handle = app.handle().clone();
                 tauri::async_runtime::spawn_blocking(move || {
+                    // Everything `Ctx` needs is registered above.
+                    let ctx = match services::ctx::Ctx::from_app(&launch_handle) {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            log::warn!("could not start the services marked to start: {err}");
+                            return;
+                        }
+                    };
                     let (marked, hidden) = {
-                        let settings = launch_handle.state::<config::settings::SettingsState>();
-                        let current = settings.0.lock().unwrap();
+                        let current = utils::sync::lock(&ctx.settings.0);
                         (
                             current.start_on_launch.clone(),
                             current.hidden_services.clone(),
                         )
                     };
-                    services::start_on_launch::start_marked(
-                        &launch_handle.state::<services::ServiceManager>(),
-                        &marked,
-                        &hidden,
-                    );
+                    services::start_on_launch::start_marked(&ctx, &marked, &hidden);
                 });
 
                 Ok(())

@@ -28,9 +28,13 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::AppHandle;
 
 use super::binaries::{self, ArchiveInstall};
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::installs;
+use crate::services::php_path::{self, Tool};
+use crate::services::progress::Progress;
 use crate::utils::error::AppError;
 
 const INDEX_URL: &str = "https://nodejs.org/dist/index.json";
@@ -229,7 +233,7 @@ async fn checksum_for(version: &str, file_name: &str) -> Result<String, AppError
 /// `bin/node/<version>/` (without the `v` prefix, matching every other
 /// runtime's folder naming — `binaries::discover` reads the version back out
 /// of the folder name either way).
-pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
+pub async fn install(progress: &Progress, version: &str) -> Result<(), AppError> {
     let bare_version = version.trim_start_matches('v');
     if binaries::discover("node", "node.exe")
         .iter()
@@ -250,7 +254,7 @@ pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
     let exe_relative = format!("node-{version}-win-x64/node.exe");
 
     binaries::install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: &format!("node-{version}"),
             label: "Node.js",
@@ -262,6 +266,24 @@ pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
         },
     )
     .await
+}
+
+/// Installs Node.js `version` — see [`install`] — holding its install key,
+/// then points the global `node` link at the active version when it's on:
+/// the first install is what gives it anything to point at.
+pub async fn install_version(ctx: &Ctx, version: &str, actor: Actor) -> Result<(), AppError> {
+    installs::run(
+        ctx,
+        "node",
+        version,
+        Domain::Node,
+        actor,
+        |progress| async move { install(&progress, version).await },
+    )
+    .await?;
+    // Reads the registry and may create a junction, both through PowerShell.
+    let _ = tokio::task::spawn_blocking(|| php_path::refresh_tool_link(Tool::Node)).await;
+    Ok(())
 }
 
 #[cfg(test)]

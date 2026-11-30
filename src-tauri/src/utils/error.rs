@@ -3,14 +3,46 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("service not found: {0}")]
-    ServiceNotFound(String),
+    // The "not found" variants carry what *would* have matched, so a caller
+    // without a dropdown to pick from (an AI app over MCP, v3.9) is told its
+    // options — see `services::resolve`.
+    #[error("service not found: {id}{}", choices(available))]
+    ServiceNotFound { id: String, available: Vec<String> },
 
-    #[error("php version not installed: {0}")]
-    PhpVersionNotFound(String),
+    #[error("php version not installed: {version}{}", choices(available))]
+    PhpVersionNotFound {
+        version: String,
+        available: Vec<String>,
+    },
 
-    #[error("node version not installed: {0}")]
-    NodeVersionNotFound(String),
+    #[error("node version not installed: {version}{}", choices(available))]
+    NodeVersionNotFound {
+        version: String,
+        available: Vec<String>,
+    },
+
+    #[error("Composer version not installed: {version}{}", choices(available))]
+    ComposerVersionNotFound {
+        version: String,
+        available: Vec<String>,
+    },
+
+    /// A name that fits more than one thing: `"8.3"` with PHP 8.3.12 and
+    /// 8.3.20 both installed.
+    #[error("\"{query}\" matches more than one {what}: {} - say which one", matches.join(", "))]
+    Ambiguous {
+        what: String,
+        query: String,
+        matches: Vec<String>,
+    },
+
+    /// A value outside a fixed set of choices (a runtime, a log source).
+    #[error("{value} isn't a {what}{}", choices(available))]
+    InvalidChoice {
+        what: String,
+        value: String,
+        available: Vec<String>,
+    },
 
     #[error("no {runtime} version {version} in the catalog")]
     CatalogVersionNotFound { runtime: String, version: String },
@@ -83,8 +115,8 @@ pub enum AppError {
     #[error("failed to create the project: {0}")]
     ScaffoldFailed(String),
 
-    #[error("project not found: {0}")]
-    ProjectNotFound(String),
+    #[error("project not found: {id}{}", choices(available))]
+    ProjectNotFound { id: String, available: Vec<String> },
 
     #[error("couldn't delete the project: {0}")]
     ProjectDeleteFailed(String),
@@ -134,8 +166,33 @@ pub enum AppError {
     #[error("database error: {0}")]
     Database(String),
 
-    #[error("database profile not found: {0}")]
-    ProfileNotFound(String),
+    /// Asked for while `setup()` is still putting Rezure's state in place —
+    /// see `services::ctx::Ctx::from_app`.
+    #[error("Rezure is still starting up - {0} isn't ready yet, try again in a moment")]
+    NotReady(String),
+
+    /// Another action holds a resource this one needs — see
+    /// `services::ops_lock`. `since` is how many seconds it has held it.
+    #[error("{resource} is busy - {operation} by {by} in progress for {since}s. Try again once it's done")]
+    ServiceBusy {
+        resource: String,
+        operation: String,
+        by: String,
+        since: u64,
+    },
+
+    /// An operation stopped at its `CancelToken` — see `services::progress`.
+    /// The text says what was stopped: "installing PHP 8.4.1".
+    #[error("{0} was cancelled")]
+    Cancelled(String),
+
+    /// A setting the one asking may not change — see
+    /// `services::settings::protected_from`.
+    #[error("{field} can only be changed from Rezure itself, not by {by}")]
+    SettingLocked { field: String, by: String },
+
+    #[error("database profile not found: {id}{}", choices(available))]
+    ProfileNotFound { id: String, available: Vec<String> },
 
     #[error("that profile can't be removed - {0}")]
     ProfileUndeletable(String),
@@ -231,8 +288,8 @@ pub enum AppError {
     #[error("{path} can't be attached - {reason}")]
     AttachmentRejected { path: String, reason: String },
 
-    #[error("connection not found: {0}")]
-    ConnectionNotFound(String),
+    #[error("connection not found: {id}{}", choices(available))]
+    ConnectionNotFound { id: String, available: Vec<String> },
 
     #[error("{endpoint} is already saved as the \"{name}\" connection")]
     ConnectionAlreadyExists { endpoint: String, name: String },
@@ -275,8 +332,11 @@ pub enum AppError {
     #[error("{0}")]
     UnsupportedOnSqlServer(String),
 
-    #[error("PostgreSQL version not installed: {0}")]
-    PostgresVersionNotFound(String),
+    #[error("PostgreSQL version not installed: {version}{}", choices(available))]
+    PostgresVersionNotFound {
+        version: String,
+        available: Vec<String>,
+    },
 
     #[error(
         "PostgreSQL refuses to run with administrator rights, and Rezure was started as administrator - close it and open it normally, then start PostgreSQL again"
@@ -315,6 +375,29 @@ pub enum AppError {
     LocalDbFixFailed(String),
 }
 
+/// How many choices a message lists before summing up the rest.
+const CHOICES_SHOWN: usize = 12;
+
+/// The valid choices, appended to a "not found" message: ` - choose one of:
+/// 8.4.1, 8.3.20`. Empty when there are none to offer (nothing installed,
+/// or a caller that couldn't tell), which leaves the message as it was.
+fn choices(available: &[String]) -> String {
+    if available.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = available
+        .iter()
+        .take(CHOICES_SHOWN)
+        .map(String::as_str)
+        .collect();
+    let rest = available.len().saturating_sub(CHOICES_SHOWN);
+    if rest == 0 {
+        format!(" - choose one of: {}", shown.join(", "))
+    } else {
+        format!(" - choose one of: {} and {rest} more", shown.join(", "))
+    }
+}
+
 /// Serialized as its `Display` message (the `#[error("...")]` text) rather
 /// than its structural data, so a rejected `invoke()` on the frontend gets
 /// a message it can show directly instead of `{ "PortInUse": { ... } }`.
@@ -338,6 +421,9 @@ impl AppError {
             Self::ServiceNotFound { .. } => "ServiceNotFound",
             Self::PhpVersionNotFound { .. } => "PhpVersionNotFound",
             Self::NodeVersionNotFound { .. } => "NodeVersionNotFound",
+            Self::ComposerVersionNotFound { .. } => "ComposerVersionNotFound",
+            Self::Ambiguous { .. } => "Ambiguous",
+            Self::InvalidChoice { .. } => "InvalidChoice",
             Self::CatalogVersionNotFound { .. } => "CatalogVersionNotFound",
             Self::PhpVersionAlreadyInstalled { .. } => "PhpVersionAlreadyInstalled",
             Self::UnknownBinary { .. } => "UnknownBinary",
@@ -372,6 +458,10 @@ impl AppError {
             Self::UnknownDbClient { .. } => "UnknownDbClient",
             Self::Settings { .. } => "Settings",
             Self::Database { .. } => "Database",
+            Self::NotReady { .. } => "NotReady",
+            Self::ServiceBusy { .. } => "ServiceBusy",
+            Self::Cancelled { .. } => "Cancelled",
+            Self::SettingLocked { .. } => "SettingLocked",
             Self::ProfileNotFound { .. } => "ProfileNotFound",
             Self::ProfileUndeletable { .. } => "ProfileUndeletable",
             Self::DatadirAlreadyRegistered { .. } => "DatadirAlreadyRegistered",

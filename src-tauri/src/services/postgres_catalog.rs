@@ -17,10 +17,13 @@
 //! data and the license files are kept — about 150 MB.
 
 use serde::Serialize;
-use tauri::AppHandle;
 
 use super::binaries::{self, ArchiveInstall};
 use super::postgres;
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::progress::Progress;
+use crate::services::{connections, installs};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -102,22 +105,28 @@ pub fn list() -> Vec<PostgresRelease> {
 /// Downloads, verifies and installs one version into
 /// `bin/postgres/<version>/`, where `postgres::installed` looks. Progress is
 /// reported under `postgres-<version>`. Idempotent.
-pub async fn install(app: &AppHandle, version: &str) -> Result<(), AppError> {
-    install_as(app, version, &format!("postgres-{version}")).await
+pub async fn install(progress: &Progress, version: &str) -> Result<(), AppError> {
+    install_as(progress, version, &format!("postgres-{version}")).await
 }
 
 /// Installs the newest version, reporting progress under `progress_id` — the
 /// Services card's Install button, which has no version to pick. Returns the
 /// version installed.
-pub async fn install_latest(app: &AppHandle, progress_id: &str) -> Result<String, AppError> {
-    let newest = RELEASES
-        .first()
-        .ok_or_else(|| AppError::UnknownBinary(postgres::FAMILY.to_string()))?;
-    install_as(app, newest.version, progress_id).await?;
-    Ok(newest.version.to_string())
+pub async fn install_latest(progress: &Progress, progress_id: &str) -> Result<String, AppError> {
+    let newest = newest()?;
+    install_as(progress, newest, progress_id).await?;
+    Ok(newest.to_string())
 }
 
-async fn install_as(app: &AppHandle, version: &str, progress_id: &str) -> Result<(), AppError> {
+/// The newest version Rezure can install — what [`install_latest`] installs.
+pub fn newest() -> Result<&'static str, AppError> {
+    RELEASES
+        .first()
+        .map(|release| release.version)
+        .ok_or_else(|| AppError::UnknownBinary(postgres::FAMILY.to_string()))
+}
+
+async fn install_as(progress: &Progress, version: &str, progress_id: &str) -> Result<(), AppError> {
     if postgres::installed()
         .iter()
         .any(|runtime| runtime.version == version)
@@ -133,7 +142,7 @@ async fn install_as(app: &AppHandle, version: &str, progress_id: &str) -> Result
         })?;
 
     binaries::install_archive(
-        app,
+        progress,
         &ArchiveInstall {
             id: progress_id,
             label: postgres::SERVICE_NAME,
@@ -145,6 +154,22 @@ async fn install_as(app: &AppHandle, version: &str, progress_id: &str) -> Result
         },
     )
     .await
+}
+
+/// Installs PostgreSQL `version` — see [`install`] — holding its install
+/// key, then makes sure the Databases page has the connection to it.
+pub async fn install_version(ctx: &Ctx, version: &str, actor: Actor) -> Result<(), AppError> {
+    installs::run(
+        ctx,
+        "postgres",
+        version,
+        Domain::Postgres,
+        actor,
+        |progress| async move { install(&progress, version).await },
+    )
+    .await?;
+    connections::ensure_postgres();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -218,7 +243,14 @@ mod tests {
 
         let dest = paths::bin().unwrap().join(postgres::FAMILY).join(&version);
         let keep: Vec<String> = KEEP.iter().map(|prefix| prefix.to_string()).collect();
-        binaries::extract(std::io::Cursor::new(bytes), &dest, &keep).unwrap();
+        binaries::extract(
+            std::io::Cursor::new(bytes),
+            &dest,
+            &keep,
+            &crate::services::progress::CancelToken::new(),
+            "extracting PostgreSQL",
+        )
+        .unwrap();
         assert!(dest.join(EXE_RELATIVE).is_file());
         assert!(!dest.join("pgsql").join("pgAdmin 4").exists());
         assert!(list()

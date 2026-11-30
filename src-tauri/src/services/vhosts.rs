@@ -420,7 +420,7 @@ pub struct VhostSync {
 /// `php_versions` is each project's SQLite-stored PHP version override
 /// (`db::projects::fetch_php_versions`) — a filesystem scan alone has no way
 /// to know it (a folder has no opinion on PHP version), same reason
-/// `commands::projects::list_projects` merges it in separately for the
+/// `projects::list` merges it in separately for the
 /// frontend. Without this, every project would resolve to the global
 /// default port regardless of what it's pinned to, silently making every
 /// pin a no-op.
@@ -541,7 +541,7 @@ pub fn sync_vhosts(
 /// Tells a running nginx to reload its config — picks up a project just
 /// added or removed immediately instead of waiting for nginx's next full
 /// restart. Callers are expected to check the service is actually running
-/// first (see `commands::projects`'s callers): asking a stopped nginx to
+/// first (as `projects::sync` does): asking a stopped nginx to
 /// reload just fails, harmlessly but noisily.
 pub fn reload() -> Result<(), AppError> {
     let nginx_exe = binaries::exe_path(binaries::find("nginx")?)?;

@@ -16,15 +16,20 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::Serialize;
 
+use super::activity::{Actor, Change, Domain};
+use super::ctx::Ctx;
 use super::db_engine::{self, Engine, SERVER_EXE};
 use super::db_profiles;
+use super::lifecycle;
 use super::mssql_localdb;
 use super::odbc;
+use super::ops_lock::OpsGuard;
 use super::postgres;
+use super::resolve;
 use super::secrets;
 use super::tunnel;
 use crate::config::connections::{
-    self, Connection, ConnectionStore, NewConnection, ServerKind, TlsMode,
+    self, Connection, ConnectionStore, NewConnection, ServerKind, SshAuth, SshTunnel, TlsMode,
 };
 use crate::utils::error::AppError;
 
@@ -289,7 +294,7 @@ pub fn set_password(id: &str, password: &str, save: bool) -> Result<(), AppError
         .connections
         .iter()
         .position(|c| c.id == id)
-        .ok_or_else(|| AppError::ConnectionNotFound(id.to_string()))?;
+        .ok_or_else(|| missing(&store, id))?;
 
     if save {
         secrets::save(id, password)?;
@@ -305,13 +310,42 @@ pub fn set_password(id: &str, password: &str, save: bool) -> Result<(), AppError
     Ok(())
 }
 
+/// The connection `query` names: its id, or its name ignoring case. For
+/// input that didn't come from the connection list — see
+/// `services::resolve`.
+pub fn resolve(query: &str) -> Result<Connection, AppError> {
+    resolve_among(query, &store().connections)
+}
+
+fn resolve_among(query: &str, connections: &[Connection]) -> Result<Connection, AppError> {
+    let choices = connections
+        .iter()
+        .map(|c| resolve::Choice::new(c.id.clone(), c.name.clone(), c.clone()))
+        .collect();
+    resolve::by_name("connection", query, choices, |id, available| {
+        AppError::ConnectionNotFound { id, available }
+    })
+}
+
+/// The error for `id` naming none of `store`'s connections, listing them.
+fn missing(store: &ConnectionStore, id: &str) -> AppError {
+    AppError::ConnectionNotFound {
+        id: id.to_string(),
+        available: store
+            .connections
+            .iter()
+            .map(|c| resolve::label(&c.id, &c.name))
+            .collect(),
+    }
+}
+
 pub fn remove(id: &str) -> Result<(), AppError> {
     let mut store = store();
     let index = store
         .connections
         .iter()
         .position(|c| c.id == id)
-        .ok_or_else(|| AppError::ConnectionNotFound(id.to_string()))?;
+        .ok_or_else(|| missing(&store, id))?;
     if store.connections[index].managed {
         let owner = match store.connections[index].kind {
             ServerKind::Postgres => "PostgreSQL server",
@@ -346,7 +380,7 @@ pub fn set_active(id: &str) -> Result<Connection, AppError> {
         .connections
         .iter()
         .position(|c| c.id == id)
-        .ok_or_else(|| AppError::ConnectionNotFound(id.to_string()))?;
+        .ok_or_else(|| missing(&store, id))?;
 
     store.connections[index].last_used_at = Some(connections::now_secs());
     store.active_id = Some(id.to_string());
@@ -485,4 +519,282 @@ fn settle_managed(seed: Connection) -> bool {
         log::info!("removed a stale duplicate of the connection for Rezure's {name}");
     }
     true
+}
+
+// ------------------------------------------------------------------ actions
+
+/// The key for the saved connections and which one the Databases page is
+/// pointed at (`connections.json`, and the passwords filed beside it).
+pub const CONNECTIONS_KEY: &str = "config:connections";
+
+/// The add-connection form, as one payload — the frontend sends it under a
+/// single `request` key, matching `add_db_profile`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionRequest {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Absent for a passwordless server; never stored in `connections.json`
+    /// either way — see `services::secrets`.
+    pub password: Option<String>,
+    /// Absent from forms older than SQL Server support: MySQL-family.
+    pub kind: Option<ServerKind>,
+    pub engine: Engine,
+    /// SQL Server only — see `config::connections::Connection`.
+    pub windows_auth: Option<bool>,
+    pub trust_server_certificate: Option<bool>,
+    pub tls_mode: Option<TlsMode>,
+    pub read_only: Option<bool>,
+    pub save_password: Option<bool>,
+    /// Present when the database is only reachable through an SSH forward.
+    /// `host`/`port` above are then resolved on the SSH server.
+    pub ssh: Option<SshTunnel>,
+    /// Only sent when the tunnel authenticates with a password. Stored
+    /// beside the database password, under its own Credential Manager key.
+    pub ssh_password: Option<String>,
+}
+
+/// What selecting a target left the Databases page looking at.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetResult {
+    pub connections: Vec<ConnectionStatus>,
+    /// The name of what's now being read, for the switcher's notice.
+    pub label: String,
+    pub remote: bool,
+}
+
+fn take(ctx: &Ctx, actor: &Actor, operation: &str) -> Result<OpsGuard, AppError> {
+    ctx.ops.acquire(
+        &[CONNECTIONS_KEY],
+        actor.clone(),
+        operation,
+        lifecycle::mode_for(actor),
+    )
+}
+
+fn record<T>(ctx: &Ctx, actor: Actor, operation: &str, target: &str, result: &Result<T, AppError>) {
+    lifecycle::record(ctx, actor, Domain::Connections, operation, target, result);
+}
+
+/// Connects to a server that isn't saved yet and reports its version.
+///
+/// Runs against the form's values rather than a stored connection, which is
+/// the point: it answers "will this work" before the user commits to it, and
+/// every remote failure mode surfaces here first. Saves nothing. Blocks for
+/// as long as the network takes.
+pub fn test(request: &ConnectionRequest) -> Result<String, AppError> {
+    match request.kind {
+        Some(ServerKind::Sqlserver) => super::mssql::probe(super::mssql::Probe {
+            host: &request.host,
+            port: request.port,
+            user: &request.user,
+            password: request.password.as_deref(),
+            windows_auth: request.windows_auth.unwrap_or(false),
+            tls: request.tls_mode.unwrap_or_default(),
+            trust_server_certificate: request.trust_server_certificate.unwrap_or(false),
+            ssh: request.ssh.as_ref(),
+            ssh_password: request.ssh_password.as_deref(),
+        }),
+        Some(ServerKind::Postgres) => {
+            super::postgres_client::probe(super::postgres_client::Probe {
+                host: &request.host,
+                port: request.port,
+                user: &request.user,
+                password: request.password.as_deref(),
+                tls: request.tls_mode.unwrap_or_default(),
+                ssh: request.ssh.as_ref(),
+                ssh_password: request.ssh_password.as_deref(),
+            })
+        }
+        _ => super::database::probe(super::database::Probe {
+            host: &request.host,
+            port: request.port,
+            user: &request.user,
+            password: request.password.as_deref(),
+            engine: request.engine,
+            tls: request.tls_mode.unwrap_or_default(),
+            ssh: request.ssh.as_ref(),
+            ssh_password: request.ssh_password.as_deref(),
+        }),
+    }
+}
+
+/// Saves the connection `request` describes, with its passwords filed in
+/// Credential Manager, and returns every connection. Writes to the server
+/// are refused by default — see `config::connections::Connection::read_only`.
+pub fn add_connection(
+    ctx: &Ctx,
+    request: ConnectionRequest,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
+    let name = request.name.clone();
+    let held = take(ctx, &actor, "add")?;
+    let result = save_new(request);
+    drop(held);
+    record(ctx, actor, "add", &name, &result);
+    result?;
+    Ok(list())
+}
+
+fn save_new(request: ConnectionRequest) -> Result<(), AppError> {
+    let needs_ssh_password = matches!(
+        request.ssh.as_ref().map(|ssh| &ssh.auth),
+        Some(SshAuth::Password)
+    );
+    let ssh_password = request.ssh_password.clone();
+
+    let connection = add(
+        NewConnection {
+            name: request.name,
+            host: request.host,
+            port: request.port,
+            user: request.user,
+            kind: request.kind.unwrap_or_default(),
+            engine: request.engine,
+            windows_auth: request.windows_auth.unwrap_or(false),
+            trust_server_certificate: request.trust_server_certificate.unwrap_or(false),
+            tls_mode: request.tls_mode.unwrap_or_default(),
+            read_only: request.read_only.unwrap_or(true),
+            save_password: request.save_password.unwrap_or(false),
+            ssh: request.ssh,
+        },
+        request.password,
+    )?;
+
+    // Filed only after the connection exists, because the id it is keyed by
+    // is generated there. A Credential Manager failure at this point leaves
+    // a saved connection whose tunnel will ask for its password again —
+    // recoverable, unlike a password filed under an id nothing refers to.
+    if needs_ssh_password {
+        if let Some(password) = ssh_password.filter(|p| !p.is_empty()) {
+            secrets::save(&secrets::ssh_id(&connection.id), &password)?;
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the saved connection `query` names, and its passwords, and
+/// returns every connection left.
+pub fn remove_connection(
+    ctx: &Ctx,
+    query: &str,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
+    let connection = resolve(query)?;
+    let held = take(ctx, &actor, "remove")?;
+    let result = remove(&connection.id);
+    drop(held);
+    record(ctx, actor, "remove", &connection.id, &result);
+    result?;
+    Ok(list())
+}
+
+/// Supplies (or corrects) the password for the saved connection `query`
+/// names — the "unlock" path for one whose password was never persisted.
+/// The activity says a password was set, never what it is.
+pub fn set_connection_password(
+    ctx: &Ctx,
+    query: &str,
+    password: &str,
+    save: bool,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
+    let connection = resolve(query)?;
+    let held = take(ctx, &actor, "set_password")?;
+    let result = set_password(&connection.id, password, save);
+    drop(held);
+    record(ctx, actor, "set_password", &connection.id, &result);
+    result?;
+    Ok(list())
+}
+
+/// Points the Databases page at the saved connection `query` names.
+///
+/// Unlike a local profile switch there is nothing to stop, start or roll
+/// back: the local server keeps running on whatever datadir it was already
+/// serving, so this can't fail halfway and leave the user with no database.
+pub fn use_connection(ctx: &Ctx, query: &str, actor: Actor) -> Result<TargetResult, AppError> {
+    let connection = resolve(query)?;
+    let held = take(ctx, &actor, "use")?;
+    let result = set_active(&connection.id);
+    drop(held);
+    record(ctx, actor, "use", &connection.id, &result);
+    let connection = result?;
+    Ok(TargetResult {
+        connections: list(),
+        label: connection.name,
+        remote: true,
+    })
+}
+
+/// Points the Databases page back at the local server.
+pub fn use_local(ctx: &Ctx, actor: Actor) -> Result<TargetResult, AppError> {
+    let held = take(ctx, &actor, "use_local")?;
+    clear_active();
+    drop(held);
+    ctx.record_activity(Change::new(
+        actor,
+        Domain::Connections,
+        "use_local",
+        "local",
+    ));
+    Ok(TargetResult {
+        connections: list(),
+        label: db_profiles::active()
+            .map(|profile| profile.name)
+            .unwrap_or_else(|| "the local server".to_string()),
+        remote: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(id: &str, name: &str) -> Connection {
+        Connection {
+            id: id.to_string(),
+            name: name.to_string(),
+            host: "db.example.test".to_string(),
+            port: 3306,
+            user: "app".to_string(),
+            kind: ServerKind::Mysql,
+            engine: Engine::MySql,
+            windows_auth: false,
+            trust_server_certificate: false,
+            managed: false,
+            tls_mode: TlsMode::default(),
+            read_only: true,
+            save_password: false,
+            ssh: None,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn a_connection_resolves_by_id_or_name_and_lists_them_otherwise() {
+        let saved = [
+            saved("c-1", "Staging"),
+            saved("c-2", "Production"),
+            saved("c-3", "staging"),
+        ];
+
+        assert_eq!(resolve_among("c-2", &saved).unwrap().id, "c-2");
+        assert_eq!(resolve_among("PRODUCTION", &saved).unwrap().id, "c-2");
+
+        let err = resolve_among("qa", &saved).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "connection not found: qa - choose one of: Staging (c-1), Production (c-2), staging (c-3)"
+        );
+        // Two saved as "staging" in different case: which is meant isn't
+        // guessed.
+        assert!(matches!(
+            resolve_among("Staging", &saved),
+            Err(AppError::Ambiguous { .. })
+        ));
+    }
 }

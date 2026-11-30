@@ -14,11 +14,5 @@ pub async fn fetch_donate_config() -> DonatePage {
 /// `file://` or custom-scheme URL just because a server response said to.
 #[tauri::command]
 pub fn open_external_link(url: String) -> Result<(), AppError> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(AppError::Io(format!(
-            "refusing to open non-http(s) URL: {url}"
-        )));
-    }
-    tauri_plugin_opener::open_url(url, None::<&str>)
-        .map_err(|e| AppError::Io(format!("could not open the link: {e}")))
+    crate::services::launcher::open_link(&url)
 }
