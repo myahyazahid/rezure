@@ -1,0 +1,254 @@
+[
+  {
+    "id": "fnd01 bad name",
+    "name": "fnd01 bad name",
+    "path": "<www>\\fnd01 bad name",
+    "domain": "fnd01 bad name.test",
+    "stack": "PHP",
+    "framework": "php",
+    "detectedFramework": "php",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01 bad name",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": true,
+    "phpVersion": null,
+    "nodeVersion": null,
+    "stackInfo": null
+  },
+  {
+    "id": "fnd01-api",
+    "name": "fnd01-api",
+    "path": "<www>\\fnd01-api",
+    "domain": "fnd01-api.test",
+    "stack": "PHP (public/)",
+    "framework": "php-public",
+    "detectedFramework": "php-public",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-api\\public",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": null,
+    "nodeVersion": null,
+    "stackInfo": null
+  },
+  {
+    "id": "fnd01-blog",
+    "name": "fnd01-blog",
+    "path": "<www>\\fnd01-blog",
+    "domain": "fnd01-blog.test",
+    "stack": "Laravel",
+    "framework": "laravel",
+    "detectedFramework": "laravel",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-blog\\public",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": 1700000000,
+    "openCount": 2,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": "8.2.29",
+    "nodeVersion": null,
+    "stackInfo": {
+      "frameworks": [
+        {
+          "name": "Laravel",
+          "version": "^11.0",
+          "installed": false
+        }
+      ],
+      "php": {
+        "constraint": "^8.2",
+        "source": "composer.json",
+        "readable": true,
+        "stated": [
+          {
+            "constraint": "^8.2",
+            "source": "composer.json",
+            "fits": true
+          }
+        ],
+        "serving": "8.2.29",
+        "fits": true,
+        "fitting": [
+          "8.3.33",
+          "8.2.29"
+        ],
+        "suggested": null,
+        "minimumBranch": "8.2"
+      },
+      "node": null,
+      "packageManager": null,
+      "databases": [],
+      "needsAttention": false
+    }
+  },
+  {
+    "id": "fnd01-landing",
+    "name": "fnd01-landing",
+    "path": "<www>\\fnd01-landing",
+    "domain": "fnd01-landing.test",
+    "stack": "Static",
+    "framework": "static",
+    "detectedFramework": "static",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-landing",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": null,
+    "nodeVersion": null,
+    "stackInfo": null
+  },
+  {
+    "id": "fnd01-legacy",
+    "name": "fnd01-legacy",
+    "path": "<www>\\fnd01-legacy",
+    "domain": "fnd01-legacy.test",
+    "stack": "PHP",
+    "framework": "php",
+    "detectedFramework": "php",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-legacy",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": "7.4.33",
+    "nodeVersion": null,
+    "stackInfo": {
+      "frameworks": [],
+      "php": {
+        "constraint": "^7.4",
+        "source": "composer.json",
+        "readable": true,
+        "stated": [
+          {
+            "constraint": "^7.4",
+            "source": "composer.json",
+            "fits": false
+          }
+        ],
+        "serving": "8.3.33",
+        "fits": false,
+        "fitting": [],
+        "suggested": null,
+        "minimumBranch": "7.4"
+      },
+      "node": null,
+      "packageManager": null,
+      "databases": [],
+      "needsAttention": true
+    }
+  },
+  {
+    "id": "fnd01-spa",
+    "name": "fnd01-spa",
+    "path": "<www>\\fnd01-spa",
+    "domain": "fnd01-spa.test",
+    "stack": "Vue",
+    "framework": "vue",
+    "detectedFramework": "vue",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-spa",
+    "serve": "proxy",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": null,
+    "nodeVersion": "22.11.0",
+    "stackInfo": {
+      "frameworks": [
+        {
+          "name": "Vite",
+          "version": "^6.0",
+          "installed": false
+        },
+        {
+          "name": "Vue",
+          "version": "^3.5",
+          "installed": false
+        }
+      ],
+      "php": null,
+      "node": {
+        "constraint": ">=20",
+        "source": "package.json (engines.node)",
+        "readable": true,
+        "stated": [
+          {
+            "constraint": ">=20",
+            "source": "package.json (engines.node)",
+            "fits": true
+          }
+        ],
+        "serving": "22.11.0",
+        "fits": true,
+        "fitting": [
+          "22.11.0"
+        ],
+        "suggested": null,
+        "minimumBranch": "20"
+      },
+      "packageManager": {
+        "name": "npm",
+        "version": null,
+        "source": "no lockfile yet",
+        "constraint": null,
+        "current": "10.9.0",
+        "fits": null
+      },
+      "databases": [],
+      "needsAttention": false
+    }
+  },
+  {
+    "id": "fnd01-wp",
+    "name": "fnd01-wp",
+    "path": "<www>\\fnd01-wp",
+    "domain": "fnd01-wp.test",
+    "stack": "WordPress",
+    "framework": "wordpress",
+    "detectedFramework": "wordpress",
+    "frameworkOverridden": false,
+    "docroot": "<www>\\fnd01-wp",
+    "serve": "php",
+    "devPort": null,
+    "hasHostsEntry": false,
+    "lastOpenedAt": null,
+    "openCount": 0,
+    "kind": "scanned",
+    "missing": false,
+    "domainInvalid": false,
+    "phpVersion": null,
+    "nodeVersion": null,
+    "stackInfo": null
+  }
+]

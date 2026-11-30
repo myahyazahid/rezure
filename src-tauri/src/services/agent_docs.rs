@@ -616,4 +616,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ours).unwrap(), render_claude_md());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Baseline for TahapFND-08, which replaces `gather`'s copy of the
+    /// project list and pin resolution with `services::projects::list`: the
+    /// rendered file must come out the same. Covers every row shape — a pin
+    /// that's installed, one that isn't, a linked project, a `proxy` project
+    /// with and without its port, and a folder served as-is — plus an
+    /// adopted database, LocalDB and PostgreSQL.
+    #[test]
+    fn agents_md_matches_the_baseline() {
+        let mut blog = project("blog", ProjectKind::Scanned);
+        blog.php_version = None;
+
+        let mut legacy = project("legacy", ProjectKind::Scanned);
+        legacy.framework = "php".to_string();
+        legacy.stack = "PHP".to_string();
+        legacy.docroot = legacy.path.clone();
+
+        let mut gone = project("gone", ProjectKind::Linked);
+        gone.path = r"D:\work\gone".to_string();
+        gone.docroot = r"D:\work\gone\public".to_string();
+
+        let mut spa = project("spa", ProjectKind::Scanned);
+        spa.framework = "vue".to_string();
+        spa.stack = "Vue".to_string();
+        spa.serve = ServeProfile::Proxy;
+        spa.dev_port = Some(4400);
+        spa.docroot = spa.path.clone();
+
+        let mut fresh = project("fresh", ProjectKind::Scanned);
+        fresh.framework = "node".to_string();
+        fresh.stack = "Node".to_string();
+        fresh.serve = ServeProfile::Proxy;
+        fresh.dev_port = None;
+        fresh.docroot = fresh.path.clone();
+
+        let scanned = vec![blog, legacy, gone, spa, fresh];
+        let pins = HashMap::from([
+            ("legacy".to_string(), Some("7.4.33".to_string())),
+            ("gone".to_string(), Some("5.6.40".to_string())),
+        ]);
+        let installed = BTreeSet::from(["8.3.33".to_string(), "7.4.33".to_string()]);
+
+        let mut machine = state(project_states(&scanned, &pins, &installed, "8.3.33"));
+        machine.database = Some(DatabaseState {
+            engine: "MySQL",
+            version: "8.4.3".to_string(),
+            port: 3306,
+            profile: "Laragon 8.4.3".to_string(),
+            is_rezures_own: false,
+        });
+        machine.localdb = true;
+        machine.postgres = Some("18.6".to_string());
+
+        crate::utils::snapshot::assert_snapshot("agents_md.md", &render_agents_md(&machine));
+    }
 }

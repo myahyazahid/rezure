@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use tauri::{AppHandle, State};
 
 use crate::commands::dev_servers::start_and_wait;
@@ -12,6 +13,7 @@ use crate::services::{
     ServiceStatus,
 };
 use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
 /// Makes a project just created, linked or unlinked live immediately
 /// instead of waiting for nginx's next full restart. Skipped silently when
@@ -66,7 +68,7 @@ pub(crate) fn sync_vhosts_and_reload(
     context: &str,
 ) -> Vec<DevSpec> {
     let (php_versions, node_versions) = {
-        let conn = db_state.0.lock().unwrap();
+        let conn = lock(&db_state.0);
         let php = db::projects::fetch_php_versions(&conn).unwrap_or_else(|err| {
             log::warn!("failed to load PHP version overrides {context}: {err}");
             Default::default()
@@ -111,21 +113,35 @@ pub fn list_projects(
     // the list already.
     sync_vhosts_and_reload(&manager, &db_state, "while listing projects");
     let mut detected = projects::scan_projects()?;
+    merge_saved_state(&lock(&db_state.0), &mut detected);
+    // After the pins: what serves a project depends on them.
+    project_stack::annotate(
+        &mut detected,
+        &project_stack::Installed::gather(manager.list()),
+    );
 
-    // Best-effort, same reasoning: a SQLite hiccup shouldn't stop the list
-    // from loading, just leave it without history for this call.
-    let conn = db_state.0.lock().unwrap();
-    for project in &detected {
-        if let Err(err) = db::projects::upsert_seen(&conn, project) {
+    Ok(detected)
+}
+
+/// What [`list_projects`] adds to a bare scan from SQLite: every project is
+/// recorded as seen, then given its open history and its PHP/Node pins.
+///
+/// Best-effort, same reasoning as the vhost sync: a SQLite hiccup shouldn't
+/// stop the list from loading, just leave it without history for this call.
+/// Split out of `list_projects` so the baseline snapshot test runs the same
+/// code (TahapFND-01).
+fn merge_saved_state(conn: &Connection, detected: &mut [ProjectInfo]) {
+    for project in detected.iter() {
+        if let Err(err) = db::projects::upsert_seen(conn, project) {
             log::warn!(
                 "failed to record {} in the project database: {err}",
                 project.id
             );
         }
     }
-    match db::projects::fetch_history(&conn) {
+    match db::projects::fetch_history(conn) {
         Ok(history) => {
-            for project in &mut detected {
+            for project in detected.iter_mut() {
                 if let Some((last_opened_at, open_count)) = history.get(&project.id) {
                     project.last_opened_at = *last_opened_at;
                     project.open_count = *open_count;
@@ -134,9 +150,9 @@ pub fn list_projects(
         }
         Err(err) => log::warn!("failed to load project history: {err}"),
     }
-    match db::projects::fetch_php_versions(&conn) {
+    match db::projects::fetch_php_versions(conn) {
         Ok(versions) => {
-            for project in &mut detected {
+            for project in detected.iter_mut() {
                 if let Some(version) = versions.get(&project.id) {
                     project.php_version = version.clone();
                 }
@@ -144,9 +160,9 @@ pub fn list_projects(
         }
         Err(err) => log::warn!("failed to load project PHP version overrides: {err}"),
     }
-    match db::projects::fetch_node_versions(&conn) {
+    match db::projects::fetch_node_versions(conn) {
         Ok(versions) => {
-            for project in &mut detected {
+            for project in detected.iter_mut() {
                 if let Some(version) = versions.get(&project.id) {
                     project.node_version = version.clone();
                 }
@@ -154,14 +170,6 @@ pub fn list_projects(
         }
         Err(err) => log::warn!("failed to load project Node.js version overrides: {err}"),
     }
-    drop(conn);
-    // After the pins: what serves a project depends on them.
-    project_stack::annotate(
-        &mut detected,
-        &project_stack::Installed::gather(manager.list()),
-    );
-
-    Ok(detected)
 }
 
 /// Pins (or, with `version: null`, clears back to the global default) the
@@ -176,7 +184,7 @@ pub fn set_project_php_version(
     db_state: State<'_, DbState>,
     manager: State<'_, ServiceManager>,
 ) -> Result<(), AppError> {
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     db::projects::set_php_version(&conn, &id, version.as_deref())?;
     drop(conn);
     sync_vhosts_and_reload(&manager, &db_state, "after setting a project's PHP version");
@@ -196,7 +204,7 @@ pub fn set_project_node_version(
     db_state: State<'_, DbState>,
     manager: State<'_, ServiceManager>,
 ) -> Result<(), AppError> {
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     db::projects::set_node_version(&conn, &id, version.as_deref())?;
     drop(conn);
     sync_vhosts_and_reload(
@@ -211,7 +219,7 @@ pub fn set_project_node_version(
 /// `launcher::open_terminal`. Best-effort: a SQLite hiccup degrades to "no
 /// pin" (the global active version), not a terminal that fails to open.
 fn terminal_pins(db_state: &State<'_, DbState>, id: &str) -> (Option<String>, Option<String>) {
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     let php = db::projects::php_version_for(&conn, id).unwrap_or_else(|err| {
         log::warn!("failed to load {id}'s PHP version override: {err}");
         None
@@ -280,7 +288,7 @@ pub async fn create_project(
 /// time this runs, so a database hiccup here must not turn into a failed
 /// command.
 fn mark_opened(db_state: &State<'_, DbState>, id: &str) {
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     if let Err(err) = db::projects::record_opened(&conn, id) {
         log::warn!("failed to record {id} as opened: {err}");
     }
@@ -416,7 +424,7 @@ pub async fn delete_project(
         .map_err(|e| AppError::ProjectDeleteFailed(format!("background task panicked: {e}")))??;
 
     {
-        let conn = db_state.0.lock().unwrap();
+        let conn = lock(&db_state.0);
         if let Err(err) = db::projects::forget(&conn, &id) {
             log::warn!("deleted {id} but couldn't forget its history: {err}");
         }
@@ -467,4 +475,106 @@ pub fn set_project_framework(
         change.choice.as_ref(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::config::dev_servers::DevServerStore;
+    use crate::config::project_frameworks::OverrideStore;
+    use crate::utils::snapshot::assert_snapshot;
+
+    /// A throwaway `www` with one project of each kind the scan tells apart,
+    /// plus the two things it must skip (a hidden folder and a loose file).
+    /// Folder names are prefixed so none of them can already be in the
+    /// machine's hosts file, which the scan reads.
+    fn sample_www() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rezure-fnd01-www-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files: &[(&str, &str)] = &[
+            ("fnd01-blog/artisan", ""),
+            ("fnd01-blog/public/index.php", "<?php"),
+            (
+                "fnd01-blog/composer.json",
+                r#"{"require":{"php":"^8.2","laravel/framework":"^11.0"}}"#,
+            ),
+            ("fnd01-legacy/index.php", "<?php"),
+            (
+                "fnd01-legacy/composer.json",
+                r#"{"require":{"php":"^7.4"}}"#,
+            ),
+            ("fnd01-landing/index.html", "<!doctype html>"),
+            (
+                "fnd01-spa/package.json",
+                r#"{"scripts":{"dev":"vite"},"dependencies":{"vue":"^3.5"},"devDependencies":{"vite":"^6.0"},"engines":{"node":">=20"}}"#,
+            ),
+            ("fnd01-wp/wp-config.php", "<?php"),
+            ("fnd01-api/public/index.php", "<?php"),
+            ("fnd01 bad name/index.php", "<?php"),
+            (".fnd01-hidden/index.php", "<?php"),
+            ("fnd01-readme.txt", "not a project"),
+        ];
+        for (relative, content) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        root
+    }
+
+    fn installed() -> project_stack::Installed {
+        project_stack::Installed {
+            php: vec!["8.3.33".to_string(), "8.2.29".to_string()],
+            php_active: Some("8.3.33".to_string()),
+            node: vec![("22.11.0".to_string(), Some("10.9.0".to_string()))],
+            node_active: Some("22.11.0".to_string()),
+            services: Vec::new(),
+        }
+    }
+
+    /// Paths in the output start with the temp folder, which differs per
+    /// machine and per run.
+    fn without_root(json: &str, root: &Path) -> String {
+        let escaped = root.display().to_string().replace('\\', "\\\\");
+        json.replace(&escaped, "<www>")
+    }
+
+    /// Baseline for TahapFND-08, which moves this pipeline into
+    /// `services::projects::list`: the scan, the SQLite merge and the stack
+    /// annotation, exactly as `list_projects` runs them minus the vhost sync
+    /// (which writes to the real Rezure home).
+    #[test]
+    fn list_projects_matches_the_baseline() {
+        let root = sample_www();
+        let mut detected = projects::scan_dir(
+            &root,
+            &frameworks::builtin_registry(),
+            &OverrideStore::default(),
+            &DevServerStore::default(),
+        )
+        .unwrap();
+        detected.sort_by_key(|p| p.name.to_lowercase());
+
+        let conn = db::init_migrations_for_test();
+        db::projects::set_php_version(&conn, "fnd01-blog", Some("8.2.29")).unwrap();
+        db::projects::set_php_version(&conn, "fnd01-legacy", Some("7.4.33")).unwrap();
+        db::projects::set_node_version(&conn, "fnd01-spa", Some("22.11.0")).unwrap();
+        db::projects::record_opened(&conn, "fnd01-blog").unwrap();
+        db::projects::record_opened(&conn, "fnd01-blog").unwrap();
+        conn.execute(
+            "UPDATE projects SET last_opened_at = 1700000000 WHERE id = 'fnd01-blog'",
+            [],
+        )
+        .unwrap();
+
+        merge_saved_state(&conn, &mut detected);
+        project_stack::annotate(&mut detected, &installed());
+
+        let json = serde_json::to_string_pretty(&detected).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_snapshot("list_projects.json", &without_root(&json, &root));
+    }
 }

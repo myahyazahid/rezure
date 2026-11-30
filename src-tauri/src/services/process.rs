@@ -37,6 +37,7 @@ use crate::utils::command::HiddenWindow;
 use crate::utils::elevation;
 use crate::utils::error::AppError;
 use crate::utils::paths;
+use crate::utils::sync::lock;
 
 /// Event name the frontend subscribes to via `listen()` for a service's
 /// stdout/stderr, line by line, as it's produced.
@@ -414,7 +415,7 @@ impl ProcessService {
         let kept = Arc::clone(&tail);
         let sink: LogSink = Arc::new(move |id, stream, line| {
             if !line.trim().is_empty() {
-                let mut kept = kept.lock().unwrap();
+                let mut kept = lock(&kept);
                 if kept.len() == TAIL_LINES {
                     kept.pop_front();
                 }
@@ -778,7 +779,7 @@ impl ProcessService {
     /// fires once *no* worker is left, since with some still up the service
     /// is degraded, not down, and nginx is already routing around the gap.
     fn poll_pids(&self) -> Vec<u32> {
-        let mut children = self.children.lock().unwrap();
+        let mut children = lock(&self.children);
         let mut live = Vec::new();
         let mut exited = 0;
         for slot in children.iter_mut() {
@@ -814,9 +815,7 @@ impl ProcessService {
     /// Which worker slots are empty right now, after reaping any that exited.
     fn missing_workers(&self) -> Vec<u16> {
         self.poll_pids();
-        self.children
-            .lock()
-            .unwrap()
+        lock(&self.children)
             .iter()
             .zip(0..)
             .filter(|(slot, _)| slot.is_none())
@@ -831,7 +830,7 @@ impl ProcessService {
     fn sample_cpu(&self, pids: &[u32]) -> Option<u8> {
         let pids: Vec<Pid> = pids.iter().map(|pid| Pid::from_u32(*pid)).collect();
         let cpu = {
-            let mut sys = self.sys.lock().unwrap();
+            let mut sys = lock(&self.sys);
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&pids),
                 true,
@@ -848,7 +847,7 @@ impl ProcessService {
         };
 
         let sample = cpu.round().clamp(0.0, 100.0) as u8;
-        let mut history = self.cpu_history.lock().unwrap();
+        let mut history = lock(&self.cpu_history);
         history.push(sample);
         if history.len() > CPU_HISTORY_LEN {
             let excess = history.len() - CPU_HISTORY_LEN;
@@ -1138,7 +1137,7 @@ impl Service for ProcessService {
         let pids = self.poll_pids();
 
         let cpu_percent = if pids.is_empty() {
-            self.cpu_history.lock().unwrap().clear();
+            lock(&self.cpu_history).clear();
             None
         } else {
             self.sample_cpu(&pids)
@@ -1164,7 +1163,7 @@ impl Service for ProcessService {
             version,
             port: self.current_port(),
             cpu_percent,
-            cpu_history: self.cpu_history.lock().unwrap().clone(),
+            cpu_history: lock(&self.cpu_history).clone(),
             workers: (self.workers > 1).then_some(WorkerCount {
                 running: pids.len() as u16,
                 total: self.workers,
@@ -1234,7 +1233,7 @@ impl Service for ProcessService {
     }
 
     fn start_failure(&self) -> Option<StartFailure> {
-        self.start_failure.lock().unwrap().clone()
+        lock(&self.start_failure).clone()
     }
 }
 
@@ -1337,7 +1336,7 @@ impl ProcessService {
                 if let Err(failure) = self.wait_for_dev_server(child, spec) {
                     self.discard(spawned);
                     let reason = failure.reason();
-                    *self.start_failure.lock().unwrap() = Some(failure);
+                    *lock(&self.start_failure) = Some(failure);
                     return Err(AppError::DevServerFailed {
                         name: self.name.clone(),
                         reason,
@@ -1373,7 +1372,7 @@ impl ProcessService {
             }
         }
 
-        let mut children = self.children.lock().unwrap();
+        let mut children = lock(&self.children);
         for (worker, child) in spawned {
             children[usize::from(worker)] = Some(child);
         }
@@ -1393,10 +1392,7 @@ impl ProcessService {
         // shutdown can take a while, and `info()` needs that lock to answer
         // the Services page in the meantime — `phase` is what tells it the
         // service is stopping rather than stopped.
-        let taken: Vec<Child> = self
-            .children
-            .lock()
-            .unwrap()
+        let taken: Vec<Child> = lock(&self.children)
             .iter_mut()
             .filter_map(Option::take)
             .collect();
@@ -1412,7 +1408,7 @@ impl ProcessService {
         for worker in 0..self.workers {
             self.forget_pid(worker);
         }
-        self.cpu_history.lock().unwrap().clear();
+        lock(&self.cpu_history).clear();
         Ok(self.info())
     }
 
@@ -1504,7 +1500,7 @@ impl ProcessService {
         let lines: Vec<String> = self
             .tail
             .as_ref()
-            .map(|tail| tail.lock().unwrap().iter().cloned().collect())
+            .map(|tail| lock(tail).iter().cloned().collect())
             .unwrap_or_default();
         dev_server_failure::diagnose(what, &lines, &spec.dir, spec.package_manager)
     }
@@ -1550,9 +1546,9 @@ impl ProcessService {
         // the first line of output arrives.
         self.output.touch();
         if let Some(tail) = &self.tail {
-            tail.lock().unwrap().clear();
+            lock(tail).clear();
         }
-        *self.start_failure.lock().unwrap() = None;
+        *lock(&self.start_failure) = None;
 
         // A pooled PHP service's folder (`data/php-<version>`) is never created
         // by anything else, and without it this write fails silently — which
@@ -1618,7 +1614,7 @@ impl ProcessService {
         let expected_exe = self.resolved_exe()?;
         let sys_pid = Pid::from_u32(pid);
         let is_ours = {
-            let mut sys = self.sys.lock().unwrap();
+            let mut sys = lock(&self.sys);
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[sys_pid]),
                 true,
@@ -1747,7 +1743,7 @@ pub fn real_services(app: AppHandle) -> ServiceManager {
         let Some(settings) = app.try_state::<crate::config::settings::SettingsState>() else {
             return;
         };
-        if !settings.0.lock().unwrap().notify_on_crash {
+        if !lock(&settings.0).notify_on_crash {
             return;
         }
         let name: String = match service_id {
@@ -1823,7 +1819,7 @@ pub fn real_services(app: AppHandle) -> ServiceManager {
         let Some(settings) = dev_app.try_state::<crate::config::settings::SettingsState>() else {
             return;
         };
-        if !settings.0.lock().unwrap().notify_on_crash {
+        if !lock(&settings.0).notify_on_crash {
             return;
         }
         let project = dev_servers::project_id_of(service_id).unwrap_or(service_id);
@@ -2746,6 +2742,66 @@ mod tests {
         );
         assert!(ports::holder(port).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stop pressed while a start is still waiting for the server to
+    /// answer has to win: once both calls return, the service must not be
+    /// running.
+    ///
+    /// Today it loses. `start_missing` keeps the process it just spawned in
+    /// a local `spawned` list until the server answers, so the stop finds
+    /// `children` empty, kills nothing and reports Stopped at once; the
+    /// start then finishes waiting and registers the process as running.
+    /// The same window exists for the databases, which are waited on the
+    /// same way. Recorded in TahapFND-01 and fixed by `ops_lock` in
+    /// TahapFND-04, which should drop the `#[ignore]` (it also needs Node,
+    /// like the other dev server tests). Run with
+    /// `cargo test --lib services::process::tests::a_stop_during_start_leaves_the_service_stopped -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_stop_during_start_leaves_the_service_stopped() {
+        // Answers only after a few seconds, so the stop lands mid-start.
+        let dir = node_project(
+            "stop-during-start",
+            "setTimeout(() => require('http').createServer((q, r) => r.end('late')).listen(process.env.PORT, () => console.log('listening')), 4000);",
+        );
+        let port = free_port();
+        let spec = dev_spec(&dir, port, PortMode::Env);
+        let service = Arc::new(ProcessService::dev_server(
+            &spec,
+            Arc::new(|_, _, line| println!("  | {line}")),
+        ));
+
+        let starter = {
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || service.start())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while service.info().status != ServiceStatus::Starting && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status_when_stopping = service.info().status;
+        let stopped = service.stop().map(|info| info.status);
+        let started = starter.join().unwrap().map(|info| info.status);
+        let final_status = service.info().status;
+        println!(
+            "while stopping: {status_when_stopping:?}, stop returned {stopped:?}, start returned {started:?}, final: {final_status:?}"
+        );
+
+        // Cleaned up before asserting, so a failure leaves no node behind.
+        let _ = service.force_stop();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            status_when_stopping,
+            ServiceStatus::Starting,
+            "the stop must land while the start is in progress"
+        );
+        assert_ne!(
+            final_status,
+            ServiceStatus::Running,
+            "the stop pressed during the start was ignored: stop returned {stopped:?}, start returned {started:?}"
+        );
     }
 
     /// A `fixed` app that listens somewhere else is reported with the port

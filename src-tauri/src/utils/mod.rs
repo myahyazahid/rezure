@@ -11,4 +11,7 @@ pub mod powershell;
 pub mod private_file;
 pub mod recycle_bin;
 #[cfg(test)]
+pub mod snapshot;
+pub mod sync;
+#[cfg(test)]
 pub mod test_http;

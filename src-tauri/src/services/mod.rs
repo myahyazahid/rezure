@@ -72,6 +72,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
 pub use process::real_services;
 
@@ -252,25 +253,18 @@ impl ServiceManager {
     }
 
     pub fn list(&self) -> Vec<ServiceInfo> {
-        self.services
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|s| s.info())
-            .collect()
+        lock(&self.services).iter().map(|s| s.info()).collect()
     }
 
     /// A snapshot of every registered service, for callers that act on each
     /// one without holding the list's lock for the duration (a start can
     /// take real time — see [`supervisor`]).
     pub fn handles(&self) -> Vec<ServiceHandle> {
-        self.services.lock().unwrap().clone()
+        lock(&self.services).clone()
     }
 
     pub fn find(&self, id: &str) -> Result<ServiceHandle, AppError> {
-        self.services
-            .lock()
-            .unwrap()
+        lock(&self.services)
             .iter()
             .find(|s| s.id() == id)
             .cloned()
@@ -283,7 +277,7 @@ impl ServiceManager {
     /// stopping one service must not skip the rest, so errors are logged
     /// rather than propagated.
     pub fn stop_all(&self) {
-        for service in self.services.lock().unwrap().iter() {
+        for service in lock(&self.services).iter() {
             if let Err(err) = service.stop() {
                 log::warn!("failed to stop {} on exit: {err}", service.id());
             }
@@ -326,7 +320,7 @@ impl ServiceManager {
         // bound to — the only source `assign_ports` is allowed to keep a
         // still-wanted version's port from.
         let existing: BTreeMap<String, u16> = {
-            let services = self.services.lock().unwrap();
+            let services = lock(&self.services);
             services
                 .iter()
                 .filter_map(|s| {
@@ -342,7 +336,7 @@ impl ServiceManager {
         // so it happens with the lock released rather than held for the
         // duration — nothing else needs to observe the half-removed state.
         let stale: Vec<ServiceHandle> = {
-            let mut services = self.services.lock().unwrap();
+            let mut services = lock(&self.services);
             let mut stale = Vec::new();
             services.retain(|service| {
                 let Some(version) = service.id().strip_prefix("php-") else {
@@ -366,7 +360,7 @@ impl ServiceManager {
             }
         }
 
-        let mut services = self.services.lock().unwrap();
+        let mut services = lock(&self.services);
         let already_registered: HashSet<String> =
             services.iter().map(|s| s.id().to_string()).collect();
         for (version, port) in &assignment {
@@ -400,7 +394,7 @@ impl ServiceManager {
             .collect();
 
         let stale: Vec<ServiceHandle> = {
-            let mut services = self.services.lock().unwrap();
+            let mut services = lock(&self.services);
             let mut stale = Vec::new();
             services.retain(|service| {
                 if !dev_servers::is_dev_service(service.id()) || wanted.contains_key(service.id()) {
@@ -413,7 +407,7 @@ impl ServiceManager {
             stale
         };
         {
-            let mut known = self.dev_specs.lock().unwrap();
+            let mut known = lock(&self.dev_specs);
             known.retain(|id, _| wanted.contains_key(id));
         }
         for service in stale {
@@ -425,8 +419,8 @@ impl ServiceManager {
             }
         }
 
-        let mut services = self.services.lock().unwrap();
-        let mut known = self.dev_specs.lock().unwrap();
+        let mut services = lock(&self.services);
+        let mut known = lock(&self.dev_specs);
         for (id, spec) in wanted {
             if known.get(&id) == Some(spec) {
                 continue;
@@ -446,9 +440,7 @@ impl ServiceManager {
 
     /// The spec a project's registered dev server was built from.
     pub fn dev_spec(&self, project_id: &str) -> Option<dev_servers::DevSpec> {
-        self.dev_specs
-            .lock()
-            .unwrap()
+        lock(&self.dev_specs)
             .get(&dev_servers::service_id(project_id))
             .cloned()
     }

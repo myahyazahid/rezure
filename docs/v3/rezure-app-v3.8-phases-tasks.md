@@ -104,9 +104,12 @@ Hanya ada dua implementasi `Service`: `ProcessService` (`services/process.rs`) d
 
 - `ProcessService::start` punya penjaga fase (`Phase::try_enter`). Start kedua saat service sedang
   starting atau stopping **diam-diam mengembalikan status saat itu tanpa error**.
-- `stop`/`shut_down` tidak melewati `try_enter`. Fase langsung ditimpa menjadi `STOPPING`, lalu
-  dikembalikan ke `IDLE`. Stop di tengah start bisa berjalan bersamaan, dan start bisa saja terus
-  menyalakan worker setelah stop selesai. Ini perlu dibuktikan dengan test.
+- **Stop di tengah start diabaikan (terbukti di TahapFND-01).** Untuk service yang ditunggu sampai
+  siap (database dan dev server), `start_missing` menyimpan proses yang baru di-spawn di daftar
+  lokal `spawned`, dan baru memasukkannya ke `children` setelah server menjawab. Stop yang datang di
+  jendela itu menemukan `children` kosong, tidak mematikan apa pun, dan langsung kembali. Start lalu
+  selesai menunggu dan mendaftarkan prosesnya sebagai Running. Hasil test dengan dev server Node:
+  `stop returned Ok(Starting), start returned Ok(Running), final: Running`.
 - `restart` adalah implementasi default trait (stop lalu start). Operasi lain bisa terselip di
   antara keduanya.
 - `LocalDbService` belum dicek.
@@ -260,21 +263,38 @@ besar). Setiap tahap punya test-nya sendiri, dan baru dianggap selesai kalau `ca
 **Tujuan:** punya pembanding sebelum refactor dimulai, dan menghilangkan risiko panic berantai
 dari lock yang ter-poison.
 
-- [ ] Helper `utils::sync::lock(&Mutex<T>)` yang memulihkan lock yang ter-poison
-      (`unwrap_or_else(PoisonError::into_inner)`) dan mencatat peringatan lewat `tracing`.
-- [ ] Ganti `lock().unwrap()` di kode non-test dengan helper ini. Prioritas pertama: file yang
-      nanti disentuh refactor (`services/process.rs`, `services/mod.rs`, `commands/projects.rs`,
-      `services/telemetry.rs`). Sisanya diselesaikan di TahapFND-14.
-- [ ] Snapshot pembanding, disimpan sebagai fixture test:
-      - output render `AGENTS.md` dari data contoh,
-      - hasil `list_projects` dari folder `www` contoh,
-      - daftar 139 command beserta signature-nya.
-- [ ] Test yang membuktikan (atau membantah) race stop-saat-start di `ProcessService`, memakai
-      service palsu atau proses dummy. Kalau terbukti, test ditandai `#[ignore]` dulu dan
-      diaktifkan di TahapFND-04.
+- [x] Helper `utils::sync::lock(&Mutex<T>)` (`src-tauri/src/utils/sync.rs`) yang memulihkan lock
+      yang ter-poison, mencatat peringatan beserta lokasi pemanggilnya lewat `log` (crate logging
+      yang dipakai Rezure), lalu membersihkan status poison supaya peringatannya hanya muncul
+      sekali. Empat unit test.
+- [x] Ganti `lock().unwrap()` di kode non-test dengan helper ini di empat file prioritas
+      (`services/process.rs`, `services/mod.rs`, `commands/projects.rs`, `services/telemetry.rs`):
+      tidak ada yang tersisa. Total di repo turun dari ±74 menjadi 38 (termasuk di test). Sisanya
+      diselesaikan di TahapFND-14.
+- [x] Snapshot pembanding di `src-tauri/snapshots/`, dicek oleh `utils::snapshot::assert_snapshot`
+      (`src-tauri/src/utils/snapshot.rs`). Kalau tidak cocok, test gagal dan output baru ditulis ke
+      `<nama>.new`. Perubahan yang disengaja dibuat ulang dengan
+      `REZURE_UPDATE_SNAPSHOTS=1 cargo test --lib`, lalu diff-nya di-review.
+      - `agents_md.md`: render `AGENTS.md` dari data contoh (pin ter-install dan tidak, project
+        link, proxy dengan dan tanpa port, database adopsi, LocalDB, PostgreSQL). Test:
+        `services::agent_docs::tests::agents_md_matches_the_baseline`.
+      - `list_projects.json`: scan folder `www` contoh (Laravel, PHP, PHP `public/`, static, Vue,
+        WordPress, nama tidak valid, folder tersembunyi dan file lepas yang harus dilewati),
+        digabung dengan pin dan riwayat dari SQLite in-memory, lalu anotasi stack. Test:
+        `commands::projects::tests::list_projects_matches_the_baseline`. Untuk itu ada dua
+        pemisahan kecil tanpa perubahan perilaku: `services::projects::scan_dir` (isi `scan_www`
+        dengan folder sebagai parameter) dan `commands::projects::merge_saved_state` (gabungan
+        SQLite dari `list_projects`), supaya test menjalankan kode produksi yang sama.
+      - `commands.txt`: 139 command beserta signature-nya, dibaca dari source `src/commands/`.
+        Test: `commands::tests::command_signatures_match_the_baseline`.
+- [x] Test race stop-saat-start:
+      `services::process::tests::a_stop_during_start_leaves_the_service_stopped`, memakai dev
+      server Node yang baru menjawab setelah 4 detik. **Race terbukti** (lihat temuan D). Test
+      ditandai `#[ignore]` (juga karena butuh Node, sama seperti test dev server lain), dan
+      `#[ignore]`-nya dicabut di TahapFND-04 setelah perbaikan.
 
 **Selesai bila:** helper terpasang di file prioritas, snapshot tersimpan, dan hasil test race
-tercatat di dokumen ini.
+tercatat di dokumen ini. ✅ Selesai 2026-11-30.
 
 ## TahapFND-02 — Ctx
 
@@ -645,7 +665,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 
 | Tahap | Status | Catatan |
 |---|---|---|
-| TahapFND-01 | Belum | Hasil test race: … |
+| TahapFND-01 | Selesai (2026-11-30) | Race stop-saat-start terbukti: stop kembali dengan `Starting` tanpa mematikan apa pun, start selesai `Running`. `cargo test --lib`: 703 lolos, 66 di-ignore. Clippy bersih |
 | TahapFND-02 | Belum | |
 | TahapFND-03 | Belum | |
 | TahapFND-04 | Belum | |

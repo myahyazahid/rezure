@@ -186,8 +186,18 @@ fn scan_www(
     let root = www_root()?;
     fs::create_dir_all(&root)
         .map_err(|e| AppError::Io(format!("could not create {}: {e}", root.display())))?;
+    scan_dir(&root, registry, overrides, dev)
+}
 
-    let entries = fs::read_dir(&root)
+/// The body of [`scan_www`], against any folder — split out so a test can
+/// scan a sample `www` instead of the real one. Unsorted, like `read_dir`.
+pub(crate) fn scan_dir(
+    root: &Path,
+    registry: &Registry,
+    overrides: &OverrideStore,
+    dev: &DevServerStore,
+) -> Result<Vec<ProjectInfo>, AppError> {
+    let entries = fs::read_dir(root)
         .map_err(|e| AppError::Io(format!("could not read {}: {e}", root.display())))?;
 
     let mut projects = Vec::new();

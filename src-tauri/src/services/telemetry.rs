@@ -25,6 +25,7 @@ use crate::services::db_engine::Engine;
 use crate::services::frameworks::{self, Registry};
 use crate::services::{db_profiles, mssql_localdb, php, postgres, ServiceInfo};
 use crate::utils::error::AppError;
+use crate::utils::sync::lock;
 
 /// Rows older than this (once sent) are dropped on each send cycle — a
 /// bounded local queue, not an audit log.
@@ -180,9 +181,9 @@ pub fn record(app: &AppHandle, event_type: &str, event_name: Option<&str>, conte
     ) else {
         return;
     };
-    let share_usage_data = settings.0.lock().unwrap().share_usage_data;
+    let share_usage_data = lock(&settings.0).share_usage_data;
     let app_version = app.package_info().version.to_string();
-    let conn = db.0.lock().unwrap();
+    let conn = lock(&db.0);
     if let Err(err) = TelemetryClient::record_event(
         &conn,
         share_usage_data,
@@ -335,7 +336,7 @@ pub async fn send_pending(app: &tauri::AppHandle) {
     let Some(settings_state) = app.try_state::<SettingsState>() else {
         return;
     };
-    let share_usage_data = settings_state.0.lock().unwrap().share_usage_data;
+    let share_usage_data = lock(&settings_state.0).share_usage_data;
     if !share_usage_data {
         return;
     }
@@ -345,7 +346,7 @@ pub async fn send_pending(app: &tauri::AppHandle) {
     };
 
     let batch = {
-        let conn = db_state.0.lock().unwrap();
+        let conn = lock(&db_state.0);
         match db::telemetry::fetch_unsent(&conn, SEND_BATCH_SIZE) {
             Ok(rows) => rows,
             Err(err) => {
@@ -388,7 +389,7 @@ pub async fn send_pending(app: &tauri::AppHandle) {
 
         match client.post(&url).json(&value).send().await {
             Ok(response) if response.status().is_success() => {
-                let conn = db_state.0.lock().unwrap();
+                let conn = lock(&db_state.0);
                 if let Err(err) = db::telemetry::mark_sent(&conn, &row.id, now()) {
                     log::warn!("could not mark telemetry row {} as sent: {err}", row.id);
                 }
@@ -414,7 +415,7 @@ pub async fn send_pending(app: &tauri::AppHandle) {
         }
     }
 
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     if let Err(err) = db::telemetry::delete_sent_before(&conn, now() - RETENTION_SECONDS) {
         log::warn!("could not clean up sent telemetry: {err}");
     }
@@ -430,7 +431,7 @@ fn is_permanent_rejection(status: reqwest::StatusCode) -> bool {
 }
 
 fn discard_row(db_state: &DbState, id: &str) {
-    let conn = db_state.0.lock().unwrap();
+    let conn = lock(&db_state.0);
     if let Err(err) = db::telemetry::discard(&conn, id) {
         log::warn!("could not drop telemetry row {id}: {err}");
     }
