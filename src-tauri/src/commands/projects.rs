@@ -111,6 +111,13 @@ pub fn open_project_terminal(id: String, app: AppHandle) -> Result<(), AppError>
     projects::open_terminal(&Ctx::from_app(&app)?, &id)
 }
 
+/// Opens the project folder in the code editor chosen in Settings — see
+/// `projects::open_editor`.
+#[tauri::command]
+pub fn open_project_editor(id: String, app: AppHandle) -> Result<(), AppError> {
+    projects::open_editor(&Ctx::from_app(&app)?, &id)
+}
+
 /// What linking a folder would produce — name, framework, docroot and the
 /// domain it would get — without registering anything. Also where a bad
 /// path is refused, so the dialog can say why before the user commits.

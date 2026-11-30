@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::config::settings::{AppearanceSettings, Settings};
+use crate::config::settings::{AppearanceSettings, CodeEditor, Settings};
 use crate::config::stickers::Decorations;
 use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
@@ -36,6 +36,10 @@ pub struct SettingsPatch {
     pub appearance: Option<AppearanceSettings>,
     /// Replaces the whole sticker arrangement, like `appearance`.
     pub decorations: Option<Decorations>,
+    /// The editor projects open in (see `services::editors`). Taken even
+    /// when it isn't installed: the user may be about to install it, and
+    /// opening a project then says so.
+    pub code_editor: Option<CodeEditor>,
 }
 
 impl SettingsPatch {
@@ -50,6 +54,7 @@ impl SettingsPatch {
             ("autoWriteHosts", self.auto_write_hosts.is_some()),
             ("appearance", self.appearance.is_some()),
             ("decorations", self.decorations.is_some()),
+            ("codeEditor", self.code_editor.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -167,6 +172,9 @@ pub fn update(ctx: &Ctx, patch: SettingsPatch, actor: Actor) -> Result<Settings,
         }
         if let Some(decorations) = patch.decorations {
             next.decorations = decorations.sanitized();
+        }
+        if let Some(editor) = patch.code_editor {
+            next.code_editor = editor;
         }
         ctx.settings.persist(&next)?;
         *current = next.clone();
@@ -301,6 +309,28 @@ mod tests {
         assert!(matches!(err, AppError::Settings(_)));
         let settings = current(&ctx);
         assert!(!settings.start_with_windows && !settings.notify_on_crash);
+    }
+
+    #[test]
+    fn the_code_editor_is_changed_and_recorded_by_name() {
+        let (ctx, _) = ctx();
+
+        let settings = update(
+            &ctx,
+            SettingsPatch {
+                code_editor: Some(CodeEditor::Cursor),
+                ..Default::default()
+            },
+            Actor::Ui,
+        )
+        .unwrap();
+
+        assert_eq!(settings.code_editor, CodeEditor::Cursor);
+        assert_eq!(current(&ctx).code_editor, CodeEditor::Cursor);
+        assert_eq!(
+            ctx.activity.after(0)[0].detail.as_deref(),
+            Some("codeEditor")
+        );
     }
 
     /// Re-sending the value already set still goes to the OS: that's what

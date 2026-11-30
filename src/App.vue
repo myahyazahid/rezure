@@ -9,12 +9,18 @@ import { useProjectsStore } from '@/stores/projects'
 import { usePhpStore } from '@/stores/php'
 import { useBinariesStore } from '@/stores/binaries'
 import { useDatabasesStore } from '@/stores/databases'
+import { useActivity } from '@/composables/useActivity'
 
 const servicesStore = useServicesStore()
 const projectsStore = useProjectsStore()
 const phpStore = usePhpStore()
 const binariesStore = useBinariesStore()
 const databasesStore = useDatabasesStore()
+
+// Changes the window didn't make itself - the supervisor, startup - refetch
+// the stores that show them. Attached before the first fetches below, so a
+// change landing in between isn't missed.
+useActivity()
 
 onMounted(() => {
   // Sidebar badges and the dashboard read from all of these, so they are loaded up front.

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useDevServersStore } from '@/stores/devServers'
+import { useSettingsStore } from '@/stores/settings'
 import { servedFolderLabel } from '@/composables/servedFolder'
 import { useResizableColumns } from '@/composables/useResizableColumns'
 import SearchInput from '@/components/common/SearchInput.vue'
@@ -26,6 +27,7 @@ import ModalCloseButton from '@/components/common/ModalCloseButton.vue'
 
 const store = useProjectsStore()
 const devServers = useDevServersStore()
+const settings = useSettingsStore()
 
 /** The dev server whose start just failed an Open, when its row says why. */
 const failedDevServer = computed(() =>
@@ -37,10 +39,13 @@ const failedDevServer = computed(() =>
 // For the framework pickers, and for the problems banner below: a mistake in
 // the user's own frameworks.json should be visible without opening a picker.
 // The dev servers' status is polled while the page is open, so one that
-// exits on its own doesn't keep its green dot.
+// exits on its own doesn't keep its green dot. The editor list gives each
+// row's "Open in editor" button the chosen editor's name and icon.
 onMounted(() => {
   store.fetchFrameworks()
   devServers.startPolling()
+  if (!settings.loaded) settings.fetchAll()
+  settings.fetchEditors()
 })
 onUnmounted(() => devServers.stopPolling())
 

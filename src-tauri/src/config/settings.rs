@@ -92,6 +92,43 @@ pub struct Settings {
     /// read `false`, so it gets the same one-time switch-on.
     #[serde(default)]
     pub php_path_auto_enabled: bool,
+    /// The editor a project's "Open in editor" button opens it in (see
+    /// `services::editors`). Read leniently like `appearance`: an editor
+    /// removed in a later version falls back to VS Code instead of making
+    /// the whole file unreadable.
+    #[serde(default, deserialize_with = "lenient")]
+    pub code_editor: CodeEditor,
+}
+
+/// The code editors a project can be opened in, chosen on the Settings
+/// page. Only the closed list of names that may be stored: where each one
+/// is installed and how it's started lives in `services::editors`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeEditor {
+    /// Stored as `"vscode"`. The default: the editor most of Rezure's users
+    /// already have.
+    #[default]
+    Vscode,
+    Cursor,
+    Windsurf,
+    Zed,
+    /// Sublime Text.
+    Sublime,
+    /// Stored as `"phpstorm"`.
+    PhpStorm,
+}
+
+impl CodeEditor {
+    /// Every editor, in the order the Settings page offers them.
+    pub const ALL: [CodeEditor; 6] = [
+        CodeEditor::Vscode,
+        CodeEditor::Cursor,
+        CodeEditor::Windsurf,
+        CodeEditor::Zed,
+        CodeEditor::Sublime,
+        CodeEditor::PhpStorm,
+    ];
 }
 
 /// Light, dark, or whatever Windows is set to. Light is the default on
@@ -113,7 +150,6 @@ pub enum ThemeMode {
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreset {
     /// Category "Default".
-    #[default]
     Rezure,
     /// Category "Girls".
     Blossom,
@@ -125,7 +161,9 @@ pub enum ThemePreset {
     /// Category "Mens": deep navy with gold, as opposed to Midnight's
     /// bright blue and teal.
     Navy,
-    /// Category "Girls": violet, moon and stars.
+    /// Category "Girls": violet, moon and stars. The theme a new install
+    /// (or a stored theme Rezure no longer knows) gets.
+    #[default]
     Lavender,
     /// Category "Girls": peach and cream, hearts.
     Peach,
@@ -252,7 +290,7 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_else(|err| {
-        log::warn!("ignoring unrecognized appearance setting: {err}");
+        log::warn!("ignoring unrecognized setting: {err}");
         T::default()
     }))
 }
@@ -282,6 +320,7 @@ impl Default for Settings {
             hidden_services: Vec::new(),
             start_on_launch: Vec::new(),
             php_path_auto_enabled: false,
+            code_editor: CodeEditor::default(),
         }
     }
 }
@@ -494,6 +533,7 @@ mod tests {
             },
             hidden_services: vec!["sqlserver".to_string()],
             start_on_launch: vec!["postgres".to_string()],
+            code_editor: CodeEditor::PhpStorm,
         };
         save_to(&path, &settings).unwrap();
         let loaded = load_from(&path);
@@ -510,6 +550,41 @@ mod tests {
         assert_eq!(loaded.decorations, settings.decorations);
         assert_eq!(loaded.hidden_services, ["sqlserver"]);
         assert_eq!(loaded.start_on_launch, ["postgres"]);
+        assert_eq!(loaded.code_editor, CodeEditor::PhpStorm);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// VS Code until chosen otherwise. Every name the frontend can send
+    /// (`CodeEditor` in `src/types/settings.ts`) parses to itself, and one
+    /// Rezure doesn't know falls back to VS Code without costing the rest
+    /// of the file.
+    #[test]
+    fn code_editor_defaults_to_vscode_and_unknown_names_fall_back() {
+        let path = temp_path("code-editor");
+        std::fs::write(&path, r#"{"defaultPort":80}"#).unwrap();
+        assert_eq!(load_from(&path).code_editor, CodeEditor::Vscode);
+
+        for (name, expected) in [
+            ("vscode", CodeEditor::Vscode),
+            ("cursor", CodeEditor::Cursor),
+            ("windsurf", CodeEditor::Windsurf),
+            ("zed", CodeEditor::Zed),
+            ("sublime", CodeEditor::Sublime),
+            ("phpstorm", CodeEditor::PhpStorm),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"defaultPort":80,"codeEditor":"{name}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(load_from(&path).code_editor, expected, "{name}");
+        }
+        assert_eq!(CodeEditor::ALL.len(), 6, "a new editor goes in ALL too");
+
+        std::fs::write(&path, r#"{"defaultPort":8080,"codeEditor":"notepad"}"#).unwrap();
+        let settings = load_from(&path);
+        assert_eq!(settings.default_port, 8080);
+        assert_eq!(settings.code_editor, CodeEditor::Vscode);
         std::fs::remove_file(&path).unwrap();
     }
 

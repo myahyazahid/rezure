@@ -143,6 +143,21 @@ export interface Decorations {
   stickers: Sticker[]
 }
 
+/** Mirrors `config::settings::CodeEditor`: the editor a project's "Open in
+ *  editor" button opens it in. */
+export type CodeEditor = 'vscode' | 'cursor' | 'windsurf' | 'zed' | 'sublime' | 'phpstorm'
+
+/** One editor in the Settings list - `services::editors::EditorInfo`. */
+export interface CodeEditorInfo {
+  id: CodeEditor
+  name: string
+  /** Found on this machine. One that isn't can still be chosen. */
+  installed: boolean
+  /** The editor's own icon as a `data:` URL, read out of its `.exe`. `null`
+   *  when it isn't installed or has none - draw a generic glyph instead. */
+  icon: string | null
+}
+
 export interface Settings {
   defaultPort: number
   shareUsageData: boolean
@@ -162,6 +177,7 @@ export interface Settings {
   startOnLaunch: string[]
   /** Whether startup already turned "Use Rezure's PHP everywhere" on once. */
   phpPathAutoEnabled: boolean
+  codeEditor: CodeEditor
 }
 
 export interface SettingsPatch {
@@ -173,6 +189,7 @@ export interface SettingsPatch {
   autoWriteHosts?: boolean
   appearance?: AppearanceSettings
   decorations?: Decorations
+  codeEditor?: CodeEditor
 }
 
 /** Where Rezure's own state lives on disk — read-only, shown so it can be

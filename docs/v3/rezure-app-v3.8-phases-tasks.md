@@ -932,20 +932,53 @@ Cek manual di app belum dilakukan.
 
 **Tujuan:** UI ikut ter-update saat ada perubahan dari pelaku selain UI itu sendiri (temuan F).
 
-- [ ] Satu composable `useActivity` yang mendengarkan `activity://new` dan meneruskannya ke store
-      sesuai `domain`.
-- [ ] Store yang di-refetch per domain: `services`, `php`, `node`, `postgres`, `composer`,
-      `projects`, `devServers`, `databases`/profil, `connections`, `settings`.
-- [ ] Hanya untuk aktivitas dari pelaku selain `Ui`, karena UI sudah me-refetch setelah aksinya
-      sendiri. Refetch digabung (debounce ±300 ms) supaya aksi beruntun tidak memicu banyak
-      panggilan.
-- [ ] `service://changed` tetap dikirim selama v3.8 untuk kompatibilitas, dan store `services`
-      pindah ke `activity://new`.
-- [ ] Test komponen/store: aktivitas dengan `Actor::Supervisor` pada domain `Php` memicu refetch
-      store `php`, dan aktivitas dengan `Actor::Ui` tidak.
+- [x] Satu composable `useActivity` (`src/composables/useActivity.ts`) yang mendengarkan
+      `activity://new` dan meneruskannya ke store sesuai `domain`. Dipanggil sekali di `App.vue`,
+      sebelum fetch awal, supaya perubahan yang datang di antaranya tidak terlewat. Logika filter
+      dan penggabungannya dipisah ke `src/composables/activitySync.ts`
+      (`createRefetchScheduler`), yang tidak bergantung pada Vue, Pinia, atau Tauri.
+- [x] Store yang di-refetch per domain:
+      | Domain | Refetch |
+      |---|---|
+      | `services` | `services.fetchAll`, daftar Manage services (kalau sudah pernah dibuka) |
+      | `localDb` | `services.fetchAll` |
+      | `php` | `php.fetchAll`, status link PATH |
+      | `node` | `node.fetchVersions`, status link PATH |
+      | `postgres` | `postgres.fetchVersions` |
+      | `composer` | `composer.fetchStatus` + `fetchVersions`, status link PATH |
+      | `projects`, `hosts` | `projects.fetchAll` (yang juga membaca ulang services) |
+      | `share` | `projects.restoreShareStatus` |
+      | `devServers` | `devServers.fetchStatuses`, baris dialog dev server (kalau sudah pernah dibuka) |
+      | `dbProfiles` | `dbProfiles.fetchAll`, `databases.fetchAll` |
+      | `connections` | `dbConnections.fetchAll`, `databases.fetchAll` |
+      | `databases` | `databases.fetchAll` |
+      | `settings` | `settings.fetchAll` (kalau halaman Settings sudah pernah dibuka), `appearance.load`, `decorations.load` |
+- [x] Hanya untuk aktivitas dari pelaku selain `Ui`. Refetch digabung: entri pertama membuka
+      jendela 300 ms (`REFETCH_DELAY_MS`), semua entri di dalamnya ikut satu putaran, dan setiap
+      fungsi refetch jalan sekali per putaran walau diminta beberapa domain (dibandingkan lewat
+      identitas fungsinya). **Beda kecil dari "debounce":** jendelanya tidak diperpanjang oleh
+      entri berikutnya, supaya aliran yang terus-menerus tetap me-refresh halaman, bukan
+      menundanya terus. Refetch yang gagal diabaikan, karena store yang bisa gagal menyimpan
+      error-nya sendiri.
+- [x] `service://changed` tetap dikirim selama v3.8. Store `services` tidak lagi mendengarkannya
+      sendiri. **Beda dari rencana:** event itu tidak bisa dibuang dari frontend, karena dipakai
+      `lifecycle::with_service` saat kunci diambil pelaku selain `Ui`. Itulah yang membuat
+      halaman Services menampilkan "being restarted by the supervisor" selama prosesnya berjalan,
+      sedangkan aliran aktivitas baru mencatat setelah aksinya selesai. Jadi `useActivity` juga
+      mendengarkan `service://changed`, dan meneruskannya ke penjadwal yang sama sebagai
+      perubahan domain `services`.
+- [x] Test: `src/composables/__tests__/activitySync.test.ts` (9 test). Aktivitas
+      `Supervisor` di domain `Php` memicu refetch store `php` setelah 300 ms, aktivitas `Ui`
+      tidak, `Startup` dan `Mcp` ikut dihitung, satu burst lintas domain = satu refetch per
+      store, `service://changed` lewat `touch`, domain tanpa daftar diabaikan, refetch yang gagal
+      tidak menghentikan yang lain, serta `flush`/`dispose`. **Tanpa dependensi baru:** test
+      dijalankan `node --test` langsung dari source (Node 24 menjalankan TypeScript lewat type
+      stripping), lewat `npm run test:unit`. Karena itu `activitySync.ts` hanya punya `import
+      type`. `tsconfig.node.json` ikut memeriksa tipe file test.
 
 **Selesai bila:** crash PHP yang dipulihkan supervisor dan perubahan saat startup langsung tampil
-di UI tanpa membuka ulang halaman.
+di UI tanpa membuka ulang halaman. ✅ Bagian kode dan test selesai 2026-12-01. Cek manual di app
+(matikan `php-cgi` dari Task Manager dengan halaman Services terbuka) belum dilakukan.
 
 ## TahapFND-14 — Penegakan dan pembersihan
 
@@ -984,7 +1017,7 @@ di UI tanpa membuka ulang halaman.
 
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets`: bersih.
 - [ ] `cargo test --lib`: lolos, termasuk semua test baru.
-- [ ] `npm run lint`, `vue-tsc --build`, `vite build`: lolos.
+- [ ] `npm run lint`, `vue-tsc --build`, `vite build`, `npm run test:unit`: lolos.
 - [ ] Cek otomatis TahapFND-14: lolos.
 - [ ] Tes regresi manual di app (`npm run tauri dev`). Semua perilaku harus sama seperti v3.7,
       kecuali perbaikan yang disebut di bagian atas dokumen:
@@ -1052,7 +1085,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapFND-10 | Selesai (2026-11-30), cek manual di app belum | `db_profiles::switch` (urutan dan rollback sama persis, kunci `db_profile` + `service:mariadb` + `config:connections`) dengan seam lokal `ProfileSystem`. `add_profile`/`remove_profile`. Aksi koneksi (`test`, `add_connection`, `remove_connection`, `set_connection_password`, `use_connection`, `use_local`) pindah ke service. Tidak ada lagi `commands::` di `services/`. `cargo test --lib`: 791 lolos, 66 di-ignore. Clippy dan vue-tsc bersih |
 | TahapFND-11 | Selesai (2026-11-30), cek manual di app belum | Aksi dev server, `settings::update` dengan `protected_from` (MCP tidak bisa mengubah `shareUsageData`) dan seam `ctx.autostart`, `doctor::check_project`, `share`, `support::submit`, role PostgreSQL, dan perintah buka folder/link pindah ke service. Odoo memakai `lifecycle::start_unreported`/`stop_unreported`. Semua command di tabel temuan A tipis (terpanjang 11 baris, mapping form). `cargo test --lib`: 796 lolos, 66 di-ignore. Clippy dan vue-tsc bersih |
 | TahapFND-12 | Selesai (2026-11-30), cek manual di app belum | `services::logs` (buffer 1.000 baris per sumber, `seq` global, level dihitung di Rust), `ProcessService` menulis ke buffer sebelum sink, tail dev server diganti `after(id, spawn_seq)`, command `log_backlog`, sumber file `nginx/error.log` dan `sqlserver/error.log`, store `logs` memuat backlog lalu lanjut dari event tanpa dobel. Klasifikasi Rust = JS lama di 38 baris contoh. `cargo test --lib`: 811 lolos, 66 di-ignore. Clippy, fmt, lint, vue-tsc, dan vite build bersih |
-| TahapFND-13 | Belum | |
+| TahapFND-13 | Selesai (2026-12-01), cek manual di app belum | `useActivity` di `App.vue` me-refetch store per domain untuk aktivitas pelaku selain `Ui`, digabung per jendela 300 ms. `service://changed` ikut lewat penjadwal yang sama (masih dibutuhkan untuk teks "oleh supervisor" selama proses berjalan). Test frontend pertama: `npm run test:unit` (`node --test`, tanpa dependensi baru), 9 lolos. Lint, vue-tsc, dan vite build bersih |
 | TahapFND-14 | Belum | |
 | TahapFND-15 | Belum | |
 | TahapFND-16 | Belum | |
@@ -1060,5 +1093,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 ## Ditunda
 
 - [ ] Tombol batal di UI untuk install versi (backend-nya sudah siap di TahapFND-05).
-- [ ] Menghapus event `service://changed` setelah semua pendengar pindah ke `activity://new`
-      (setelah v3.9).
+- [ ] Menghapus event `service://changed` setelah v3.9. Kiriman dari supervisor sudah tergantikan
+      `activity://new`, tapi kiriman dari `lifecycle::with_service` saat kunci diambil perlu
+      pengganti dulu (misalnya event `ops://held`), karena itu sinyal "sedang di-… oleh …" selama
+      operasinya berjalan (lihat TahapFND-13).

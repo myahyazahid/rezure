@@ -175,7 +175,7 @@ export const UI_SCALES = [90, 100, 110, 125] as const
 
 const DEFAULTS: AppearanceSettings = {
   mode: 'light',
-  theme: 'rezure',
+  theme: 'lavender',
   showDecoration: true,
   brightness: ADJUSTMENTS.brightness.default,
   saturation: ADJUSTMENTS.saturation.default,

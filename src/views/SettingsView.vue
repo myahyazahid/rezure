@@ -11,6 +11,7 @@ const settingsStore = useSettingsStore()
 onActivated(() => {
   settingsStore.fetchAll()
   settingsStore.fetchStoragePaths()
+  settingsStore.fetchEditors()
 })
 
 function onPortChange(event: Event) {
@@ -128,6 +129,68 @@ const PATH_ROWS = [
             />
           </button>
         </div>
+      </div>
+    </div>
+
+    <div class="mt-6">
+      <h2 class="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Code editor</h2>
+      <p class="mt-0.5 text-xs text-neutral-500">
+        What the editor button on each project opens its folder in.
+      </p>
+
+      <div
+        role="radiogroup"
+        aria-label="Code editor"
+        class="glass mt-3 grid grid-cols-2 gap-2 rounded-2xl p-3 sm:grid-cols-3"
+      >
+        <button
+          v-for="editor in settingsStore.editors"
+          :key="editor.id"
+          type="button"
+          role="radio"
+          :aria-checked="settingsStore.codeEditor === editor.id"
+          class="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition"
+          :class="
+            settingsStore.codeEditor === editor.id
+              ? 'glass-selected ring-2 ring-accent-500/60'
+              : 'glass-ghost'
+          "
+          :title="
+            editor.installed
+              ? `Open projects in ${editor.name}`
+              : `${editor.name} wasn't found on this machine - projects will open in it once it's installed`
+          "
+          @click="settingsStore.setCodeEditor(editor.id)"
+        >
+          <img v-if="editor.icon" :src="editor.icon" alt="" class="h-5 w-5 shrink-0" />
+          <svg
+            v-else
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            class="h-5 w-5 shrink-0 text-neutral-400"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"
+            />
+          </svg>
+          <span class="min-w-0">
+            <span
+              class="block truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100"
+            >
+              {{ editor.name }}
+            </span>
+            <span class="block text-xs text-neutral-500">
+              {{ editor.installed ? 'Installed' : 'Not found' }}
+            </span>
+          </span>
+        </button>
+        <p v-if="!settingsStore.editors.length" class="col-span-full p-1 text-xs text-neutral-400">
+          Looking for installed editors…
+        </p>
       </div>
     </div>
 

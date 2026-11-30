@@ -59,7 +59,7 @@ use serde::Serialize;
 use super::{connections, database, mssql, postgres, postgres_client, secrets};
 use crate::config::connections::ServerKind;
 use crate::utils::error::AppError;
-use crate::utils::exe_icon;
+use crate::utils::{exe_icon, install_locations};
 
 /// Opens the process in its own console window instead of inheriting
 /// Rezure's (which, as a GUI app, doesn't have one).
@@ -82,9 +82,9 @@ pub struct DbClientInfo {
 
 /// Where a client might be installed, and what it's called.
 ///
-/// `locations` are checked in order and may contain a single `*`, which
-/// matches one path segment — enough for the versioned install folders
-/// (`MySQL Workbench 8.0 CE`) without pulling in a glob crate.
+/// `locations` are checked in order, in `utils::install_locations`'s
+/// format: a `$VAR` prefix, and at most one `*` for a versioned install
+/// folder (`MySQL Workbench 8.0 CE`).
 struct Candidate {
     id: &'static str,
     name: &'static str,
@@ -202,46 +202,8 @@ const CLI_ID: &str = "mariadb-cli";
 /// PostgreSQL's fallback: `psql` from an installed PostgreSQL build.
 const PSQL_ID: &str = "psql-cli";
 
-fn expand(location: &str) -> Option<PathBuf> {
-    let (var, rest) = match location {
-        l if l.starts_with("$LOCALAPPDATA\\") => (dirs::data_local_dir()?, &l[14..]),
-        l if l.starts_with("$PROGRAMFILESX86\\") => (
-            PathBuf::from(std::env::var_os("ProgramFiles(x86)")?),
-            &l[17..],
-        ),
-        l if l.starts_with("$PROGRAMFILES\\") => {
-            (PathBuf::from(std::env::var_os("ProgramFiles")?), &l[14..])
-        }
-        l => (PathBuf::new(), l),
-    };
-    Some(var.join(rest))
-}
-
-/// Resolves a location to a real file, expanding a single `*` segment by
-/// listing its parent. Returns the first match — a machine with two
-/// Workbench versions gets one of them, not an error.
-fn resolve(location: &str) -> Option<PathBuf> {
-    let path = expand(location)?;
-    let text = path.to_str()?;
-
-    let Some((before, after)) = text.split_once('*') else {
-        return path.is_file().then_some(path);
-    };
-
-    let parent = Path::new(before.trim_end_matches(['\\', '/']));
-    let tail = after.trim_start_matches(['\\', '/']);
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(parent)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path().join(tail))
-        .filter(|candidate| candidate.is_file())
-        .collect();
-    matches.sort();
-    matches.pop()
-}
-
 fn locate(candidate: &Candidate) -> Option<PathBuf> {
-    candidate.locations.iter().find_map(|l| resolve(l))
+    install_locations::first(candidate.locations)
 }
 
 /// What the Databases page is reading, as a client on this machine would
@@ -1097,19 +1059,6 @@ mod tests {
                 "{id} must not claim to open a schema it can't"
             );
         }
-    }
-
-    /// The Laragon entries carry no `$VAR` prefix — they must come through
-    /// `expand` untouched, not be dropped or re-rooted.
-    #[test]
-    fn a_literal_location_expands_to_itself() {
-        let literal = r"C:\laragon\bin\heidisql\heidisql.exe";
-        assert_eq!(expand(literal), Some(PathBuf::from(literal)));
-    }
-
-    #[test]
-    fn a_location_with_no_wildcard_that_does_not_exist_resolves_to_nothing() {
-        assert!(resolve(r"$PROGRAMFILES\DefinitelyNotInstalled9f3a\nope.exe").is_none());
     }
 
     /// Prints what's actually installed on this machine. Run with:

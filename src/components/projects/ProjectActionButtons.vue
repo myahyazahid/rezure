@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useDevServersStore } from '@/stores/devServers'
+import { useSettingsStore } from '@/stores/settings'
 import TechIcon from '@/components/common/TechIcon.vue'
 
 const props = defineProps<{
@@ -16,6 +17,16 @@ const props = defineProps<{
 
 const store = useProjectsStore()
 const devServers = useDevServersStore()
+const settings = useSettingsStore()
+
+/** The editor chosen in Settings; `null` until its list has loaded. */
+const editor = computed(() => settings.currentEditor)
+const editorTitle = computed(() => {
+  const name = editor.value?.name ?? 'your code editor'
+  return editor.value && !editor.value.installed
+    ? `Open in ${name} - it wasn't found on this machine (change the editor in Settings)`
+    : `Open this folder in ${name} (change the editor in Settings)`
+})
 
 /** A `proxy` project's dev server, as the Open button shows it. */
 const devStatus = computed(() => (props.devServer ? devServers.statusOf(props.projectId) : null))
@@ -142,52 +153,6 @@ function onShareClick() {
       </svg>
     </button>
 
-    <button
-      type="button"
-      :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
-      :title="`Open ${props.path} in Explorer`"
-      @click="store.openFolder(props.projectId)"
-    >
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        class="h-3.5 w-3.5"
-      >
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          d="M3 7a2 2 0 0 1 2-2h3.6l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"
-        />
-      </svg>
-    </button>
-
-    <!-- Runs `php -m` on demand, never on render: one process per project
-         per page visit would be the wrong trade for a question nobody asked
-         yet. -->
-    <button
-      type="button"
-      :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
-      title="Check this project's PHP extension requirements"
-      @click="store.runDoctor(props.projectId)"
-    >
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        class="h-3.5 w-3.5"
-      >
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          d="M6 3v6a4 4 0 0 0 8 0V3M10 17a4 4 0 0 0 8 0v-2"
-        />
-        <circle cx="18" cy="13" r="2" />
-      </svg>
-    </button>
-
     <!-- Pins this project to its own PHP version, distinct from the global
          Switch. The PHP logo says which runtime at a glance: grey while it
          follows the global version, in PHP's own colour on an accent fill
@@ -222,6 +187,58 @@ function onShareClick() {
       <TechIcon id="node" :size="14" :mono="!props.nodeVersion" />
     </button>
 
+    <!-- Opens the folder in the editor chosen in Settings (VS Code unless
+         changed), shown by that editor's own icon, read out of its .exe.
+         A generic code glyph stands in until the list has loaded, or when
+         the editor isn't installed. -->
+    <button
+      type="button"
+      :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
+      :title="editorTitle"
+      @click="store.openEditor(props.projectId)"
+    >
+      <img v-if="editor?.icon" :src="editor.icon" alt="" class="h-4 w-4" />
+      <svg
+        v-else
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="h-3.5 w-3.5"
+      >
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"
+        />
+      </svg>
+    </button>
+
+    <!-- Runs `php -m` on demand, never on render: one process per project
+         per page visit would be the wrong trade for a question nobody asked
+         yet. -->
+    <button
+      type="button"
+      :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
+      title="Check this project's PHP extension requirements"
+      @click="store.runDoctor(props.projectId)"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="h-3.5 w-3.5"
+      >
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          d="M6 3v6a4 4 0 0 0 8 0V3M10 17a4 4 0 0 0 8 0v-2"
+        />
+        <circle cx="18" cy="13" r="2" />
+      </svg>
+    </button>
+
     <button
       type="button"
       :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
@@ -237,6 +254,27 @@ function onShareClick() {
       >
         <rect x="3" y="4" width="18" height="16" rx="2" />
         <path stroke-linecap="round" stroke-linejoin="round" d="m7 9 3 3-3 3M13 15h4" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      :class="[ICON_BUTTON_CLASS, 'glass-ghost']"
+      :title="`Open ${props.path} in Explorer`"
+      @click="store.openFolder(props.projectId)"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="h-3.5 w-3.5"
+      >
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          d="M3 7a2 2 0 0 1 2-2h3.6l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"
+        />
       </svg>
     </button>
   </div>

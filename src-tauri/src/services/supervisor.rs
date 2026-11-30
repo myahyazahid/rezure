@@ -229,8 +229,9 @@ pub fn spawn(app: AppHandle) {
                     report(&app, &ctx, event);
                     record_activity(&ctx, event);
                 }
-                // Kept for the frontend until its stores listen to
-                // `activity://new` instead (TahapFND-13).
+                // The frontend already refetches from the entries above
+                // (`useActivity`, TahapFND-13). Still sent through v3.8 for
+                // compatibility; removed once nothing listens (after v3.9).
                 if let Err(err) = app.emit(CHANGED_EVENT, ()) {
                     log::warn!("failed to emit {CHANGED_EVENT}: {err}");
                 }

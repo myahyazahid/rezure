@@ -1,7 +1,13 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import type { Settings, SettingsPatch, StoragePaths } from '@/types/settings'
+import type {
+  CodeEditor,
+  CodeEditorInfo,
+  Settings,
+  SettingsPatch,
+  StoragePaths,
+} from '@/types/settings'
 
 function errorMessage(e: unknown): string {
   if (typeof e === 'string') return e
@@ -20,6 +26,15 @@ export const useSettingsStore = defineStore('settings', () => {
   const keepInTrayOnClose = ref(false)
   const notifyOnCrash = ref(false)
   const autoWriteHosts = ref(false)
+  /** The editor a project's "Open in editor" button opens it in. */
+  const codeEditor = ref<CodeEditor>('vscode')
+  /** Every editor Rezure can open a project in, with which are installed. */
+  const editors = ref<CodeEditorInfo[]>([])
+  /** The chosen editor's entry, for its name and icon. `null` until
+   *  `fetchEditors` has run. */
+  const currentEditor = computed(
+    () => editors.value.find((editor) => editor.id === codeEditor.value) ?? null,
+  )
   /** Service ids started as soon as Rezure opens. */
   const startOnLaunch = ref<string[]>([])
   /** Whether `fetchAll` has run — the Services page reads `startOnLaunch`
@@ -39,6 +54,7 @@ export const useSettingsStore = defineStore('settings', () => {
     notifyOnCrash.value = settings.notifyOnCrash
     autoWriteHosts.value = settings.autoWriteHosts
     startOnLaunch.value = settings.startOnLaunch
+    codeEditor.value = settings.codeEditor
     loaded.value = true
   }
 
@@ -57,6 +73,18 @@ export const useSettingsStore = defineStore('settings', () => {
       // Informational only — a Settings page that can't show its "where
       // things live" panel shouldn't otherwise be unusable.
       storagePaths.value = null
+    }
+  }
+
+  /** Re-checked on every visit to Settings and Projects, so an editor
+   *  installed while Rezure is open shows up without a restart. */
+  async function fetchEditors() {
+    try {
+      editors.value = await invoke<CodeEditorInfo[]>('list_code_editors')
+    } catch {
+      // The button still works without the list - it just shows a generic
+      // glyph and name.
+      editors.value = []
     }
   }
 
@@ -91,6 +119,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const setKeepInTrayOnClose = (enabled: boolean) => update({ keepInTrayOnClose: enabled })
   const setNotifyOnCrash = (enabled: boolean) => update({ notifyOnCrash: enabled })
   const setAutoWriteHosts = (enabled: boolean) => update({ autoWriteHosts: enabled })
+  const setCodeEditor = (editor: CodeEditor) => update({ codeEditor: editor })
 
   return {
     defaultPort,
@@ -101,17 +130,22 @@ export const useSettingsStore = defineStore('settings', () => {
     notifyOnCrash,
     autoWriteHosts,
     startOnLaunch,
+    codeEditor,
+    editors,
+    currentEditor,
     loaded,
     storagePaths,
     error,
     saving,
     fetchAll,
     fetchStoragePaths,
+    fetchEditors,
     setDefaultPort,
     setStartWithWindows,
     setKeepInTrayOnClose,
     setNotifyOnCrash,
     setAutoWriteHosts,
+    setCodeEditor,
     setServiceStartsOnLaunch,
   }
 })

@@ -1,4 +1,4 @@
-# 140 commands
+# 142 commands
 binaries::pub fn list_binaries() -> Vec<BinaryStatus>
 binaries::pub async fn install_binary(app: AppHandle, id: String, accept_license: Option<bool>) -> Result<BinaryStatus, AppError>
 binaries::pub async fn list_localdb_releases() -> Result<Vec<msi::LocalDbRelease>, AppError>
@@ -103,6 +103,7 @@ projects::pub async fn create_project(name: String, template: String, app: AppHa
 projects::pub async fn open_project_site(id: String, app: AppHandle) -> Result<(), AppError>
 projects::pub fn open_project_folder(id: String, app: AppHandle) -> Result<(), AppError>
 projects::pub fn open_project_terminal(id: String, app: AppHandle) -> Result<(), AppError>
+projects::pub fn open_project_editor(id: String, app: AppHandle) -> Result<(), AppError>
 projects::pub fn preview_project_link(path: String, framework: Option<String>, docroot: Option<String>) -> Result<projects::LinkPreview, AppError>
 projects::pub fn link_project(path: String, name: Option<String>, domain: Option<String>, framework: Option<String>, docroot: Option<String>, app: AppHandle) -> Result<(), AppError>
 projects::pub fn unlink_project(id: String, app: AppHandle) -> Result<(), AppError>
@@ -128,6 +129,7 @@ services::pub async fn recreate_localdb_instance(app: AppHandle) -> Result<Servi
 services::pub async fn switch_localdb_release(id: String, app: AppHandle) -> Result<ServiceInfo, AppError>
 settings::pub fn get_settings(app: AppHandle) -> Result<Settings, AppError>
 settings::pub fn update_settings(patch: SettingsPatch, app: AppHandle) -> Result<Settings, AppError>
+settings::pub fn list_code_editors() -> Result<Vec<EditorInfo>, AppError>
 settings::pub fn storage_paths() -> Result<StoragePaths, AppError>
 share::pub async fn share_project(id: String, app: AppHandle) -> Result<String, AppError>
 share::pub fn stop_sharing(id: String, app: AppHandle) -> Result<(), AppError>

@@ -106,13 +106,14 @@ export const useProjectsStore = defineStore('projects', () => {
   }
 
   /**
-   * Hands a project to the browser / Explorer / a terminal. Only the
+   * Hands a project to the browser / Explorer / a terminal / an editor. Only the
    * project id crosses the IPC boundary — Rust resolves it back to a real
    * scanned project and decides what to actually open, so nothing here
    * needs to build a URL or a shell command.
    */
   async function launch(
-    command: 'open_project_site' | 'open_project_folder' | 'open_project_terminal',
+    command:
+      'open_project_site' | 'open_project_folder' | 'open_project_terminal' | 'open_project_editor',
     id: string,
   ) {
     openError.value = null
@@ -156,6 +157,8 @@ export const useProjectsStore = defineStore('projects', () => {
 
   const openFolder = (id: string) => launch('open_project_folder', id)
   const openTerminal = (id: string) => launch('open_project_terminal', id)
+  /** Opens the folder in the editor chosen in Settings (VS Code by default). */
+  const openEditor = (id: string) => launch('open_project_editor', id)
 
   /**
    * Reads a project's `ext-*` requirements back against the active PHP.
@@ -557,6 +560,7 @@ export const useProjectsStore = defineStore('projects', () => {
     openSite,
     openFolder,
     openTerminal,
+    openEditor,
     fetchTemplateInfo,
     createProject,
     shareUrls,

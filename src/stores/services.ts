@@ -1,11 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 import type { LocalDbHealth, ManagedService, PortHolder, ServiceInfo } from '@/types/service'
-
-// Keep in sync with `CHANGED_EVENT` in src-tauri/src/services/supervisor.rs
-const CHANGED_EVENT = 'service://changed'
 
 // Keep in sync with `SERVICE_ID` in src-tauri/src/services/mssql_localdb.rs
 export const LOCALDB_SERVICE_ID = 'sqlserver'
@@ -37,12 +33,8 @@ export const useServicesStore = defineStore('services', () => {
     }
   }
 
-  // The backend noticed a crash, restarted a service or gave up on one
-  // without the UI asking — refetch so a dead PHP doesn't still read as
-  // Running.
-  listen(CHANGED_EVENT, () => {
-    fetchAll()
-  })
+  // A crash, a restart by the supervisor or a service started at launch
+  // reaches this list through `useActivity`, which refetches it.
 
   async function withPending(id: string, action: () => Promise<ServiceInfo>) {
     pendingIds.value.add(id)

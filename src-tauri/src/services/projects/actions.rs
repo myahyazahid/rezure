@@ -26,7 +26,9 @@ use crate::services::dev_servers::{self, DevSpec};
 use crate::services::frameworks::{self, FrameworkCatalog, ServeProfile};
 use crate::services::ops_lock::{self, Mode, OpsGuard};
 use crate::services::runtime::Runtime;
-use crate::services::{launcher, lifecycle, project_stack, scaffold, telemetry, ServiceStatus};
+use crate::services::{
+    editors, launcher, lifecycle, project_stack, scaffold, telemetry, ServiceStatus,
+};
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
 
@@ -542,6 +544,17 @@ pub fn open_terminal(ctx: &Ctx, project: &str) -> Result<(), AppError> {
     let project = resolve(ctx, project)?;
     let (php_pin, node_pin) = terminal_pins(ctx, &project.id);
     launcher::open_terminal(&project.id, php_pin.as_deref(), node_pin.as_deref())?;
+    mark_opened(ctx, &project.id);
+    Ok(())
+}
+
+/// Opens the project folder in the code editor chosen in Settings (VS Code
+/// unless changed) — see `services::editors`. The folder comes from the
+/// scan, never from the caller.
+pub fn open_editor(ctx: &Ctx, project: &str) -> Result<(), AppError> {
+    let project = resolve(ctx, project)?;
+    let editor = lock(&ctx.settings.0).code_editor;
+    editors::open(editor, std::path::Path::new(&project.path))?;
     mark_opened(ctx, &project.id);
     Ok(())
 }

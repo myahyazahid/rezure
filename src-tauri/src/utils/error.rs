@@ -124,6 +124,17 @@ pub enum AppError {
     #[error("couldn't open {target}: {reason}")]
     OpenFailed { target: String, reason: String },
 
+    /// The code editor chosen in Settings isn't on this machine.
+    /// `installed` lists the ones that are, for the message.
+    #[error(
+        "{editor} wasn't found on this machine - install it, or choose another editor in Settings{}",
+        found_editors(installed)
+    )]
+    EditorNotFound {
+        editor: String,
+        installed: Vec<String>,
+    },
+
     #[error(
         "\"{name}\" isn't a valid {kind} name - use letters, digits, underscores and hyphens only"
     )]
@@ -398,6 +409,16 @@ fn choices(available: &[String]) -> String {
     }
 }
 
+/// The editors that are installed, appended to [`AppError::EditorNotFound`]:
+/// ` (found: Cursor, Zed)`. Empty when there are none.
+fn found_editors(installed: &[String]) -> String {
+    if installed.is_empty() {
+        String::new()
+    } else {
+        format!(" (found: {})", installed.join(", "))
+    }
+}
+
 /// Serialized as its `Display` message (the `#[error("...")]` text) rather
 /// than its structural data, so a rejected `invoke()` on the frontend gets
 /// a message it can show directly instead of `{ "PortInUse": { ... } }`.
@@ -448,6 +469,7 @@ impl AppError {
             Self::ProjectNotFound { .. } => "ProjectNotFound",
             Self::ProjectDeleteFailed { .. } => "ProjectDeleteFailed",
             Self::OpenFailed { .. } => "OpenFailed",
+            Self::EditorNotFound { .. } => "EditorNotFound",
             Self::InvalidDatabaseName { .. } => "InvalidDatabaseName",
             Self::DatabaseQueryFailed { .. } => "DatabaseQueryFailed",
             Self::TunnelFailed { .. } => "TunnelFailed",

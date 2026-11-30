@@ -21,6 +21,7 @@ pub mod dev_servers;
 pub mod doctor;
 pub mod donate;
 pub mod donate_images;
+pub mod editors;
 pub mod frameworks;
 pub mod hosts;
 pub mod installs;
