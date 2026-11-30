@@ -897,33 +897,52 @@ pub fn import_sql(name: &str, file: &Path) -> Result<(), AppError> {
 
 /// Creates database `name` — see [`create_database`].
 pub fn create(ctx: &Ctx, name: &str, collation: &str, actor: Actor) -> Result<(), AppError> {
-    let result = create_database(name, collation);
-    lifecycle::record(ctx, actor, Domain::Databases, "create", name, &result);
-    result
+    recorded(ctx, actor, "create", name, || {
+        create_database(name, collation)
+    })
 }
 
 /// Deletes database `name` — see [`drop_database`], which refuses it on a
 /// server Rezure doesn't run.
 pub fn delete(ctx: &Ctx, name: &str, actor: Actor) -> Result<(), AppError> {
-    let result = drop_database(name);
-    lifecycle::record(ctx, actor, Domain::Databases, "drop", name, &result);
-    result
+    recorded(ctx, actor, "drop", name, || drop_database(name))
 }
 
 /// Dumps `name` — see [`export_database`] — reporting through a fresh
 /// `Progress` for `actor`, and returns the file written. A cancelled export
 /// is recorded as failed.
 pub fn export(ctx: &Ctx, name: &str, actor: Actor) -> Result<PathBuf, AppError> {
-    let result = export_database(&ctx.progress(actor.clone()), name);
-    lifecycle::record(ctx, actor, Domain::Databases, "export", name, &result);
-    result
+    export_with(ctx, name, actor, export_database)
+}
+
+/// [`export`], with the dump passed in, so a test can check what it's
+/// handed without a server.
+fn export_with(
+    ctx: &Ctx,
+    name: &str,
+    actor: Actor,
+    dump: impl FnOnce(&Progress, &str) -> Result<PathBuf, AppError>,
+) -> Result<PathBuf, AppError> {
+    let progress = ctx.progress(actor.clone());
+    recorded(ctx, actor, "export", name, || dump(&progress, name))
 }
 
 /// Loads `file` into `name` — see [`import_sql`]. Recorded without the
 /// file's path.
 pub fn import(ctx: &Ctx, name: &str, file: &Path, actor: Actor) -> Result<(), AppError> {
-    let result = import_sql(name, file);
-    lifecycle::record(ctx, actor, Domain::Databases, "import", name, &result);
+    recorded(ctx, actor, "import", name, || import_sql(name, file))
+}
+
+/// Runs `action` on database `name` and records how it went.
+fn recorded<T>(
+    ctx: &Ctx,
+    actor: Actor,
+    operation: &str,
+    name: &str,
+    action: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let result = action();
+    lifecycle::record(ctx, actor, Domain::Databases, operation, name, &result);
     result
 }
 
@@ -1384,6 +1403,39 @@ pub fn open_dumps_dir() -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A successful action is recorded as done, and an export reports
+    /// through a `Progress` of its own carrying who asked.
+    #[test]
+    fn a_database_action_that_works_is_recorded_and_an_export_tagged() {
+        use crate::services::activity::Outcome;
+
+        let (ctx, _) = Ctx::for_test(super::super::ServiceManager::new(Vec::new()));
+        let mcp = Actor::Mcp {
+            client: "test".to_string(),
+        };
+
+        let mut tagged = None;
+        let dump = export_with(&ctx, "shop", mcp.clone(), |progress, name| {
+            tagged = Some((progress.actor().clone(), name.to_string()));
+            Ok(PathBuf::from("shop.sql"))
+        })
+        .unwrap();
+        recorded(&ctx, Actor::Ui, "create", "blog", || Ok(())).unwrap();
+
+        assert_eq!(dump, PathBuf::from("shop.sql"));
+        assert_eq!(tagged, Some((mcp.clone(), "shop".to_string())));
+        let entries = ctx.activity.after(0);
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.action.as_str(), e.target.as_str()))
+            .collect();
+        assert_eq!(seen, [("export", "shop"), ("create", "blog")]);
+        assert_eq!(entries[0].actor, mcp);
+        assert!(entries
+            .iter()
+            .all(|e| e.domain == Domain::Databases && matches!(e.outcome, Outcome::Done)));
+    }
 
     /// The action functions validate before any server is asked, and record
     /// a refusal like any other failure, under `Databases` with who asked.

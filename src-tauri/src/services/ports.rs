@@ -282,20 +282,6 @@ fn label_for(path: Option<&str>) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-/// Stops whatever is listening on `port`: kills a process, or stops a
-/// Windows service through a UAC prompt — with `disable_autostart`, also
-/// setting it to start Manually so it doesn't take the port back at the next
-/// boot.
-///
-/// Refuses a system process outright rather than failing obscurely, and
-/// re-reads the holder instead of trusting a pid (or a service name) the
-/// caller passed in — the process may have exited on its own between being
-/// shown and being killed, and a recycled pid would mean killing something
-/// unrelated.
-///
-/// A port can have more than one holder — one process on `127.0.0.1` and
-/// another on `::1` — so this goes round again for the next one, a few
-/// times at most.
 /// The Services page's "take the port back": [`reclaim`]s `port`, then
 /// reports who (if anyone) still holds it. Recorded with whatever held it,
 /// since stopping someone else's process is worth knowing about later.
@@ -319,6 +305,20 @@ pub fn free(
     Ok(holder(port))
 }
 
+/// Stops whatever is listening on `port`: kills a process, or stops a
+/// Windows service through a UAC prompt — with `disable_autostart`, also
+/// setting it to start Manually so it doesn't take the port back at the next
+/// boot.
+///
+/// Refuses a system process outright rather than failing obscurely, and
+/// re-reads the holder instead of trusting a pid (or a service name) the
+/// caller passed in — the process may have exited on its own between being
+/// shown and being killed, and a recycled pid would mean killing something
+/// unrelated.
+///
+/// A port can have more than one holder — one process on `127.0.0.1` and
+/// another on `::1` — so this goes round again for the next one, a few
+/// times at most.
 pub fn reclaim(port: u16, disable_autostart: bool) -> Result<(), AppError> {
     let mut stopped: Vec<u32> = Vec::new();
     for _ in 0..3 {
@@ -434,6 +434,31 @@ pub fn holder_path(holder: &PortHolder) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// Freeing a port nobody holds changes nothing and is still recorded,
+    /// without a holder. (A held port means killing a real process, which
+    /// stays a manual check.)
+    #[test]
+    fn freeing_a_free_port_is_recorded_without_a_holder() {
+        use crate::services::activity::Outcome;
+        use crate::services::ServiceManager;
+
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+
+        let left = free(&ctx, port, false, Actor::Ui).unwrap();
+
+        assert!(left.is_none());
+        let entries = ctx.activity.after(0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "free_port");
+        assert_eq!(entries[0].target, port.to_string());
+        assert_eq!(entries[0].detail, None);
+        assert!(matches!(entries[0].outcome, Outcome::Done));
+    }
 
     #[test]
     fn netstat_rows_are_parsed_and_everything_else_skipped() {

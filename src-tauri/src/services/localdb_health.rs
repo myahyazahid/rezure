@@ -173,17 +173,21 @@ pub fn start_failure(reason: String, since: SystemTime) -> AppError {
     }
 }
 
-/// Sets Microsoft's registry workaround through one UAC prompt, then reads
-/// the disk check again. Takes effect after Windows restarts.
-///
-/// The key is only created when it's missing: `New-Item -Force` on a
-/// registry key that already exists recreates it empty, which would drop
-/// any other value someone set there.
 /// [`apply_sector_fix`], reported as an `error.report` when it fails for
 /// the user, and recorded either way. Windows has to restart before it
 /// takes effect.
 pub fn fix_disk(ctx: &Ctx, actor: Actor) -> Result<LocalDbHealth, AppError> {
-    let result = apply_sector_fix();
+    fix_disk_with(ctx, actor, apply_sector_fix)
+}
+
+/// [`fix_disk`], with the registry change passed in: the real one needs a
+/// UAC prompt, so a test hands in its own.
+fn fix_disk_with<T>(
+    ctx: &Ctx,
+    actor: Actor,
+    apply: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let result = apply();
     if let Err(err) = &result {
         if actor == Actor::Ui {
             ctx.record_error(err, "localdb.fix_disk", mssql_localdb::SERVICE_ID);
@@ -202,6 +206,12 @@ pub fn fix_disk(ctx: &Ctx, actor: Actor) -> Result<LocalDbHealth, AppError> {
     result
 }
 
+/// Sets Microsoft's registry workaround through one UAC prompt, then reads
+/// the disk check again. Takes effect after Windows restarts.
+///
+/// The key is only created when it's missing: `New-Item -Force` on a
+/// registry key that already exists recreates it empty, which would drop
+/// any other value someone set there.
 pub fn apply_sector_fix() -> Result<LocalDbHealth, AppError> {
     let key = quote_ps(&format!(r"HKLM:\{NVME_KEY}"));
     let statements = format!(
@@ -463,6 +473,46 @@ fn logged_errors(log: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed fix is reported to telemetry only when the user asked for
+    /// it, and recorded in the activity stream whoever did.
+    #[test]
+    fn a_failed_fix_is_reported_for_the_user_only_and_always_recorded() {
+        use crate::services::activity::Outcome;
+        use crate::services::ServiceManager;
+
+        let cancelled = || -> Result<(), AppError> { Err(AppError::LocalDbFixCancelled) };
+
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        assert!(fix_disk_with(&ctx, Actor::Ui, cancelled).is_err());
+        let reported = sink.telemetry();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].event_type, "error.report");
+        assert_eq!(
+            reported[0].event_name.as_deref(),
+            Some("LocalDbFixCancelled")
+        );
+
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let mcp = Actor::Mcp {
+            client: "test".to_string(),
+        };
+        assert!(fix_disk_with(&ctx, mcp, cancelled).is_err());
+        assert!(sink.telemetry().is_empty());
+        let entries = ctx.activity.after(0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].domain, Domain::LocalDb);
+        assert_eq!(entries[0].action, "fix_disk");
+        assert!(matches!(entries[0].outcome, Outcome::Failed { .. }));
+
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        fix_disk_with(&ctx, Actor::Ui, || Ok(())).unwrap();
+        assert!(
+            sink.telemetry().is_empty(),
+            "a fix that works isn't reported"
+        );
+        assert!(matches!(ctx.activity.after(0)[0].outcome, Outcome::Done));
+    }
 
     #[test]
     fn a_4k_or_smaller_disk_is_fine_whatever_the_log_says() {

@@ -12,8 +12,8 @@ The project is designed to be **sustainable and community-maintained** — clean
 
 Read these before making non-trivial changes:
 - [`docs/v1/architecture.md`](docs/v1/architecture.md) — technical foundation & design decisions
-- [`docs/roadmap.md`](docs/roadmap.md) — what's in scope for the current version vs future versions
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — coding conventions & PR process
+- [`docs/roadmap.md`](docs/v1/roadmap.md) — what's in scope for the current version vs future versions
+- [`CONTRIBUTING.md`](contributing.md) — coding conventions & PR process
 
 ---
 
@@ -75,7 +75,7 @@ These decisions were made deliberately — don't work around them without discus
 3. **Every Tauri command returns a serializable `Result`**, so the frontend can show a real error message, not a generic failure.
 4. **Config is a single source of truth**, loaded once into Tauri managed state (`AppState`), not re-read from disk on every action.
 5. **Business logic stays in Rust.** Vue components/composables call `invoke()` and render — they do not duplicate service-management or file-editing logic.
-6. **Structured logging via `tracing`**, not `println!`/`console.log` for anything beyond quick local debugging.
+6. **Logging through the `log` crate** (`log::info!`, `log::warn!`, …), not `println!`/`console.log` for anything beyond quick local debugging. Output goes through `tauri-plugin-log`, which is only installed in debug builds.
 7. **Schema changes go through migrations** (`sqlx migrate`/`refinery`), never hand-edited on a live schema.
 
 See [`docs/v1/architecture.md`](docs/v1/architecture.md) for the reasoning behind each.
@@ -105,7 +105,7 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `f
 - Don't add a new service integration without going through the `Service` trait
 - Don't bundle new large binaries into the repo — portable binaries are handled via on-demand download (see roadmap v1 Phase 2 notes), not committed to git
 - Don't introduce a second state-management pattern on the frontend — Pinia only
-- Don't add features out of scope for the current version — check [`docs/roadmap.md`](docs/roadmap.md) before implementing something that belongs in a later phase
+- Don't add features out of scope for the current version — check [`docs/roadmap.md`](docs/v1/roadmap.md) before implementing something that belongs in a later phase
 - Don't concatenate user input (project names, paths) directly into shell commands or generated config files — sanitize/escape to avoid injection
 
 ---

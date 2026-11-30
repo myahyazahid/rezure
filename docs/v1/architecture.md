@@ -92,7 +92,7 @@ v3.8 (`docs/v3/rezure-app-v3.8-phases-tasks.md`) moved every action there. Befor
 7. **Shared resources change only under `ops_lock`.** Don't rely on the main thread as a queue: a command may go from sync to `async` only once everything it touches is behind a key.
 8. **Keys are taken once, at the action function's edge, for everything it needs.** Helpers inside assume they're held and never take them again: the lock isn't reentrant.
 
-`src-tauri/src/architecture.rs` checks what a test can on every `cargo test --lib`. It reads the crate's shipping source and fails with each offending `file:line` if anything outside `commands/` names `commands` (rule 2), if a command names `ServiceManager`/`SettingsState`/`DbState` or records telemetry (rule 1), or if a lock is unwrapped outside tests (§2). The rest is the PR checklist in [`CONTRIBUTING.md`](../../CONTRIBUTING.md#-commands-and-action-functions).
+`src-tauri/src/architecture.rs` checks what a test can on every `cargo test --lib`. It reads the crate's shipping source and fails with each offending `file:line` if anything outside `commands/` names `commands` (rule 2), if a command names `ServiceManager`/`SettingsState`/`DbState` or records telemetry (rule 1), or if a lock is unwrapped outside tests (§2). The rest is the PR checklist in [`CONTRIBUTING.md`](../../contributing.md#-commands-and-action-functions).
 
 ### The action context (`Ctx`)
 
@@ -166,7 +166,10 @@ So an action that changes something a page shows must record an activity entry i
 
 ## 4. Logging
 
-- Structured logging via the `tracing` crate is used instead of `println!`, allowing log level filtering (debug/info/error) and output redirection to a log file.
+- Backend code logs through the `log` crate's macros (`log::info!`, `log::warn!`, `log::error!`), never `println!`, so every line has a level and a target and the output can be filtered or redirected without touching the call sites.
+- The logger behind it is `tauri-plugin-log`, set up in `lib.rs`'s `setup()` at `Info` level, and **only in debug builds** (`npm run tauri dev`). A release build installs no logger, so these lines go nowhere there. Writing them to a file in release would be a change to that `setup()` block, not to the call sites.
+- Earlier versions of this document named the `tracing` crate, but it was never adopted: the code has used `log` throughout. Moving to `tracing` would mean swapping the macros and the logger, nothing else.
+- What a *service* writes (nginx, PHP, MariaDB output) is a different thing: it's kept in `services::logs` and shown on the Logs page (§3b).
 - This foundation also supports future error-reporting features (e.g. sending crash/error data to a remote dashboard).
 
 ---
@@ -222,7 +225,11 @@ Two different things are called "database" in this codebase, and they are unrela
 
 ## 8. Continuous Integration
 
-- The plan is for GitHub Actions to run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --lib` and `npm run lint` on every pull request. The repository has no workflow yet, so until it does, run them locally before opening a PR. `cargo test --lib` includes the architecture rules (§3b).
+- GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, on `windows-latest`, in two jobs:
+  - **Frontend:** `oxlint`, `eslint` (report only, no `--fix`), `vue-tsc --build`, `vite build` and `npm run test:unit`.
+  - **Backend:** `vite build` first (`tauri::generate_context!` embeds `dist/`), then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --lib`, which includes the architecture rules (§3b) and the snapshots.
+- It builds no installer and uses no secrets. Releases are still built and signed by hand (`npm run tauri build`).
+- Run the same checks locally before opening a PR. The suite doesn't depend on what's already in the Rezure home (checked with `REZURE_HOME` pointed at an empty folder), but tests do write under it (`C:\rezure` unless `REZURE_HOME` says otherwise).
 
 ---
 

@@ -691,6 +691,17 @@ const RELINK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// `lifecycle::mode_for` says for `actor`. Recorded under `Php` with who
 /// asked.
 pub fn set_enabled(ctx: &Ctx, on: bool, actor: Actor) -> Result<PhpPathStatus, AppError> {
+    set_enabled_with(ctx, on, actor, |on| if on { enable() } else { disable() })
+}
+
+/// [`set_enabled`], with what it does to the machine passed in, so a test
+/// can check the key and the record without writing the real PATH.
+fn set_enabled_with<T>(
+    ctx: &Ctx,
+    on: bool,
+    actor: Actor,
+    toggle: impl FnOnce(bool) -> Result<T, AppError>,
+) -> Result<T, AppError> {
     let (operation, recorded) = if on {
         ("enable", "enable_path")
     } else {
@@ -702,7 +713,7 @@ pub fn set_enabled(ctx: &Ctx, on: bool, actor: Actor) -> Result<PhpPathStatus, A
         operation,
         lifecycle::mode_for(&actor),
     )?;
-    let result = if on { enable() } else { disable() };
+    let result = toggle(on);
     drop(held);
     lifecycle::record(ctx, actor, Domain::Php, recorded, PATH_KEY, &result);
     result
@@ -713,12 +724,32 @@ pub fn set_enabled(ctx: &Ctx, on: bool, actor: Actor) -> Result<PhpPathStatus, A
 /// the function it wraps — a link left as it was is logged, and the next
 /// switch or launch puts it right.
 pub fn relink_tool(ctx: &Ctx, tool: Tool, actor: Actor) {
+    relink_with(ctx, actor, RELINK_WAIT, tool.label(), || {
+        refresh_tool_link(tool)
+    });
+}
+
+/// [`relink_tool`], with the wait and the re-pointing passed in. Returns
+/// whether it ran.
+fn relink_with(
+    ctx: &Ctx,
+    actor: Actor,
+    wait: std::time::Duration,
+    what: &str,
+    relink: impl FnOnce(),
+) -> bool {
     match ctx
         .ops
-        .acquire(&[PATH_KEY], actor, "relink", Mode::Wait(RELINK_WAIT))
+        .acquire(&[PATH_KEY], actor, "relink", Mode::Wait(wait))
     {
-        Ok(_held) => refresh_tool_link(tool),
-        Err(err) => log::warn!("the {} link was not re-pointed: {err}", tool.label()),
+        Ok(_held) => {
+            relink();
+            true
+        }
+        Err(err) => {
+            log::warn!("the {what} link was not re-pointed: {err}");
+            false
+        }
     }
 }
 
@@ -726,8 +757,70 @@ pub fn relink_tool(ctx: &Ctx, tool: Tool, actor: Actor) {
 mod tests {
     use super::*;
 
-    /// The toggle shares `php_path` with a version switch. Only the refusal
-    /// can be checked here: getting past it writes the real user PATH.
+    /// The toggle runs holding `php_path`, and is recorded under `Php`
+    /// whichever way it went. The machine side is a stand-in here.
+    #[test]
+    fn the_toggle_runs_under_the_key_and_is_recorded() {
+        use crate::services::activity::Outcome;
+        use crate::services::ServiceManager;
+
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let mut held_while_running = Vec::new();
+
+        set_enabled_with(&ctx, true, Actor::Ui, |on| {
+            held_while_running.push((on, ctx.ops.holder(PATH_KEY).map(|h| h.operation)));
+            Ok(())
+        })
+        .unwrap();
+        let failed = set_enabled_with(&ctx, false, Actor::Ui, |on| -> Result<(), AppError> {
+            held_while_running.push((on, ctx.ops.holder(PATH_KEY).map(|h| h.operation)));
+            Err(AppError::Io("PATH is read-only".to_string()))
+        });
+
+        assert!(failed.is_err());
+        assert_eq!(
+            held_while_running,
+            [
+                (true, Some("enable".to_string())),
+                (false, Some("disable".to_string()))
+            ]
+        );
+        assert!(ctx.ops.holder(PATH_KEY).is_none(), "released afterwards");
+        let entries = ctx.activity.after(0);
+        let actions: Vec<_> = entries.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, ["enable_path", "disable_path"]);
+        assert!(entries.iter().all(|e| e.domain == Domain::Php));
+        assert!(matches!(entries[0].outcome, Outcome::Done));
+        assert!(matches!(entries[1].outcome, Outcome::Failed { .. }));
+    }
+
+    /// Re-pointing a link after an install holds `php_path` while it runs,
+    /// and gives up (logged, not run) when a switch keeps it too long.
+    #[test]
+    fn relinking_waits_for_the_key_and_gives_up_when_it_stays_held() {
+        use crate::services::ServiceManager;
+        use std::time::Duration;
+
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let mut seen = None;
+        let ran = relink_with(&ctx, Actor::Ui, Duration::from_millis(50), "node", || {
+            seen = ctx.ops.holder(PATH_KEY).map(|h| h.operation);
+        });
+        assert!(ran);
+        assert_eq!(seen.as_deref(), Some("relink"));
+
+        let _switch = ctx
+            .ops
+            .acquire(&[PATH_KEY], Actor::Ui, "switch", Mode::Try)
+            .unwrap();
+        let ran = relink_with(&ctx, Actor::Ui, Duration::from_millis(50), "node", || {
+            panic!("must not run while a switch holds the links")
+        });
+        assert!(!ran);
+    }
+
+    /// The toggle shares `php_path` with a version switch: a caller that
+    /// doesn't wait is turned away before anything is written.
     #[test]
     fn the_toggle_is_refused_while_a_switch_holds_the_links() {
         use crate::services::ServiceManager;

@@ -648,7 +648,11 @@ menimpa file settings asli. Akses `.0` yang sudah ada tidak berubah.
 
 **Belum dites otomatis:** `ports::free`, karena butuh proses sungguhan yang memegang port, dan
 `localdb_health::fix_disk`, karena butuh UAC. Keduanya hanya pembungkus tipis (aktivitas dan
-telemetry) di atas fungsi lama yang tidak berubah.
+telemetry) di atas fungsi lama yang tidak berubah. *(Setelah TahapFND-16 ditambahkan
+`ports::tests::freeing_a_free_port_is_recorded_without_a_holder` (port kosong: tercatat, tanpa
+pemegang) dan `localdb_health::tests::a_failed_fix_is_reported_for_the_user_only_and_always_recorded`
+lewat seam `fix_disk_with`. Port yang benar-benar dipegang proses dan perubahan registry yang
+asli tetap dicek manual.)*
 
 **Selesai bila:** halaman Services bekerja seperti v3.7, dan semua command di domain ini tipis.
 ✅ Bagian kode dan test selesai 2026-11-30 (semua command tipis). Cek manual halaman Services di
@@ -807,7 +811,12 @@ untuk `check_can_switch_to`.
 
 **Belum dites otomatis:** fungsi aksi koneksi. Semuanya menulis `connections.json` dan Credential
 Manager lewat store global, dan hanya membungkus fungsi lama dengan kunci, resolver, dan
-aktivitas.
+aktivitas. *(Setelah TahapFND-16 dites lewat seam lokal `connections::ConnectionSystem`, dengan
+implementasi asli `SavedConnections`: 6 test di `connections::tests::actions`. Isinya urutan
+tulis dengan kunci `config:connections` dipegang, password SSH disimpan setelah koneksi dibuat,
+add yang gagal tidak menyimpan password SSH, resolve lewat nama tapi dicatat dengan id, tidak ada
+password di aktivitas, `use_local`, koneksi tidak dikenal ditolak sebelum menulis, dan MCP
+ditolak saat store sibuk.)*
 
 **Selesai bila:** keempat skenario `switch` lolos di test, dan ganti profil di app (termasuk datadir
 Laragon) bekerja seperti v3.7. ✅ Bagian test selesai 2026-11-30. Cek manual di app belum
@@ -1000,9 +1009,10 @@ di UI tanpa membuka ulang halaman. ✅ Bagian kode dan test selesai 2026-12-01. 
       Ditambah 8 test untuk scanner-nya sendiri (literal, raw string, komentar nested, lifetime vs
       char, item test, `lib.rs`). Setiap aturan juga sudah dicoba dengan pelanggaran yang
       disisipkan sementara, dan ketiganya gagal dengan menyebut `file:baris` yang benar.
-      **Repo ini belum punya CI** (tidak ada `.github/workflows`), jadi untuk sekarang "berjalan
-      di CI" berarti berjalan di `cargo test --lib`, yang sudah jadi syarat setiap tahap dan
-      TahapFND-16.
+      **CI ditambahkan setelah tahap ini** (`.github/workflows/ci.yml`, lihat
+      `docs/v1/architecture.md` §8): job frontend (oxlint, eslint, vue-tsc, vite build,
+      `test:unit`) dan job backend (`vite build`, fmt, clippy `-D warnings`, `cargo test --lib`),
+      keduanya di `windows-latest`. Sebelum ada workflow itu, repo tidak punya CI sama sekali.
 - [x] Sisa `lock().unwrap()` di kode non-test diganti helper TahapFND-01: 21 tempat, yaitu 6 di
       `lib.rs` (tray, heartbeat, telemetry saat keluar dan saat start) dan 15 cache/cell versi
       aktif dan katalog di `composer`, `composer_catalog`, `db_profiles`, `mariadb_catalog`,
@@ -1074,7 +1084,9 @@ fungsi aksi. Ini sesuai langkah v3.9 "kalau ada tool yang belum punya fungsi aks
   aturan 8 dilanggar. Perlu dipisah dulu (pastikan Composer ada sebelum kunci project diambil).
 
 **Selesai bila:** cek otomatis berjalan di CI dan lolos. ✅ Selesai 2026-12-01: cek berjalan di
-`cargo test --lib` dan lolos. CI-nya sendiri belum ada di repo (lihat di atas).
+`cargo test --lib` dan lolos, dan workflow CI sudah ada. Workflow itu baru akan benar-benar jalan
+di GitHub setelah di-push. Di lokal, suite-nya juga lolos dengan `REZURE_HOME` kosong (simulasi
+runner bersih).
 
 ## TahapFND-15 — Dokumentasi
 

@@ -34,7 +34,7 @@ npm install
 npm run tauri dev
 ```
 
-See [`docs/setup-dev.md`](docs/setup-dev.md) for a more detailed walkthrough, including troubleshooting common setup issues.
+See [`docs/setup-dev.md`](docs/v1/setup-dev.md) for a more detailed walkthrough, including troubleshooting common setup issues.
 
 ---
 
@@ -197,7 +197,7 @@ Use the bug report issue template and include:
 
 ## 💡 Suggesting Features
 
-Use the feature request issue template. Describe the problem you're trying to solve, not just the solution — this helps maintainers evaluate fit with the project roadmap (see [`docs/roadmap.md`](docs/roadmap.md)).
+Use the feature request issue template. Describe the problem you're trying to solve, not just the solution — this helps maintainers evaluate fit with the project roadmap (see [`docs/roadmap.md`](docs/v1/roadmap.md)).
 
 ---
 

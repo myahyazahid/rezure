@@ -10,8 +10,8 @@ Rezure lets you spin up local web development environments (Apache/Nginx, PHP, M
 
 - One-click start/stop for local services (Apache, Nginx, MySQL/MariaDB, PHP-FPM), with **Manage services** to keep only the ones you use on the Services page — a MySQL user can drop SQL Server, and the reverse
 - Automatic virtual host & `hosts` file configuration
-- Multi-version PHP switching — install a version from php.net inside the app, or drop one you downloaded into a folder Laragon-style (see [`docs/php-versions.md`](docs/php-versions.md))
-- Database management for the bundled MariaDB — create, export, import, and open a database in whichever SQL client you already have installed (see [`docs/databases.md`](docs/databases.md))
+- Multi-version PHP switching — install a version from php.net inside the app, or drop one you downloaded into a folder Laragon-style (see [`docs/php-versions.md`](docs/v1/php-versions.md))
+- Database management for the bundled MariaDB — create, export, import, and open a database in whichever SQL client you already have installed (see [`docs/databases.md`](docs/v1/databases.md))
 - SQL Server for PHP projects — Microsoft's `pdo_sqlsrv`/`sqlsrv` drivers, the ODBC Driver, and an optional local SQL Server (LocalDB), all installed from inside Rezure; SQL Server connections on the Databases page (see [`docs/v1/databases.md`](docs/v1/databases.md#sql-server))
 - PostgreSQL as a local service — 18, 17 or 16, installed from inside Rezure (EDB's portable builds, nothing installed into Windows), beside MariaDB rather than instead of it; a `pgsql` Laravel project connects as `root` with no `.env` changes (see [`docs/v1/databases.md`](docs/v1/databases.md#postgresql))
 - Local mail catcher (Mailpit) — point a project's `.env` at `127.0.0.1:1025` and every email it sends lands in an inbox at `http://127.0.0.1:8025` instead of anyone's real mailbox
@@ -19,7 +19,7 @@ Rezure lets you spin up local web development environments (Apache/Nginx, PHP, M
 - Portable bundled binaries — no manual installation required
 - Lightweight footprint thanks to Tauri (native webview, small binary size)
 
-> See [`docs/roadmap.md`](docs/roadmap.md) for planned features (quick app installer, HTTPS via mkcert, tunneling, Docker mode, usage dashboard, etc.)
+> See [`docs/roadmap.md`](docs/v1/roadmap.md) for planned features (quick app installer, HTTPS via mkcert, tunneling, Docker mode, usage dashboard, etc.)
 
 ---
 
@@ -116,7 +116,7 @@ npm run tauri dev
 npm run tauri build
 ```
 
-For a more detailed walkthrough, see [`docs/setup-dev.md`](docs/setup-dev.md).
+For a more detailed walkthrough, see [`docs/setup-dev.md`](docs/v1/setup-dev.md).
 
 ---
 
@@ -125,14 +125,14 @@ For a more detailed walkthrough, see [`docs/setup-dev.md`](docs/setup-dev.md).
 Rezure is open source and contributions are welcome — bug reports, feature requests, documentation improvements, and pull requests.
 
 Before contributing, please read:
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to set up your dev environment, coding conventions, and PR process
+- [`CONTRIBUTING.md`](contributing.md) — how to set up your dev environment, coding conventions, and PR process
 - [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — community guidelines
 
 **Reference docs:**
-- [`docs/architecture.md`](docs/architecture.md) — technical foundation & design decisions
-- [`docs/databases.md`](docs/databases.md) — the bundled MariaDB, SQL-client detection, export/import
-- [`docs/php-versions.md`](docs/php-versions.md) — installing and switching PHP versions
-- [`docs/roadmap.md`](docs/roadmap.md) — what's in scope per version
+- [`docs/architecture.md`](docs/v1/architecture.md) — technical foundation & design decisions
+- [`docs/databases.md`](docs/v1/databases.md) — the bundled MariaDB, SQL-client detection, export/import
+- [`docs/php-versions.md`](docs/v1/php-versions.md) — installing and switching PHP versions
+- [`docs/roadmap.md`](docs/v1/roadmap.md) — what's in scope per version
 
 **Coding standards (summary):**
 - Rust code formatted with `cargo fmt`, linted with `cargo clippy`
@@ -144,7 +144,7 @@ Before contributing, please read:
 
 ## 🗺️ Roadmap
 
-Development is organized into phases (MVP → advanced features → telemetry dashboard). See [`docs/roadmap.md`](docs/roadmap.md) for the full breakdown.
+Development is organized into phases (MVP → advanced features → telemetry dashboard). See [`docs/roadmap.md`](docs/v1/roadmap.md) for the full breakdown.
 
 ---
 

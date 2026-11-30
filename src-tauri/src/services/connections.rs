@@ -622,6 +622,64 @@ pub fn test(request: &ConnectionRequest) -> Result<String, AppError> {
     }
 }
 
+/// What the connection actions read and write: the saved connections
+/// (`connections.json`) and Credential Manager. [`SavedConnections`] is the
+/// real thing; a test swaps in its own, so the actions' order, keys and
+/// activity can be checked without touching either.
+trait ConnectionSystem {
+    fn resolve(&self, query: &str) -> Result<Connection, AppError>;
+    fn add(&self, request: NewConnection, password: Option<String>)
+        -> Result<Connection, AppError>;
+    fn save_ssh_password(&self, connection_id: &str, password: &str) -> Result<(), AppError>;
+    fn remove(&self, id: &str) -> Result<(), AppError>;
+    fn set_password(&self, id: &str, password: &str, save: bool) -> Result<(), AppError>;
+    fn set_active(&self, id: &str) -> Result<Connection, AppError>;
+    fn clear_active(&self);
+    fn list(&self) -> Vec<ConnectionStatus>;
+    /// What the Databases page reads when it isn't on a saved connection.
+    fn local_label(&self) -> String;
+}
+
+/// The saved connections and Credential Manager, through the functions
+/// above.
+struct SavedConnections;
+
+impl ConnectionSystem for SavedConnections {
+    fn resolve(&self, query: &str) -> Result<Connection, AppError> {
+        resolve(query)
+    }
+    fn add(
+        &self,
+        request: NewConnection,
+        password: Option<String>,
+    ) -> Result<Connection, AppError> {
+        add(request, password)
+    }
+    fn save_ssh_password(&self, connection_id: &str, password: &str) -> Result<(), AppError> {
+        secrets::save(&secrets::ssh_id(connection_id), password)
+    }
+    fn remove(&self, id: &str) -> Result<(), AppError> {
+        remove(id)
+    }
+    fn set_password(&self, id: &str, password: &str, save: bool) -> Result<(), AppError> {
+        set_password(id, password, save)
+    }
+    fn set_active(&self, id: &str) -> Result<Connection, AppError> {
+        set_active(id)
+    }
+    fn clear_active(&self) {
+        clear_active()
+    }
+    fn list(&self) -> Vec<ConnectionStatus> {
+        list()
+    }
+    fn local_label(&self) -> String {
+        db_profiles::active()
+            .map(|profile| profile.name)
+            .unwrap_or_else(|| "the local server".to_string())
+    }
+}
+
 /// Saves the connection `request` describes, with its passwords filed in
 /// Credential Manager, and returns every connection. Writes to the server
 /// are refused by default — see `config::connections::Connection::read_only`.
@@ -630,23 +688,32 @@ pub fn add_connection(
     request: ConnectionRequest,
     actor: Actor,
 ) -> Result<Vec<ConnectionStatus>, AppError> {
+    add_connection_on(ctx, &SavedConnections, request, actor)
+}
+
+fn add_connection_on(
+    ctx: &Ctx,
+    system: &dyn ConnectionSystem,
+    request: ConnectionRequest,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
     let name = request.name.clone();
     let held = take(ctx, &actor, "add")?;
-    let result = save_new(request);
+    let result = save_new(system, request);
     drop(held);
     record(ctx, actor, "add", &name, &result);
     result?;
-    Ok(list())
+    Ok(system.list())
 }
 
-fn save_new(request: ConnectionRequest) -> Result<(), AppError> {
+fn save_new(system: &dyn ConnectionSystem, request: ConnectionRequest) -> Result<(), AppError> {
     let needs_ssh_password = matches!(
         request.ssh.as_ref().map(|ssh| &ssh.auth),
         Some(SshAuth::Password)
     );
     let ssh_password = request.ssh_password.clone();
 
-    let connection = add(
+    let connection = system.add(
         NewConnection {
             name: request.name,
             host: request.host,
@@ -670,7 +737,7 @@ fn save_new(request: ConnectionRequest) -> Result<(), AppError> {
     // recoverable, unlike a password filed under an id nothing refers to.
     if needs_ssh_password {
         if let Some(password) = ssh_password.filter(|p| !p.is_empty()) {
-            secrets::save(&secrets::ssh_id(&connection.id), &password)?;
+            system.save_ssh_password(&connection.id, &password)?;
         }
     }
     Ok(())
@@ -683,13 +750,22 @@ pub fn remove_connection(
     query: &str,
     actor: Actor,
 ) -> Result<Vec<ConnectionStatus>, AppError> {
-    let connection = resolve(query)?;
+    remove_connection_on(ctx, &SavedConnections, query, actor)
+}
+
+fn remove_connection_on(
+    ctx: &Ctx,
+    system: &dyn ConnectionSystem,
+    query: &str,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
+    let connection = system.resolve(query)?;
     let held = take(ctx, &actor, "remove")?;
-    let result = remove(&connection.id);
+    let result = system.remove(&connection.id);
     drop(held);
     record(ctx, actor, "remove", &connection.id, &result);
     result?;
-    Ok(list())
+    Ok(system.list())
 }
 
 /// Supplies (or corrects) the password for the saved connection `query`
@@ -702,13 +778,24 @@ pub fn set_connection_password(
     save: bool,
     actor: Actor,
 ) -> Result<Vec<ConnectionStatus>, AppError> {
-    let connection = resolve(query)?;
+    set_connection_password_on(ctx, &SavedConnections, query, password, save, actor)
+}
+
+fn set_connection_password_on(
+    ctx: &Ctx,
+    system: &dyn ConnectionSystem,
+    query: &str,
+    password: &str,
+    save: bool,
+    actor: Actor,
+) -> Result<Vec<ConnectionStatus>, AppError> {
+    let connection = system.resolve(query)?;
     let held = take(ctx, &actor, "set_password")?;
-    let result = set_password(&connection.id, password, save);
+    let result = system.set_password(&connection.id, password, save);
     drop(held);
     record(ctx, actor, "set_password", &connection.id, &result);
     result?;
-    Ok(list())
+    Ok(system.list())
 }
 
 /// Points the Databases page at the saved connection `query` names.
@@ -717,14 +804,23 @@ pub fn set_connection_password(
 /// back: the local server keeps running on whatever datadir it was already
 /// serving, so this can't fail halfway and leave the user with no database.
 pub fn use_connection(ctx: &Ctx, query: &str, actor: Actor) -> Result<TargetResult, AppError> {
-    let connection = resolve(query)?;
+    use_connection_on(ctx, &SavedConnections, query, actor)
+}
+
+fn use_connection_on(
+    ctx: &Ctx,
+    system: &dyn ConnectionSystem,
+    query: &str,
+    actor: Actor,
+) -> Result<TargetResult, AppError> {
+    let connection = system.resolve(query)?;
     let held = take(ctx, &actor, "use")?;
-    let result = set_active(&connection.id);
+    let result = system.set_active(&connection.id);
     drop(held);
     record(ctx, actor, "use", &connection.id, &result);
     let connection = result?;
     Ok(TargetResult {
-        connections: list(),
+        connections: system.list(),
         label: connection.name,
         remote: true,
     })
@@ -732,8 +828,16 @@ pub fn use_connection(ctx: &Ctx, query: &str, actor: Actor) -> Result<TargetResu
 
 /// Points the Databases page back at the local server.
 pub fn use_local(ctx: &Ctx, actor: Actor) -> Result<TargetResult, AppError> {
+    use_local_on(ctx, &SavedConnections, actor)
+}
+
+fn use_local_on(
+    ctx: &Ctx,
+    system: &dyn ConnectionSystem,
+    actor: Actor,
+) -> Result<TargetResult, AppError> {
     let held = take(ctx, &actor, "use_local")?;
-    clear_active();
+    system.clear_active();
     drop(held);
     ctx.record_activity(Change::new(
         actor,
@@ -742,10 +846,8 @@ pub fn use_local(ctx: &Ctx, actor: Actor) -> Result<TargetResult, AppError> {
         "local",
     ));
     Ok(TargetResult {
-        connections: list(),
-        label: db_profiles::active()
-            .map(|profile| profile.name)
-            .unwrap_or_else(|| "the local server".to_string()),
+        connections: system.list(),
+        label: system.local_label(),
         remote: false,
     })
 }
@@ -796,5 +898,241 @@ mod tests {
             resolve_among("Staging", &saved),
             Err(AppError::Ambiguous { .. })
         ));
+    }
+
+    /// The connection actions against a store of their own: what they write,
+    /// in which order, whether `config:connections` is held while they do,
+    /// and what they record.
+    mod actions {
+        use std::sync::Mutex;
+
+        use super::*;
+        use crate::services::activity::{Entry, Outcome};
+        use crate::services::ops_lock::{Mode, OpsLock};
+        use crate::services::ServiceManager;
+        use crate::utils::sync::lock;
+
+        struct FakeConnections {
+            ops: OpsLock,
+            calls: Mutex<Vec<String>>,
+            fail_add: bool,
+        }
+
+        impl FakeConnections {
+            fn new(ctx: &Ctx) -> Self {
+                Self {
+                    ops: ctx.ops.clone(),
+                    calls: Mutex::new(Vec::new()),
+                    fail_add: false,
+                }
+            }
+
+            /// Logs `call`, marked `(held)` when the store's key is held.
+            fn log(&self, call: String) {
+                let held = self.ops.holder(CONNECTIONS_KEY).is_some();
+                let call = if held { format!("{call} (held)") } else { call };
+                lock(&self.calls).push(call);
+            }
+
+            fn calls(&self) -> Vec<String> {
+                lock(&self.calls).clone()
+            }
+        }
+
+        impl ConnectionSystem for FakeConnections {
+            fn resolve(&self, query: &str) -> Result<Connection, AppError> {
+                resolve_among(query, &[saved("c-1", "Staging")])
+            }
+            fn add(
+                &self,
+                request: NewConnection,
+                _password: Option<String>,
+            ) -> Result<Connection, AppError> {
+                self.log(format!("add {}", request.name));
+                if self.fail_add {
+                    return Err(AppError::Io("disk full".to_string()));
+                }
+                Ok(saved("c-9", &request.name))
+            }
+            fn save_ssh_password(&self, connection_id: &str, _: &str) -> Result<(), AppError> {
+                self.log(format!("ssh password {connection_id}"));
+                Ok(())
+            }
+            fn remove(&self, id: &str) -> Result<(), AppError> {
+                self.log(format!("remove {id}"));
+                Ok(())
+            }
+            fn set_password(&self, id: &str, _: &str, save: bool) -> Result<(), AppError> {
+                self.log(format!("set password {id} save={save}"));
+                Ok(())
+            }
+            fn set_active(&self, id: &str) -> Result<Connection, AppError> {
+                self.log(format!("set active {id}"));
+                Ok(saved(id, "Staging"))
+            }
+            fn clear_active(&self) {
+                self.log("clear active".to_string());
+            }
+            fn list(&self) -> Vec<ConnectionStatus> {
+                self.log("list".to_string());
+                Vec::new()
+            }
+            fn local_label(&self) -> String {
+                "Main".to_string()
+            }
+        }
+
+        fn setup() -> (Ctx, FakeConnections) {
+            let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+            let fake = FakeConnections::new(&ctx);
+            (ctx, fake)
+        }
+
+        fn request(ssh_password: Option<&str>) -> ConnectionRequest {
+            ConnectionRequest {
+                name: "Staging".to_string(),
+                host: "db.example.test".to_string(),
+                port: 3306,
+                user: "app".to_string(),
+                password: Some("db-secret".to_string()),
+                kind: None,
+                engine: Engine::MySql,
+                windows_auth: None,
+                trust_server_certificate: None,
+                tls_mode: None,
+                read_only: None,
+                save_password: Some(true),
+                ssh: ssh_password.map(|_| SshTunnel {
+                    host: "bastion.example.test".to_string(),
+                    port: 22,
+                    user: "me".to_string(),
+                    auth: SshAuth::Password,
+                }),
+                ssh_password: ssh_password.map(str::to_string),
+            }
+        }
+
+        /// Each entry as `action target done|failed`, plus the whole stream
+        /// as JSON, to check no secret made it in.
+        fn recorded(ctx: &Ctx) -> (Vec<String>, String) {
+            let entries: Vec<Entry> = ctx.activity.after(0);
+            let json = serde_json::to_string(&entries).unwrap();
+            let lines = entries
+                .iter()
+                .map(|entry| {
+                    assert_eq!(entry.domain, Domain::Connections);
+                    let outcome = match entry.outcome {
+                        Outcome::Done => "done",
+                        Outcome::Failed { .. } => "failed",
+                    };
+                    format!("{} {} {outcome}", entry.action, entry.target)
+                })
+                .collect();
+            (lines, json)
+        }
+
+        #[test]
+        fn adding_files_the_connection_then_its_ssh_password_under_the_key() {
+            let (ctx, fake) = setup();
+
+            add_connection_on(&ctx, &fake, request(Some("ssh-secret")), Actor::Ui).unwrap();
+
+            assert_eq!(
+                fake.calls(),
+                ["add Staging (held)", "ssh password c-9 (held)", "list"]
+            );
+            let (lines, json) = recorded(&ctx);
+            assert_eq!(lines, ["add Staging done"]);
+            assert!(
+                !json.contains("db-secret") && !json.contains("ssh-secret"),
+                "{json}"
+            );
+        }
+
+        #[test]
+        fn a_failed_add_is_recorded_and_files_no_ssh_password() {
+            let (ctx, mut fake) = setup();
+            fake.fail_add = true;
+
+            let err = add_connection_on(&ctx, &fake, request(Some("ssh-secret")), Actor::Ui);
+
+            assert!(matches!(err, Err(AppError::Io(_))));
+            assert_eq!(fake.calls(), ["add Staging (held)"]);
+            assert_eq!(recorded(&ctx).0, ["add Staging failed"]);
+        }
+
+        #[test]
+        fn actions_on_a_saved_connection_resolve_it_and_record_its_id() {
+            let (ctx, fake) = setup();
+
+            remove_connection_on(&ctx, &fake, "staging", Actor::Ui).unwrap();
+            set_connection_password_on(&ctx, &fake, "Staging", "pw-secret", false, Actor::Ui)
+                .unwrap();
+            let used = use_connection_on(&ctx, &fake, "c-1", Actor::Ui).unwrap();
+
+            assert_eq!(
+                fake.calls(),
+                [
+                    "remove c-1 (held)",
+                    "list",
+                    "set password c-1 save=false (held)",
+                    "list",
+                    "set active c-1 (held)",
+                    "list",
+                ]
+            );
+            assert_eq!(used.label, "Staging");
+            assert!(used.remote);
+            let (lines, json) = recorded(&ctx);
+            assert_eq!(
+                lines,
+                ["remove c-1 done", "set_password c-1 done", "use c-1 done"]
+            );
+            assert!(!json.contains("pw-secret"), "{json}");
+        }
+
+        #[test]
+        fn going_back_to_the_local_server_clears_the_choice_under_the_key() {
+            let (ctx, fake) = setup();
+
+            let local = use_local_on(&ctx, &fake, Actor::Ui).unwrap();
+
+            assert_eq!(fake.calls(), ["clear active (held)", "list"]);
+            assert_eq!(local.label, "Main");
+            assert!(!local.remote);
+            assert_eq!(recorded(&ctx).0, ["use_local local done"]);
+        }
+
+        #[test]
+        fn an_unknown_connection_is_refused_before_anything_is_written() {
+            let (ctx, fake) = setup();
+
+            let err = remove_connection_on(&ctx, &fake, "qa", Actor::Ui).unwrap_err();
+
+            assert!(
+                matches!(err, AppError::ConnectionNotFound { .. }),
+                "{err:?}"
+            );
+            assert!(fake.calls().is_empty());
+            assert!(ctx.activity.after(0).is_empty());
+        }
+
+        #[test]
+        fn a_busy_store_turns_mcp_away_without_touching_it() {
+            let (ctx, fake) = setup();
+            let _held = ctx
+                .ops
+                .acquire(&[CONNECTIONS_KEY], Actor::Ui, "add", Mode::Try)
+                .unwrap();
+            let mcp = Actor::Mcp {
+                client: "test".to_string(),
+            };
+
+            let err = use_local_on(&ctx, &fake, mcp).unwrap_err();
+
+            assert!(matches!(err, AppError::ServiceBusy { .. }), "{err:?}");
+            assert!(fake.calls().is_empty());
+            assert!(ctx.activity.after(0).is_empty());
+        }
     }
 }

@@ -1,0 +1,92 @@
+# Checks every pull request and every push to main: formatting, lints, type
+# checks and tests, front end and back end. `cargo test --lib` includes the
+# architecture rules (src-tauri/src/architecture.rs) — see docs/v1/architecture.md §3b.
+#
+# Builds nothing for release: no installer, no signing, no secrets.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend (lint, types, build, unit tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # `npm run test:unit` runs TypeScript straight from source, which
+          # needs Node's type stripping (24.12+ per package.json's engines).
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # The repository's `npm run lint` applies fixes; here they only report.
+      - name: Lint (oxlint)
+        run: npx oxlint .
+      - name: Lint (eslint)
+        run: npx eslint .
+
+      - name: Type check
+        run: npx vue-tsc --build
+
+      - name: Build
+        run: npx vite build
+
+      - name: Unit tests
+        run: npm run test:unit
+
+  backend:
+    name: Backend (fmt, clippy, tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # `tauri::generate_context!` embeds the built front end, so `../dist`
+      # has to exist before anything in src-tauri compiles.
+      - name: Build the front end
+        working-directory: .
+        run: |
+          npm ci
+          npx vite build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Tests that need Node.js, a real PostgreSQL and the like are
+      # `#[ignore]`d and don't run here.
+      - name: Tests
+        run: cargo test --lib

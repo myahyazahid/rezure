@@ -105,7 +105,7 @@ cd ..
 npm run lint
 ```
 
-Make sure the app builds and runs cleanly (`npm run tauri dev`) before opening a pull request. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the full PR process.
+Make sure the app builds and runs cleanly (`npm run tauri dev`) before opening a pull request. See [`CONTRIBUTING.md`](../../contributing.md) for the full PR process.
 
 ---
 
@@ -122,4 +122,4 @@ Make sure the app builds and runs cleanly (`npm run tauri dev`) before opening a
 
 ---
 
-If you run into an issue not covered here, please open a [Discussion](../../../discussions) or an issue so we can expand this guide.
+If you run into an issue not covered here, please open a [Discussion](../../../../discussions) or an issue so we can expand this guide.
