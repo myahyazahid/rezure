@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use rmcp::model::GetPromptRequestParams as PromptRequest;
 #[allow(deprecated)]
 use rmcp::model::ListRootsResult;
 use rmcp::model::{
@@ -1526,4 +1527,128 @@ async fn nothing_to_approve_asks_no_one() {
     assert!(text_of(&result).contains("no database called nope"));
     assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
     assert_eq!(r.history()[0].approval, "not_needed");
+}
+
+// --------------------------------------------------------------- prompts
+
+impl Rig {
+    async fn prompt_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .client
+            .list_prompts(None)
+            .await
+            .unwrap()
+            .prompts
+            .into_iter()
+            .map(|prompt| prompt.name)
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[tokio::test]
+async fn the_prompt_list_follows_the_level() {
+    let r = rig(Level::ReadOnly).await;
+    let read_only = r.prompt_names().await;
+    assert_eq!(
+        read_only,
+        [
+            "configure-env",
+            "diagnose-project",
+            "explain-setup",
+            "health-check",
+            "troubleshoot"
+        ]
+    );
+
+    mcp::set_access(&r.ctx, Level::Manage, Actor::Ui).unwrap();
+    let manage = r.prompt_names().await;
+    assert_eq!(manage.len(), 12);
+    assert!(manage.contains(&"reset-database".to_string()));
+    assert!(!manage.contains(&"backup-database".to_string()));
+
+    mcp::set_access(&r.ctx, Level::Full, Actor::Ui).unwrap();
+    assert_eq!(r.prompt_names().await.len(), 13);
+}
+
+#[tokio::test]
+async fn a_prompt_comes_back_as_its_workflow_for_the_level() {
+    let r = rig(Level::ReadOnly).await;
+    let Value::Object(args) = json!({ "symptom": "502 on shop.test" }) else {
+        unreachable!()
+    };
+
+    let prompt = r
+        .client
+        .get_prompt(PromptRequest::new("troubleshoot").with_arguments(args))
+        .await
+        .unwrap();
+
+    assert_eq!(prompt.messages.len(), 1);
+    let ContentBlock::Text(text) = &prompt.messages[0].content else {
+        panic!("a text message");
+    };
+    assert!(
+        text.text.contains("- symptom: 502 on shop.test"),
+        "{}",
+        text.text
+    );
+    assert!(text.text.contains("`get_status`"), "{}", text.text);
+    // Read-only: no fixes offered.
+    assert!(!text.text.contains("restart_service"), "{}", text.text);
+}
+
+#[tokio::test]
+async fn a_prompt_above_the_level_or_missing_an_argument_is_refused() {
+    let r = rig(Level::ReadOnly).await;
+    let err = r
+        .client
+        .get_prompt(PromptRequest::new("reset-database"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no prompt reset-database"), "{err}");
+
+    mcp::set_access(&r.ctx, Level::Full, Actor::Ui).unwrap();
+    let err = r
+        .client
+        .get_prompt(PromptRequest::new("backup-database"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("database"), "{err}");
+}
+
+#[tokio::test]
+async fn prompt_arguments_complete() {
+    let r = rig(Level::Manage).await;
+
+    let ports = r
+        .client
+        .complete_prompt_argument("fix-port-conflict", "port", "4", None)
+        .await
+        .unwrap();
+    assert_eq!(ports.values, ["443"]);
+
+    let frameworks = r
+        .client
+        .complete_prompt_argument("new-project", "framework", "lara", None)
+        .await
+        .unwrap();
+    assert!(frameworks.values.contains(&"laravel".to_string()));
+
+    // An argument with nothing to complete, and a prompt above the level.
+    let none = r
+        .client
+        .complete_prompt_argument("new-project", "name", "", None)
+        .await
+        .unwrap();
+    assert!(none.values.is_empty());
+    let above = r
+        .client
+        .complete_prompt_argument("backup-database", "database", "", None)
+        .await
+        .unwrap();
+    assert!(above.values.is_empty());
 }

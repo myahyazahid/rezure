@@ -1274,20 +1274,83 @@ seperti tools.
 | `backup-database` | `database` | 3 | `database_info` → `export_database` (job) → laporkan lokasi file dump |
 | `reset-database` | `database` | 2 (persetujuan) / 3 | Tawarkan `backup-database` dulu (Level 3) → `drop_database` → `create_database`. Di Level 2, persetujuan berlaku untuk drop |
 
-- [ ] Implementasi prompts di `services::mcp::prompts`. Teks alurnya di file Markdown yang di-embed
+- [x] Implementasi prompts di `services::mcp::prompts`. Teks alurnya di file Markdown yang di-embed
       saat build (`src-tauri/agent-docs/prompts/`), supaya mudah dirawat bersama
       `how-rezure-works.md`.
-- [ ] Setiap prompt hanya merujuk ke tool yang ada di level-nya. Prompt Level 2 yang dipanggil di
+- [x] Setiap prompt hanya merujuk ke tool yang ada di level-nya. Prompt Level 2 yang dipanggil di
       Level 1 tidak muncul.
-- [ ] Argumen prompt mendukung *completion* MCP (`completion/complete`) untuk `project`,
+- [x] Argumen prompt mendukung *completion* MCP (`completion/complete`) untuk `project`,
       `database`, `framework`, dan `port`, kalau library yang dipilih mendukungnya (TahapMCP-01).
-- [ ] Setiap prompt menyebutkan bentuk laporan akhir: apa yang ditemukan, apa yang sudah dilakukan,
+- [x] Setiap prompt menyebutkan bentuk laporan akhir: apa yang ditemukan, apa yang sudah dilakukan,
       apa yang perlu dilakukan user.
-- [ ] Unit test: `prompts/list` per level, setiap nama tool yang disebut di teks prompt ada di
+- [x] Unit test: `prompts/list` per level, setiap nama tool yang disebut di teks prompt ada di
       registry dengan `min_level` ≤ level prompt (dicek otomatis dari file Markdown), dan completion
       `project` mengembalikan project yang ada.
 
 **Selesai bila:** test lolos, dan prompt `troubleshoot` muncul sebagai slash command di Claude Code.
+
+### Hasil TahapMCP-11 (2026-12-01)
+
+`cargo test --lib`: 1.014 lolos (13 test baru). `cargo clippy --all-targets -D warnings` dan
+`cargo fmt --all --check` bersih. **Belum dicek di Claude Code** (apakah `/mcp__rezure__troubleshoot`
+muncul sebagai slash command). Ini butuh app yang jalan dan Claude Code yang terdaftar ke
+`rezure-mcp.exe`, jadi dicek bersama TahapMCP-12/13. Jalur protokolnya sudah diuji dengan client
+`rmcp` sungguhan (`prompts/list`, `prompts/get`, `completion/complete`).
+
+**Isi:** 13 prompt sesuai tabel, dengan level yang sama, di `services::mcp::prompts`. Teksnya ada
+di `src-tauri/agent-docs/prompts/<nama>.md` dan di-embed dengan `include_str!`. Setiap prompt
+punya `PromptDef { name, title, description, meta: PromptMeta, arguments, text }`, dan argumennya
+punya `required` serta sumber completion (`Completes::{Project, Database, Framework, Port}`).
+
+**Konvensi file Markdown (dicek test):**
+- Tool ditulis `` `nama_tool` ``. Test mengambil semua span kode yang berbentuk `huruf_kecil_garis_bawah`,
+  dan untuk **setiap level** tempat prompt itu tampil, memastikan tool-nya ada di registry dengan
+  `min_level` ≤ level itu. Salah ketik nama tool juga tertangkap.
+- Rujukan ke prompt lain ditulis `` `/nama-prompt` ``. Test memastikan prompt itu ada dan tampil di
+  level yang sama.
+- Blok `<!-- if manage -->`/`<!-- if full -->` … `<!-- end -->` hanya muncul di level itu ke atas,
+  dan `<!-- unless … -->` hanya di bawahnya. Bisa di baris sendiri (barisnya ikut hilang) atau di
+  tengah kalimat. Marker yang tidak dikenal atau tidak ditutup menjadi error.
+  Ini cara satu prompt tetap memenuhi aturan "hanya merujuk ke tool di level-nya" walaupun
+  isinya berbeda per level:
+  - `troubleshoot` hanya menawarkan perbaikan (`restart_service`, …) di Manage ke atas. Di Read-only,
+    prompt ini memberi langkah untuk user.
+  - `reset-database` hanya menawarkan `export_database` di Full. Di Manage, prompt ini memperingatkan
+    bahwa data akan hilang.
+  - `fix-port-conflict` hanya menyebut `update_settings` di Full.
+- Setiap prompt diakhiri bagian `## Report` dengan **Found** / **Done** / **For the user** (diuji di
+  setiap level).
+
+**Render (`prompts/get`):** satu pesan `user` berisi judul, daftar argumen (yang diberikan dan yang
+tidak), level akses saat itu, lalu alurnya untuk level itu. Semuanya lewat `redact`. Nilai argumen
+dijadikan satu baris dan dipotong di 500 karakter. Argumen wajib yang tidak diisi ditolak dengan
+`invalid_params`. `project` yang tidak diisi diberi catatan bahwa tool akan memakai folder workspace
+(roots, TahapMCP-08) atau mendaftar pilihan. Prompt di atas level ditolak seperti tool, dengan
+daftar prompt yang tersedia. `prompts/list` disaring dengan `access::prompt_visible`, dan
+`prompts/list_changed` saat level berganti sudah ada sejak TahapMCP-04.
+
+**Completion (`completion/complete`):** capability `completions` diaktifkan. Sumbernya:
+- `project`: hasil scan `Hosting`.
+- `database`: `database::list_databases`. Kosong kalau server mati.
+- `framework`: id template dan id framework, digabung.
+- `port`: port semua service ter-install ditambah 80/443/3306/5432, diurutkan sebagai angka.
+
+Prefix tidak membedakan huruf besar/kecil. Hasil maksimal 100 dengan `total`/`hasMore`. Argumen
+tanpa sumber, atau prompt di atas level, dijawab kosong.
+
+**Catatan isi:** `migrate-from-laragon` adalah satu-satunya alur yang menyuruh AI melihat folder
+Laragon, karena user yang memintanya. Instructions server tetap melarangnya untuk keperluan lain.
+Kalau aplikasi AI tidak bisa membaca file (Claude Desktop), prompt menyuruh AI menanyakan folder
+project ke user, karena memang tidak ada tool untuk mendaftar folder bebas. `configure-env` hanya
+memberi nilai `.env`. File `.env` ditulis oleh AI di workspace atau oleh user, bukan oleh Rezure.
+
+**Test:** nama unik dan laporan lengkap per level; semua prompt di tabel ada dengan level yang
+benar; tool dan prompt yang dirujuk sah per level (dibaca dari Markdown); pengenal nama tool tidak
+salah menangkap `DB_HOST`/`.env`/`php.ini`; blok level (baris sendiri, inline, Read-only/Manage/Full);
+marker rusak ditolak; render (argumen dinormalkan, `project` tidak diisi, argumen wajib); completion
+project, port, dan framework; end-to-end lewat client: `prompts/list` per level (5/12/13), `prompts/get`
+berisi alur sesuai level, penolakan di atas level dan untuk argumen yang kurang, serta completion
+port/framework/argumen tanpa sumber/prompt di atas level.
 
 ## TahapMCP-12 — Panel Settings → MCP, toast, dan Copy config
 
@@ -1502,7 +1565,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-08 | Selesai (tes manual di app belum) | 14 tool baca di `tools/read.rs` (plus `get_job`/`list_jobs`/`storage_paths`), `services::mcp::roots` (`pick`, hanya client `initialize` dengan capability roots, 3 detik), `read_log` dengan `level` minimum dan batas 300, argumen bertipe salah ditolak |
 | TahapMCP-09 | Selesai (tes manual di app belum, menunggu tool destruktif di TahapMCP-10) | `approval` 3 jalur (MRTR dengan handle sekali pakai, `elicitation/create`, dialog Rezure + `ask_attention`), form kotak centang `approve`, 2 menit, `ToolDef::summary`, `pending_mcp_approvals`/`respond_mcp_approval`, `McpApprovalDialog.vue` |
 | TahapMCP-10 | Selesai (tes manual di app belum) | 46 tool di `manage.rs`/`destructive.rs`/`data_out.rs`, ringkasan persetujuan dari kondisi nyata, `projects::footprint`, `database::localdb_databases`, cek ekstensi di `import_sql`, LocalDB tidak bisa di-install dari AI (lisensi), tanpa password di Level 2 |
-| TahapMCP-11 | Belum | |
+| TahapMCP-11 | Selesai (cek slash command di Claude Code belum) | 13 prompt di `agent-docs/prompts/*.md` (di-embed), blok `<!-- if/unless manage/full -->` per level, rujukan tool/prompt dicek otomatis per level, completion project/database/framework/port |
 | TahapMCP-12 | Belum | |
 | TahapMCP-13 | Belum | |
 | TahapMCP-14 | Belum | |

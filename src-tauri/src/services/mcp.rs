@@ -14,6 +14,7 @@ pub mod audit;
 pub mod changes;
 pub mod jobs;
 pub mod pipe;
+pub mod prompts;
 pub mod redact;
 pub mod roots;
 pub mod server;

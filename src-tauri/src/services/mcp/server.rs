@@ -32,13 +32,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
-    Implementation, InitializeRequestParams, InitializeResult, InputRequest, InputRequiredResult,
-    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, RequestParamsMeta, Resource, ResourceContents,
-    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
-    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    CompletionInfo, ContentBlock, ElicitRequest, GetPromptRequestParams, GetPromptResponse,
+    GetPromptResult, Implementation, InitializeRequestParams, InitializeResult, InputRequest,
+    InputRequiredResult, ListPromptsResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, ProgressToken, Prompt, PromptArgument,
+    PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    RequestParamsMeta, Resource, ResourceContents, ResourceUpdatedNotificationParam, Role,
+    ServerCapabilities, ServerConfig, SubscribeRequestParams, SubscriptionFilter, Tool,
+    ToolAnnotations, UnsubscribeRequestParams,
 };
 use rmcp::service::{
     serve_server_with_ct, ElicitationMode, RequestContext, ServiceError, SubscriptionContext,
@@ -54,6 +56,7 @@ use super::approval::{self, Answer, ApprovalSummary, Redeem};
 use super::audit::{self, Approval};
 use super::changes::{self, Changes, Cursor, StatusWatch};
 use super::jobs::{JobKind, Jobs};
+use super::prompts;
 use super::redact;
 use super::roots;
 use super::status;
@@ -668,6 +671,20 @@ fn unknown_tool(registry: &[ToolDef], name: &str, level: Level) -> String {
     )
 }
 
+/// A prompt as MCP lists it.
+fn listed_prompt(prompt: &prompts::PromptDef) -> Prompt {
+    let arguments = prompt
+        .arguments
+        .iter()
+        .map(|arg| {
+            PromptArgument::new(arg.name)
+                .with_description(arg.description)
+                .with_required(arg.required)
+        })
+        .collect();
+    Prompt::new(prompt.name, Some(prompt.description), Some(arguments)).with_title(prompt.title)
+}
+
 /// A registry entry as MCP lists it.
 fn listed(tool: &ToolDef) -> Tool {
     let schema = match (tool.input_schema)() {
@@ -719,6 +736,7 @@ impl ServerHandler for RezureServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
+                .enable_completions()
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
@@ -906,8 +924,90 @@ impl ServerHandler for RezureServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        // The prompts arrive in TahapMCP-11, filtered by level like tools.
-        Ok(ListPromptsResult::default())
+        let level = self.level();
+        Ok(ListPromptsResult::with_all_items(
+            prompts::REGISTRY
+                .iter()
+                .filter(|prompt| access::prompt_visible(&prompt.meta, level))
+                .map(listed_prompt)
+                .collect(),
+        ))
+    }
+
+    /// A prompt's workflow as one user message, for the current level: a
+    /// prompt above it is refused like a tool would be.
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let level = self.level();
+        let prompt = prompts::find(&request.name)
+            .filter(|prompt| access::prompt_visible(&prompt.meta, level))
+            .ok_or_else(|| {
+                let available: Vec<&str> = prompts::REGISTRY
+                    .iter()
+                    .filter(|prompt| access::prompt_visible(&prompt.meta, level))
+                    .map(|prompt| prompt.name)
+                    .collect();
+                ErrorData::invalid_params(
+                    format!(
+                        "Rezure has no prompt {} at this access level. Available: {}",
+                        request.name,
+                        available.join(", ")
+                    ),
+                    None,
+                )
+            })?;
+        let args = request.arguments.clone().unwrap_or_default();
+        let text = prompts::render(prompt, level, &args)
+            .map_err(|err| ErrorData::invalid_params(redact::text(&err.to_string()), None))?;
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            Role::User,
+            redact::text(&text),
+        )])
+        .with_description(prompt.description)
+        .into())
+    }
+
+    /// Completions for a prompt's argument: projects, databases, frameworks
+    /// and ports, as Rezure has them. Nothing for a prompt above the level.
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        let level = self.level();
+        let completes = request
+            .r#ref
+            .as_prompt_name()
+            .and_then(prompts::find)
+            .filter(|prompt| access::prompt_visible(&prompt.meta, level))
+            .and_then(|prompt| {
+                prompt
+                    .arguments
+                    .iter()
+                    .find(|arg| arg.name == request.argument.name)
+            })
+            .and_then(|arg| arg.completes);
+        let Some(completes) = completes else {
+            return Ok(CompleteResult::default());
+        };
+        let ctx = self.ctx.clone();
+        let typed = request.argument.value.clone();
+        let mut values =
+            tokio::task::spawn_blocking(move || prompts::complete(&ctx, completes, &typed))
+                .await
+                .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        let total = values.len();
+        values.truncate(CompletionInfo::MAX_VALUES);
+        let info = CompletionInfo::with_pagination(
+            values,
+            u32::try_from(total).ok(),
+            total > CompletionInfo::MAX_VALUES,
+        )
+        .map_err(|err| ErrorData::internal_error(err, None))?;
+        Ok(CompleteResult::new(info))
     }
 
     /// A client that opened with `initialize` subscribing to a resource:
