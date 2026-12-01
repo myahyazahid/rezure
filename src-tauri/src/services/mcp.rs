@@ -18,14 +18,17 @@ pub mod prompts;
 pub mod redact;
 pub mod roots;
 pub mod server;
+pub mod sessions;
 pub mod status;
 pub mod tools;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::db::mcp_calls::McpCall;
 use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
 use crate::services::ops_lock;
@@ -41,7 +44,8 @@ pub use access::Level;
 /// setting; read by everything in `pipe` and `server`.
 ///
 /// It also carries the approvals waiting for the user (TahapMCP-09), which
-/// the server asks and Rezure's window answers.
+/// the server asks and Rezure's window answers, and the sessions open now
+/// (TahapMCP-12), which Settings → MCP shows.
 ///
 /// A cheap handle like the rest of [`Ctx`]: every clone is the same
 /// channel. Tauri manages one, made from the saved level at startup.
@@ -49,6 +53,7 @@ pub use access::Level;
 pub struct Signal {
     level: Arc<watch::Sender<Level>>,
     pub approvals: approval::Approvals,
+    pub sessions: sessions::Sessions,
 }
 
 impl Signal {
@@ -56,6 +61,7 @@ impl Signal {
         Self {
             level: Arc::new(watch::Sender::new(level)),
             approvals: approval::Approvals::new(),
+            sessions: sessions::Sessions::new(),
         }
     }
 
@@ -80,12 +86,127 @@ impl Signal {
     }
 }
 
-/// What Settings → MCP shows. Grows with the server: sessions, the bridge's
-/// path, the call history (TahapMCP-12).
+/// What Settings → MCP shows: the level, the AI apps connected now, and
+/// where the bridge AI apps launch is (TahapMCP-12).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatus {
     pub access: Level,
+    pub sessions: Vec<sessions::SessionInfo>,
+    pub bridge: Bridge,
+}
+
+/// The bridge AI apps run (`rezure-mcp.exe`, beside Rezure's own exe), and
+/// whether it's there: a build without it can't be connected to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bridge {
+    pub path: String,
+    pub exists: bool,
+}
+
+/// The bridge's file name. Installed beside Rezure by the bundle
+/// (`tauri.bundle.conf.json`), built beside it in `target/<profile>/` in
+/// development (TahapMCP-05).
+pub const BRIDGE_EXE: &str = "rezure-mcp.exe";
+
+/// Where the bridge is: beside Rezure's own exe.
+pub fn bridge() -> Result<Bridge, AppError> {
+    let exe = std::env::current_exe()
+        .map_err(|err| AppError::Io(format!("could not find Rezure's own exe: {err}")))?;
+    let path: PathBuf = exe
+        .parent()
+        .map(|dir| dir.join(BRIDGE_EXE))
+        .unwrap_or_else(|| PathBuf::from(BRIDGE_EXE));
+    Ok(Bridge {
+        exists: path.is_file(),
+        path: path.display().to_string(),
+    })
+}
+
+/// One AI app's config for connecting to Rezure, to copy and paste. Rezure
+/// never writes it into the app's files itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnippet {
+    /// `claude-desktop`, `claude-code`, `cursor`, `vscode`.
+    pub id: &'static str,
+    pub app: &'static str,
+    /// Where it goes, in words.
+    pub target: &'static str,
+    /// `json` or `shell`.
+    pub language: &'static str,
+    pub text: String,
+}
+
+/// The server's name in every app's config.
+const CONFIG_NAME: &str = "rezure";
+
+/// The snippets for each AI app, with the bridge at `bridge`. JSON is built
+/// with `serde_json`, so a path with spaces and backslashes comes out
+/// escaped right.
+pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
+    let pretty = |value: serde_json::Value| {
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+    };
+    let mcp_servers = pretty(serde_json::json!({
+        "mcpServers": { CONFIG_NAME: { "command": bridge, "args": [] } }
+    }));
+    vec![
+        ConfigSnippet {
+            id: "claude-desktop",
+            app: "Claude Desktop",
+            target: "claude_desktop_config.json (Settings → Developer → Edit Config), then restart Claude Desktop",
+            language: "json",
+            text: mcp_servers.clone(),
+        },
+        ConfigSnippet {
+            id: "claude-code",
+            app: "Claude Code",
+            target: "a terminal (add --scope user before the -- to use it in every project)",
+            language: "shell",
+            // Windows paths can't hold a double quote, so quoting is enough.
+            text: format!("claude mcp add {CONFIG_NAME} -- \"{bridge}\""),
+        },
+        ConfigSnippet {
+            id: "cursor",
+            app: "Cursor",
+            target: ".cursor/mcp.json in the project (or ~/.cursor/mcp.json for every project)",
+            language: "json",
+            text: mcp_servers,
+        },
+        ConfigSnippet {
+            id: "vscode",
+            app: "VS Code",
+            target: ".vscode/mcp.json in the project",
+            language: "json",
+            text: pretty(serde_json::json!({
+                "servers": { CONFIG_NAME: { "type": "stdio", "command": bridge, "args": [] } }
+            })),
+        },
+    ]
+}
+
+/// The config snippets for this machine's bridge.
+pub fn snippets() -> Result<Vec<ConfigSnippet>, AppError> {
+    Ok(config_snippets(&bridge()?.path))
+}
+
+/// The newest `limit` (at most 1,000) MCP calls, newest first.
+pub fn history(ctx: &Ctx, limit: i64) -> Result<Vec<McpCall>, AppError> {
+    audit::history(ctx, limit.clamp(1, crate::db::mcp_calls::KEEP))
+}
+
+/// Forgets the call history, for `actor` — the user, from Rezure's window:
+/// an AI app can't wipe the record of what it did.
+pub fn clear_history(ctx: &Ctx, actor: Actor) -> Result<(), AppError> {
+    if actor != Actor::Ui {
+        return Err(AppError::SettingLocked {
+            field: "the MCP call history".to_string(),
+            by: ops_lock::actor_label(&actor),
+        });
+    }
+    audit::clear(ctx)
 }
 
 /// The access level as it stands.
@@ -95,7 +216,14 @@ pub fn level(ctx: &Ctx) -> Level {
 
 /// See [`McpStatus`].
 pub fn status(ctx: &Ctx) -> McpStatus {
-    McpStatus { access: level(ctx) }
+    McpStatus {
+        access: level(ctx),
+        sessions: ctx.mcp.sessions.list(),
+        bridge: bridge().unwrap_or_else(|err| Bridge {
+            path: err.to_string(),
+            exists: false,
+        }),
+    }
 }
 
 /// Sets the MCP access level to `level`, for `actor` — which must be the
@@ -134,6 +262,59 @@ pub fn set_access(ctx: &Ctx, level: Level, actor: Actor) -> Result<McpStatus, Ap
 mod tests {
     use super::*;
     use crate::services::ServiceManager;
+
+    /// A path with spaces and backslashes (and a user name like this
+    /// machine's) comes out as valid JSON holding exactly that path.
+    #[test]
+    fn config_snippets_escape_the_bridge_path() {
+        let path = r"C:\Users\- LENOVO -\AppData\Local\Rezure\rezure-mcp.exe";
+        let snippets = config_snippets(path);
+
+        let ids: Vec<&str> = snippets.iter().map(|snippet| snippet.id).collect();
+        assert_eq!(ids, ["claude-desktop", "claude-code", "cursor", "vscode"]);
+        for snippet in snippets.iter().filter(|snippet| snippet.language == "json") {
+            let value: serde_json::Value = serde_json::from_str(&snippet.text)
+                .unwrap_or_else(|err| panic!("{}: {err}\n{}", snippet.id, snippet.text));
+            let server = if snippet.id == "vscode" {
+                assert_eq!(value["servers"]["rezure"]["type"], "stdio");
+                &value["servers"]["rezure"]
+            } else {
+                &value["mcpServers"]["rezure"]
+            };
+            assert_eq!(server["command"], path, "{}", snippet.id);
+        }
+        assert_eq!(
+            snippets[1].text,
+            format!("claude mcp add rezure -- \"{path}\"")
+        );
+    }
+
+    #[test]
+    fn the_bridge_is_looked_for_beside_rezure() {
+        let bridge = bridge().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            PathBuf::from(&bridge.path).parent(),
+            exe.parent(),
+            "{bridge:?}"
+        );
+        assert!(bridge.path.ends_with(BRIDGE_EXE));
+    }
+
+    #[test]
+    fn only_the_user_clears_the_history() {
+        let ctx = ctx();
+        let err = clear_history(
+            &ctx,
+            Actor::Mcp {
+                client: "Claude Code".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::SettingLocked { .. }), "{err:?}");
+        clear_history(&ctx, Actor::Ui).unwrap();
+        assert!(history(&ctx, 50).unwrap().is_empty());
+    }
 
     fn ctx() -> Ctx {
         Ctx::for_test(ServiceManager::new(Vec::new())).0

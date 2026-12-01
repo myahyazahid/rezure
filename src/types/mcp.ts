@@ -2,9 +2,51 @@
  *  `config::settings::McpAccess`. */
 export type McpAccess = 'off' | 'readOnly' | 'manage' | 'full'
 
+/** An AI app connected right now — mirrors `services::mcp::sessions::SessionInfo`. */
+export interface McpSession {
+  id: string
+  /** The app's name, once it has said it. */
+  client: string | null
+  /** When it connected, in ms since the epoch. */
+  since: number
+}
+
+/** The bridge AI apps launch — mirrors `services::mcp::Bridge`. */
+export interface McpBridge {
+  path: string
+  exists: boolean
+}
+
 /** What Settings → MCP shows — mirrors `services::mcp::McpStatus`. */
 export interface McpStatus {
   access: McpAccess
+  sessions: McpSession[]
+  bridge: McpBridge
+}
+
+/** One AI app's config to paste — mirrors `services::mcp::ConfigSnippet`. */
+export interface McpConfigSnippet {
+  id: 'claude-desktop' | 'claude-code' | 'cursor' | 'vscode'
+  app: string
+  /** Where it goes, in words. */
+  target: string
+  language: 'json' | 'shell'
+  text: string
+}
+
+/** One recorded tool call — mirrors `db::mcp_calls::McpCall`. */
+export interface McpCall {
+  id: number
+  at: number
+  client: string
+  session: string
+  tool: string
+  /** The arguments, as redacted JSON. */
+  args: string
+  approval: 'not_needed' | 'approved' | 'denied' | 'timed_out'
+  outcome: 'ok' | 'error'
+  message: string | null
+  durationMs: number
 }
 
 /** A destructive action an AI app asked for at the Manage level, waiting

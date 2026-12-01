@@ -1652,3 +1652,28 @@ async fn prompt_arguments_complete() {
         .unwrap();
     assert!(above.values.is_empty());
 }
+
+// -------------------------------------------------------------- sessions
+
+/// Settings → MCP lists the app while it's connected, by name, and drops
+/// it when the connection ends.
+#[tokio::test]
+async fn a_connected_app_is_listed_by_name_until_it_leaves() {
+    let r = rig(Level::ReadOnly).await;
+
+    assert!(
+        eventually(|| {
+            r.ctx
+                .mcp
+                .sessions
+                .list()
+                .first()
+                .is_some_and(|session| session.client.as_deref() == Some("Claude Code"))
+        })
+        .await
+    );
+
+    let Rig { ctx, client, .. } = r;
+    client.cancel().await.unwrap();
+    assert!(eventually(|| ctx.mcp.sessions.list().is_empty()).await);
+}

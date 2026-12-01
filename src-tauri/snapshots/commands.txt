@@ -1,4 +1,4 @@
-# 147 commands
+# 150 commands
 binaries::pub fn list_binaries() -> Vec<BinaryStatus>
 binaries::pub async fn install_binary(app: AppHandle, id: String, accept_license: Option<bool>) -> Result<BinaryStatus, AppError>
 binaries::pub async fn list_localdb_releases() -> Result<Vec<msi::LocalDbRelease>, AppError>
@@ -55,6 +55,9 @@ mcp::pub fn mcp_status(app: AppHandle) -> Result<McpStatus, AppError>
 mcp::pub fn set_mcp_access(level: Level, app: AppHandle) -> Result<McpStatus, AppError>
 mcp::pub fn pending_mcp_approvals(app: AppHandle) -> Result<Vec<approval::Request>, AppError>
 mcp::pub fn respond_mcp_approval(id: String, allow: bool, app: AppHandle) -> Result<(), AppError>
+mcp::pub fn list_mcp_calls(limit: Option<i64>, app: AppHandle) -> Result<Vec<McpCall>, AppError>
+mcp::pub fn clear_mcp_calls(app: AppHandle) -> Result<(), AppError>
+mcp::pub fn mcp_config_snippets() -> Result<Vec<ConfigSnippet>, AppError>
 node::pub fn list_node_versions() -> Vec<NodeVersionStatus>
 node::pub async fn set_active_node_version(id: String, app: AppHandle) -> Result<Vec<NodeVersionStatus>, AppError>
 node::pub async fn list_node_catalog(refresh: bool) -> Result<Vec<NodeRelease>, AppError>

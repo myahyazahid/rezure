@@ -762,6 +762,10 @@ impl ServerHandler for RezureServer {
             self.session.id,
             request.protocol_version
         );
+        self.ctx
+            .mcp
+            .sessions
+            .name(&self.ctx, &self.session.id, &name);
         *lock(&self.session.client) = Some(name);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
@@ -796,6 +800,11 @@ impl ServerHandler for RezureServer {
         let started = SystemTime::now();
         let clock = Instant::now();
         let client = self.client_name(&context);
+        // A 2026-07-28 app names itself on each request, not once.
+        self.ctx
+            .mcp
+            .sessions
+            .name(&self.ctx, &self.session.id, &client);
         let args = request.arguments.clone().unwrap_or_default();
         let args_value = Value::Object(args.clone());
 
@@ -1143,6 +1152,7 @@ where
         return;
     }
     let session = Arc::clone(&server.session);
+    let ctx = server.ctx.clone();
     let status = StatusWatch::with_window(&server.ctx.activity, server.status_window);
     let running = match serve_server_with_ct(server, transport, stop.clone()).await {
         Ok(running) => running,
@@ -1151,6 +1161,10 @@ where
             return;
         }
     };
+    ctx.mcp.sessions.open(&ctx, &session.id);
+    if let Some(name) = lock(&session.client).clone() {
+        ctx.mcp.sessions.name(&ctx, &session.id, &name);
+    }
     let follower = tokio::spawn(follow_level(levels, running.peer().clone(), stop));
     let status_follower = tokio::spawn(follow_status(
         status,
@@ -1160,6 +1174,7 @@ where
     let _ = running.waiting().await;
     follower.abort();
     status_follower.abort();
+    ctx.mcp.sessions.close(&ctx, &session.id);
     log::info!("MCP session {} closed", session.id);
 }
 

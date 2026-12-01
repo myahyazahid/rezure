@@ -2,12 +2,30 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { McpAccess, McpApprovalRequest, McpApprovalSettled, McpStatus } from '@/types/mcp'
+import type {
+  McpAccess,
+  McpApprovalRequest,
+  McpApprovalSettled,
+  McpBridge,
+  McpCall,
+  McpConfigSnippet,
+  McpSession,
+  McpStatus,
+} from '@/types/mcp'
+import type { ActivityEntry } from '@/types/activity'
+import { createToastBatcher, type McpToast } from '@/composables/mcpToasts'
 
 // Keep in sync with `ASK_EVENT` / `SETTLED_EVENT` in
 // src-tauri/src/services/mcp/approval.rs
 const APPROVAL_EVENT = 'mcp://approval'
 const APPROVAL_SETTLED_EVENT = 'mcp://approval-settled'
+// Keep in sync with `CHANGED_EVENT` in src-tauri/src/services/mcp/sessions.rs
+const SESSIONS_EVENT = 'mcp://sessions'
+// Keep in sync with `NEW_EVENT` in src-tauri/src/services/activity.rs
+const ACTIVITY_EVENT = 'activity://new'
+
+/** How long a toast stays up. */
+const TOAST_SHOWN_MS = 7000
 
 function errorMessage(e: unknown): string {
   if (typeof e === 'string') return e
@@ -24,9 +42,79 @@ export const useMcpStore = defineStore('mcp', () => {
   const saving = ref(false)
   const error = ref<string | null>(null)
 
+  const sessions = ref<McpSession[]>([])
+  const bridge = ref<McpBridge | null>(null)
+
   function apply(status: McpStatus) {
     access.value = status.access
+    sessions.value = status.sessions
+    bridge.value = status.bridge
     loaded.value = true
+  }
+
+  /** Keeps the connected apps current while Settings → MCP is open. */
+  async function watchSessions(): Promise<UnlistenFn> {
+    return listen(SESSIONS_EVENT, () => fetchStatus())
+  }
+
+  // ---- call history
+
+  const calls = ref<McpCall[]>([])
+  const historyError = ref<string | null>(null)
+
+  async function fetchHistory() {
+    historyError.value = null
+    try {
+      calls.value = await invoke<McpCall[]>('list_mcp_calls', { limit: 200 })
+    } catch (e) {
+      historyError.value = errorMessage(e)
+    }
+  }
+
+  async function clearHistory() {
+    historyError.value = null
+    try {
+      await invoke('clear_mcp_calls')
+      calls.value = []
+    } catch (e) {
+      historyError.value = errorMessage(e)
+    }
+  }
+
+  // ---- config to copy
+
+  const snippets = ref<McpConfigSnippet[]>([])
+
+  async function fetchSnippets() {
+    try {
+      snippets.value = await invoke<McpConfigSnippet[]>('mcp_config_snippets')
+    } catch (e) {
+      error.value = errorMessage(e)
+    }
+  }
+
+  // ---- toasts for what AI apps do
+
+  const toasts = ref<McpToast[]>([])
+
+  function dismissToast(id: number) {
+    toasts.value = toasts.value.filter((toast) => toast.id !== id)
+  }
+
+  /** Shows a toast for each burst of changes an AI app makes. Call once,
+   *  from the component that shows them. */
+  async function watchToasts(): Promise<UnlistenFn> {
+    const batcher = createToastBatcher((toast) => {
+      toasts.value = [...toasts.value, toast]
+      setTimeout(() => dismissToast(toast.id), TOAST_SHOWN_MS)
+    })
+    const unlisten = await listen<ActivityEntry>(ACTIVITY_EVENT, (event) =>
+      batcher.receive(event.payload),
+    )
+    return () => {
+      unlisten()
+      batcher.dispose()
+    }
   }
 
   async function fetchStatus() {
@@ -101,6 +189,18 @@ export const useMcpStore = defineStore('mcp', () => {
     error,
     fetchStatus,
     setAccess,
+    sessions,
+    bridge,
+    watchSessions,
+    calls,
+    historyError,
+    fetchHistory,
+    clearHistory,
+    snippets,
+    fetchSnippets,
+    toasts,
+    dismissToast,
+    watchToasts,
     approvals,
     approvalError,
     watchApprovals,

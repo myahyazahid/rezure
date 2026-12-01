@@ -1354,16 +1354,16 @@ port/framework/argumen tanpa sumber/prompt di atas level.
 
 ## TahapMCP-12 — Panel Settings → MCP, toast, dan Copy config
 
-- [ ] `commands/mcp.rs` dilengkapi (tipis, sesuai aturan v3.8): `mcp_status` (akses, sesi aktif
+- [x] `commands/mcp.rs` dilengkapi (tipis, sesuai aturan v3.8): `mcp_status` (akses, sesi aktif
       beserta nama client-nya, path jembatan dan apakah file-nya ada), `list_mcp_calls`,
       `clear_mcp_calls`, dan `mcp_config_snippets`. `set_mcp_access` sudah ada sejak TahapMCP-03,
       `respond_mcp_approval` sejak TahapMCP-09.
-- [ ] **Toast** saat AI bertindak, dari event `activity://new` (v3.8) dengan `Actor::Mcp`. Hanya
+- [x] **Toast** saat AI bertindak, dari event `activity://new` (v3.8) dengan `Actor::Mcp`. Hanya
       untuk aksi yang mengubah kondisi, bukan untuk tool baca. Contoh: "Claude Code me-restart
       MySQL", dengan link ke riwayat. Aksi beruntun dalam beberapa detik digabung menjadi satu toast
       ("Claude Code melakukan 4 aksi"). Toast untuk aksi destruktif dan share memakai gaya
       peringatan.
-- [ ] Panel **Settings → MCP** di frontend (`<script setup>`, store Pinia `mcp` dari TahapMCP-03):
+- [x] Panel **Settings → MCP** di frontend (`<script setup>`, store Pinia `mcp` dari TahapMCP-03):
       - Pilihan Off / Read-only / Manage / Full access, dengan penjelasan singkat per level. Manage
         menyebut bahwa aksi destruktif meminta persetujuan. Full access menyebut bahwa semua aksi,
         termasuk hapus database dan export data, bisa langsung dijalankan AI tanpa persetujuan dari
@@ -1374,13 +1374,63 @@ port/framework/argumen tanpa sumber/prompt di atas level.
         Code (`.vscode/mcp.json`). Snippet dibuat di Rust (`mcp_config_snippets`). Path jembatan
         diisi otomatis dan di-escape dengan benar untuk JSON.
       - Tabel riwayat panggilan, dengan tombol hapus riwayat.
-- [ ] Tidak ada yang ditulis ke config aplikasi AI. User sendiri yang menempelkan config-nya.
-- [ ] Unit test: snippet config untuk path dengan spasi dan backslash menghasilkan JSON yang valid,
+- [x] Tidak ada yang ditulis ke config aplikasi AI. User sendiri yang menempelkan config-nya.
+- [x] Unit test: snippet config untuk path dengan spasi dan backslash menghasilkan JSON yang valid,
       dan toast tidak muncul untuk aktivitas `Actor::Ui`. Jalankan `vite build`, karena handler
       inline berisi lebih dari satu statement lolos dari `vue-tsc` tapi gagal di build.
 
 **Selesai bila:** config dari Copy config bisa langsung dipakai di Claude Desktop, dan toast serta
 riwayat muncul saat AI me-restart service.
+
+### Hasil TahapMCP-12 (2026-12-01)
+
+`cargo test --lib`: 1.019 lolos (5 test baru). `cargo clippy --all-targets -D warnings` dan
+`cargo fmt --all --check` bersih. Frontend: `vue-tsc --build`, `npm run lint`, `vite build`, Prettier,
+dan `npm run test:unit` lolos (14 test, 5 di antaranya baru). **Tes manual di app belum dijalankan**:
+config dari Copy config ditempel ke Claude Desktop, lalu toast dan riwayat dicek saat AI me-restart
+service. Ini juga butuh installer/`rezure-mcp.exe` yang sudah dibangun (`npm run build:bridge`).
+
+**Backend:**
+
+| Bagian | Isi |
+|---|---|
+| `services::mcp::sessions` (baru) | `Sessions` (ada di `ctx.mcp`, seperti `approvals`): `open` saat sesi mulai di `serve_with`, `name` saat `initialize` dan di setiap `tools/call` (client 2026-07-28 menyebut namanya per request), `close` saat koneksi selesai. Setiap perubahan mengirim event `mcp://sessions`, dan nama yang sama tidak mengirim event lagi. `initialize` terjadi sebelum `open`, jadi nama dari `initialize` dipasang ulang tepat setelah `open` |
+| `McpStatus` | `{ access, sessions, bridge: { path, exists } }`. Jembatan dicari di samping exe Rezure (`mcp::bridge`, `BRIDGE_EXE = "rezure-mcp.exe"`), sama untuk installer dan `target/<profile>/` di dev |
+| `mcp::config_snippets(path)` | Fungsi murni untuk empat aplikasi. Claude Desktop dan Cursor: `{"mcpServers": {"rezure": {"command": …, "args": []}}}`. VS Code: `{"servers": {"rezure": {"type": "stdio", …}}}`. Claude Code: `claude mcp add rezure -- "<path>"` (path Windows tidak bisa berisi `"`, jadi kutip ganda cukup). JSON dibangun dengan `serde_json`, jadi backslash dan spasi di-escape dengan benar. Setiap snippet menyebut di mana harus ditempel. Untuk Claude Code ada catatan `--scope user` |
+| Riwayat | `mcp::history(ctx, limit)` (dibatasi 1–1.000) dan `mcp::clear_history(ctx, actor)`. Yang kedua hanya untuk `Actor::Ui`, karena aplikasi AI tidak boleh menghapus catatan perbuatannya sendiri |
+| Command | `mcp_status` (diperluas), `list_mcp_calls(limit?)` (default 200), `clear_mcp_calls`, `mcp_config_snippets`. Snapshot `commands.txt` 147 → 150 |
+
+Rezure tidak menulis ke file config aplikasi AI mana pun. Snippet hanya ditampilkan untuk disalin.
+
+**Frontend:**
+- `composables/mcpToasts.ts` (logika murni, dites dengan `node --test`): hanya entri `activity://new`
+  dengan `actor.kind === 'mcp'`. Tool baca tidak mencatat aktivitas, jadi setiap entri MCP memang
+  perubahan. Entri digabung **per aplikasi** dalam jendela 3 detik. Satu entri menjadi "Claude Code
+  restarted mysql"; beberapa entri menjadi "Claude Code did 4 things" beserta daftar per baris, dan
+  aksi yang gagal ditandai. Gaya peringatan dipakai untuk `drop`, `delete`, `remove`, `recreate`,
+  `force_stop`, `import`, switch LocalDB, dan share (selain stop).
+- `McpToasts.vue` dipasang sekali di `App.vue`, di kanan bawah. Toast hilang setelah 7 detik dan
+  punya link "See the history" yang membuka Settings lalu menggulir ke `#mcp-history`. State-nya
+  ada di store `mcp` (Pinia).
+- `components/mcp/McpSettingsPanel.vue` menggantikan bagian MCP sederhana dari TahapMCP-03 di
+  `SettingsView`:
+  - Empat level dengan penjelasan lengkap. Manage menyebut bahwa aksi destruktif meminta
+    persetujuan setiap kali. Full access menyebut bahwa hapus database, hapus project, export data,
+    dan set password bisa langsung dijalankan tanpa persetujuan Rezure.
+  - Status jembatan (path, atau "Not found") dan aplikasi yang tersambung beserta waktunya. Daftar
+    ini ikut ter-update dari `mcp://sessions`.
+  - Tab per aplikasi dengan snippet, tujuan tempelnya, dan tombol Copy config
+    (`navigator.clipboard`, dengan pesan cadangan kalau gagal). Ada juga peringatan kalau level masih
+    Off.
+  - Tabel riwayat (waktu, aplikasi, tool, persetujuan, hasil/pesan error, durasi; argumen tersensor
+    muncul di tooltip baris), tombol Refresh, dan Clear dengan konfirmasi dua langkah di tempat.
+
+**Test:** snippet untuk path dengan spasi dan backslash (`C:\Users\- LENOVO -\…`) menghasilkan JSON
+valid yang berisi path persis, dan perintah Claude Code dikutip; jembatan dicari di samping exe;
+hanya UI yang bisa menghapus riwayat; sesi dibuka, diberi nama sekali, dan ditutup (jumlah event);
+end-to-end aplikasi tercatat dengan namanya lalu hilang saat koneksi ditutup; toast (TS) tidak muncul
+untuk `ui`/`supervisor`/`startup`, satu perubahan, burst per aplikasi dengan kegagalan, gaya
+peringatan, jendela baru setelah toast, dan `dispose`.
 
 ## TahapMCP-13 — Skenario tes troubleshooting
 
@@ -1566,7 +1616,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-09 | Selesai (tes manual di app belum, menunggu tool destruktif di TahapMCP-10) | `approval` 3 jalur (MRTR dengan handle sekali pakai, `elicitation/create`, dialog Rezure + `ask_attention`), form kotak centang `approve`, 2 menit, `ToolDef::summary`, `pending_mcp_approvals`/`respond_mcp_approval`, `McpApprovalDialog.vue` |
 | TahapMCP-10 | Selesai (tes manual di app belum) | 46 tool di `manage.rs`/`destructive.rs`/`data_out.rs`, ringkasan persetujuan dari kondisi nyata, `projects::footprint`, `database::localdb_databases`, cek ekstensi di `import_sql`, LocalDB tidak bisa di-install dari AI (lisensi), tanpa password di Level 2 |
 | TahapMCP-11 | Selesai (cek slash command di Claude Code belum) | 13 prompt di `agent-docs/prompts/*.md` (di-embed), blok `<!-- if/unless manage/full -->` per level, rujukan tool/prompt dicek otomatis per level, completion project/database/framework/port |
-| TahapMCP-12 | Belum | |
+| TahapMCP-12 | Selesai (tes manual di app belum) | `Sessions` di `ctx.mcp` + event `mcp://sessions`, status jembatan, `config_snippets` (4 aplikasi, JSON via `serde_json`), riwayat (hapus hanya dari UI), toast per aplikasi dengan jendela 3 detik, `McpSettingsPanel.vue` |
 | TahapMCP-13 | Belum | |
 | TahapMCP-14 | Belum | |
 | TahapMCP-15 | Belum | |

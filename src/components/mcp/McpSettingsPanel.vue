@@ -1,0 +1,268 @@
+<script setup lang="ts">
+import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
+import type { UnlistenFn } from '@tauri-apps/api/event'
+import { useMcpStore } from '@/stores/mcp'
+import type { McpAccess, McpCall, McpConfigSnippet } from '@/types/mcp'
+
+/**
+ * Settings → MCP (TahapMCP-12): the access level, whether the bridge is
+ * there and which AI apps are connected, the config to paste into each app,
+ * and the history of every call. Rezure never writes into an AI app's
+ * config: the user pastes it.
+ */
+const mcp = useMcpStore()
+
+const LEVELS: { id: McpAccess; label: string; hint: string }[] = [
+  { id: 'off', label: 'Off', hint: 'No AI app can connect. Nothing is listening.' },
+  {
+    id: 'readOnly',
+    label: 'Read-only',
+    hint: 'Reads status, projects, logs and versions to help troubleshoot. Changes nothing.',
+  },
+  {
+    id: 'manage',
+    label: 'Manage',
+    hint: 'Also starts and stops services, switches and installs versions, creates projects. Anything destructive (dropping a database, deleting a project) asks you first, every time.',
+  },
+  {
+    id: 'full',
+    label: 'Full access',
+    hint: 'Everything, without asking Rezure: including dropping databases, deleting projects, exporting data and setting passwords. Your AI app may still ask you itself.',
+  },
+]
+
+const selectedApp = ref<McpConfigSnippet['id']>('claude-desktop')
+const selected = computed(
+  () => mcp.snippets.find((snippet) => snippet.id === selectedApp.value) ?? mcp.snippets[0],
+)
+const copied = ref(false)
+const copyError = ref<string | null>(null)
+const confirmingClear = ref(false)
+
+async function copySnippet() {
+  if (!selected.value) return
+  copyError.value = null
+  try {
+    await navigator.clipboard.writeText(selected.value.text)
+    copied.value = true
+    setTimeout(() => (copied.value = false), 2000)
+  } catch {
+    copyError.value = 'Copying failed - select the text and copy it yourself.'
+  }
+}
+
+async function clearHistory() {
+  confirmingClear.value = false
+  await mcp.clearHistory()
+}
+
+function when(ms: number): string {
+  return new Date(ms).toLocaleString()
+}
+
+const APPROVAL_LABELS: Record<McpCall['approval'], string> = {
+  not_needed: '-',
+  approved: 'Approved',
+  denied: 'Denied',
+  timed_out: 'No answer',
+}
+
+let unlisten: UnlistenFn | undefined
+
+function refresh() {
+  mcp.fetchStatus()
+  mcp.fetchHistory()
+}
+
+onMounted(async () => {
+  mcp.fetchSnippets()
+  unlisten = await mcp.watchSessions()
+})
+onActivated(refresh)
+onUnmounted(() => unlisten?.())
+</script>
+
+<template>
+  <div>
+    <h2 class="text-sm font-semibold text-neutral-900 dark:text-neutral-100">MCP</h2>
+    <p class="mt-0.5 text-xs text-neutral-500">
+      How much an AI app you connect (Claude, Cursor, VS Code) may do in Rezure. Every call is
+      recorded below, and Rezure shows a notice whenever an AI app changes something.
+    </p>
+    <p v-if="mcp.error" class="mt-2 text-xs text-red-600 dark:text-red-400">{{ mcp.error }}</p>
+
+    <div
+      role="radiogroup"
+      aria-label="MCP access level"
+      class="glass mt-3 grid grid-cols-1 gap-2 rounded-2xl p-3 sm:grid-cols-2"
+    >
+      <button
+        v-for="level in LEVELS"
+        :key="level.id"
+        type="button"
+        role="radio"
+        :aria-checked="mcp.access === level.id"
+        :disabled="mcp.saving"
+        class="rounded-xl px-3 py-2.5 text-left transition disabled:opacity-60"
+        :class="
+          mcp.access === level.id ? 'glass-selected ring-2 ring-accent-500/60' : 'glass-ghost'
+        "
+        @click="mcp.setAccess(level.id)"
+      >
+        <span class="block text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+          {{ level.label }}
+        </span>
+        <span class="block text-xs text-neutral-500">{{ level.hint }}</span>
+      </button>
+    </div>
+
+    <div class="glass mt-3 divide-y divide-neutral-900/8 rounded-2xl text-sm dark:divide-white/8">
+      <div class="flex items-center justify-between gap-4 p-4">
+        <span class="shrink-0 text-neutral-500">Bridge</span>
+        <span
+          v-if="mcp.bridge"
+          class="truncate font-mono text-xs"
+          :class="
+            mcp.bridge.exists
+              ? 'text-neutral-700 dark:text-neutral-300'
+              : 'text-red-600 dark:text-red-400'
+          "
+          :title="mcp.bridge.path"
+        >
+          {{ mcp.bridge.exists ? mcp.bridge.path : `Not found: ${mcp.bridge.path}` }}
+        </span>
+      </div>
+      <div class="flex items-start justify-between gap-4 p-4">
+        <span class="shrink-0 text-neutral-500">Connected</span>
+        <span v-if="mcp.access === 'off'" class="text-xs text-neutral-400">MCP is off</span>
+        <span v-else-if="!mcp.sessions.length" class="text-xs text-neutral-400"
+          >No AI app right now</span
+        >
+        <ul v-else class="text-right text-xs text-neutral-700 dark:text-neutral-300">
+          <li v-for="session in mcp.sessions" :key="session.id">
+            {{ session.client ?? 'An AI app' }}
+            <span class="text-neutral-400">since {{ when(session.since) }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="glass mt-3 rounded-2xl p-4">
+      <p class="font-semibold text-neutral-900 dark:text-neutral-100">Connect an AI app</p>
+      <p class="mt-0.5 text-xs text-neutral-500">
+        Copy the config for your app and paste it where it says. Rezure doesn't change your AI app's
+        files itself.
+      </p>
+      <div class="mt-3 flex flex-wrap gap-2" role="tablist" aria-label="AI app">
+        <button
+          v-for="snippet in mcp.snippets"
+          :key="snippet.id"
+          type="button"
+          role="tab"
+          :aria-selected="selected?.id === snippet.id"
+          class="rounded-full px-3 py-1 text-xs font-semibold transition"
+          :class="
+            selected?.id === snippet.id ? 'glass-selected ring-2 ring-accent-500/60' : 'glass-ghost'
+          "
+          @click="selectedApp = snippet.id"
+        >
+          {{ snippet.app }}
+        </button>
+      </div>
+      <template v-if="selected">
+        <p class="mt-3 text-xs text-neutral-500">Paste into {{ selected.target }}.</p>
+        <pre
+          class="glass-inset mt-2 overflow-x-auto rounded-xl p-3 font-mono text-xs text-neutral-800 select-all dark:text-neutral-200"
+          >{{ selected.text }}</pre>
+        <div class="mt-2 flex items-center gap-3">
+          <button
+            type="button"
+            class="glass-accent rounded-full px-4 py-1.5 text-xs font-semibold transition"
+            @click="copySnippet"
+          >
+            {{ copied ? 'Copied' : 'Copy config' }}
+          </button>
+          <span v-if="copyError" class="text-xs text-red-600 dark:text-red-400">{{
+            copyError
+          }}</span>
+          <span v-if="mcp.access === 'off'" class="text-xs text-neutral-500">
+            Pick a level above too - with MCP off, the app connects but can't do anything.
+          </span>
+        </div>
+      </template>
+    </div>
+
+    <div id="mcp-history" class="glass mt-3 rounded-2xl p-4">
+      <div class="flex items-center justify-between gap-4">
+        <div>
+          <p class="font-semibold text-neutral-900 dark:text-neutral-100">Call history</p>
+          <p class="mt-0.5 text-xs text-neutral-500">
+            The last 200 of up to 1,000 kept. Passwords and secrets are hidden.
+          </p>
+        </div>
+        <div class="flex shrink-0 gap-2">
+          <button
+            type="button"
+            class="glass-btn rounded-full px-3 py-1.5 text-xs font-semibold text-neutral-700 dark:text-neutral-200"
+            @click="mcp.fetchHistory()"
+          >
+            Refresh
+          </button>
+          <button
+            v-if="!confirmingClear"
+            type="button"
+            class="glass-btn rounded-full px-3 py-1.5 text-xs font-semibold text-neutral-700 disabled:opacity-50 dark:text-neutral-200"
+            :disabled="!mcp.calls.length"
+            @click="confirmingClear = true"
+          >
+            Clear
+          </button>
+          <button
+            v-else
+            type="button"
+            class="rounded-full bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+            @click="clearHistory"
+          >
+            Clear all
+          </button>
+        </div>
+      </div>
+      <p v-if="mcp.historyError" class="mt-2 text-xs text-red-600 dark:text-red-400">
+        {{ mcp.historyError }}
+      </p>
+      <p v-if="!mcp.calls.length" class="mt-3 text-xs text-neutral-400">No calls yet.</p>
+      <div v-else class="mt-3 max-h-96 overflow-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="text-neutral-500">
+            <tr>
+              <th class="py-1 pr-3 font-medium">When</th>
+              <th class="py-1 pr-3 font-medium">App</th>
+              <th class="py-1 pr-3 font-medium">Tool</th>
+              <th class="py-1 pr-3 font-medium">Approval</th>
+              <th class="py-1 pr-3 font-medium">Result</th>
+              <th class="py-1 text-right font-medium">Took</th>
+            </tr>
+          </thead>
+          <tbody
+            class="divide-y divide-neutral-900/8 text-neutral-700 dark:divide-white/8 dark:text-neutral-300"
+          >
+            <tr v-for="call in mcp.calls" :key="call.id" :title="call.args">
+              <td class="py-1.5 pr-3 whitespace-nowrap">{{ when(call.at) }}</td>
+              <td class="py-1.5 pr-3">{{ call.client }}</td>
+              <td class="py-1.5 pr-3 font-mono">{{ call.tool }}</td>
+              <td class="py-1.5 pr-3">{{ APPROVAL_LABELS[call.approval] }}</td>
+              <td
+                class="max-w-xs truncate py-1.5 pr-3"
+                :class="call.outcome === 'error' ? 'text-red-600 dark:text-red-400' : ''"
+                :title="call.message ?? ''"
+              >
+                {{ call.outcome === 'ok' ? 'OK' : (call.message ?? 'Error') }}
+              </td>
+              <td class="py-1.5 text-right tabular-nums">{{ call.durationMs }} ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>
