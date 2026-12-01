@@ -27,6 +27,7 @@ use crate::db::projects::{ProjectInfo, ProjectKind};
 use crate::services::ctx::Ctx;
 use crate::services::frameworks::ServeProfile;
 use crate::services::{db_profiles, mssql_localdb, php, php_pool, postgres, projects};
+use crate::utils::error::AppError;
 use crate::utils::paths;
 
 /// The full guide, with `{{home}}` and `{{version}}` filled in on write.
@@ -335,6 +336,21 @@ fn render_claude_md() -> String {
          <!-- Claude Code loads this from every parent folder, so sessions in Rezure projects get it. -->\n\
          @AGENTS.md\n"
     )
+}
+
+/// The guide as the MCP server serves it (`rezure://guide`): the same text
+/// written to `docs\how-rezure-works.md`.
+pub fn guide(app_version: &str) -> Result<String, AppError> {
+    Ok(render_guide(
+        &paths::home()?.display().to_string(),
+        app_version,
+    ))
+}
+
+/// `AGENTS.md` as it would be written right now, for the MCP server
+/// (`rezure://machine`). Reads only; scans the projects like a refresh does.
+pub fn agents_md(ctx: &Ctx, app_version: &str) -> Result<String, AppError> {
+    Ok(render_agents_md(&gather(ctx, app_version, &paths::home()?)))
 }
 
 fn render_guide(home: &str, app_version: &str) -> String {

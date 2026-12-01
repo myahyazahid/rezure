@@ -634,25 +634,7 @@ fn detect_xampp() -> Vec<DetectedDatadir> {
 /// Pulls `datadir=...` out of a `my.ini`, tolerating the quoting and
 /// slash direction these files vary in.
 fn read_ini_datadir(ini: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(ini).ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("datadir") else {
-            continue;
-        };
-        let value = rest
-            .trim_start()
-            .strip_prefix('=')?
-            .trim()
-            .trim_matches('"');
-        if !value.is_empty() {
-            return Some(value.replace('/', "\\"));
-        }
-    }
-    None
+    ini_datadir(&std::fs::read_to_string(ini).ok()?)
 }
 
 /// The first `1.2`/`1.2.3`-shaped token in a folder name, reusing the same
@@ -683,6 +665,204 @@ fn server_version(exe: &Path) -> Option<String> {
     let after_ver = text.split("Ver ").nth(1)?;
     let token = after_ver.split_whitespace().next()?;
     binaries::version_from_folder_name(token)
+}
+
+// ------------------------------------------------------- inspecting a folder
+
+/// What [`inspect_dir`] read from a MySQL/MariaDB install folder.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDirInspection {
+    /// The folder, as it was given.
+    pub folder: String,
+    /// The config the server launches with: `my.ini` or `my.cnf` in the
+    /// folder or its `bin`. `None` when there's neither.
+    pub config_file: Option<String>,
+    /// `datadir=` from that config, made absolute against the folder when
+    /// it's written relative (as MySQL resolves it against its basedir).
+    pub datadir: Option<String>,
+    pub datadir_exists: bool,
+    /// The engine that wrote the datadir, from its own files — see
+    /// `Engine::detect_from_datadir`. `None` for an empty or unrecognised
+    /// one.
+    pub datadir_engine: Option<Engine>,
+    /// `port=` from the server's section of that config.
+    pub port: Option<u16>,
+    /// The folder holding the server binary, when there is one.
+    pub binary_dir: Option<String>,
+    /// The binary's version: from its version resource, read without
+    /// running it, or else from the folder's name.
+    pub binary_version: Option<String>,
+    /// Which engine the binary is: MariaDB when the folder says so or it
+    /// ships `mariadbd.exe`, MySQL otherwise.
+    pub binary_engine: Option<Engine>,
+    /// What's worth knowing before adding it as a profile, in words.
+    pub warnings: Vec<String>,
+}
+
+/// Reads what matters about the MySQL/MariaDB install in `folder` (Laragon's
+/// `D:\laragon\bin\mysql\mysql-8.0.30`, say) — for datadirs outside the
+/// standard places [`detect`] looks.
+///
+/// Reads only `my.ini`/`my.cnf` (in `folder` or its `bin`), and of those
+/// only `datadir=` and `port=`; learns the server's version from its
+/// executable's version resource, **never by running it** — the folder may
+/// have been named by an AI app over MCP; and checks whether the datadir
+/// exists and which engine wrote it. Writes nothing. `folder` must be an
+/// existing folder.
+pub fn inspect_dir(folder: &str) -> Result<DbDirInspection, AppError> {
+    let dir = Path::new(folder.trim());
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(AppError::NotAFolder {
+            path: folder.to_string(),
+            expected: "give the full path of a MySQL or MariaDB install folder".to_string(),
+        });
+    }
+    let mut warnings = Vec::new();
+
+    let config = ["my.ini", "my.cnf"]
+        .into_iter()
+        .flat_map(|name| [dir.join(name), dir.join("bin").join(name)])
+        .find(|candidate| candidate.is_file());
+    let content = config
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    match (&config, &content) {
+        (None, _) => warnings.push(format!(
+            "no my.ini or my.cnf in {} or its bin folder - the server would start on its built-in defaults",
+            dir.display()
+        )),
+        (Some(path), None) => warnings.push(format!("{} couldn't be read", path.display())),
+        _ => {}
+    }
+
+    let datadir = content.as_deref().and_then(ini_datadir).map(|value| {
+        let path = PathBuf::from(&value);
+        if path.is_absolute() {
+            path
+        } else {
+            dir.join(path)
+        }
+    });
+    if let (Some(path), None) = (&config, &datadir) {
+        if content.is_some() {
+            warnings.push(format!("{} has no datadir= line", path.display()));
+        }
+    }
+    let datadir_exists = datadir.as_ref().is_some_and(|path| path.is_dir());
+    let datadir_engine = datadir
+        .as_deref()
+        .filter(|_| datadir_exists)
+        .and_then(Engine::detect_from_datadir);
+    if let Some(path) = &datadir {
+        if !datadir_exists {
+            warnings.push(format!("the datadir {} doesn't exist", path.display()));
+        }
+    }
+
+    let exe = server_exe_in(dir);
+    let binary_dir = exe
+        .as_ref()
+        .and_then(|exe| exe.parent())
+        .map(|parent| parent.display().to_string());
+    let folder_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let binary_version = exe
+        .as_deref()
+        .and_then(crate::utils::file_version::read)
+        .or_else(|| binaries::version_from_folder_name(folder_name));
+    let binary_engine = exe.as_ref().map(|exe| {
+        let ships_mariadbd = exe.with_file_name("mariadbd.exe").is_file();
+        if ships_mariadbd || folder_name.to_lowercase().contains("mariadb") {
+            Engine::MariaDb
+        } else {
+            Engine::MySql
+        }
+    });
+    if exe.is_none() {
+        warnings.push(format!(
+            "no {SERVER_EXE} in {} or its bin folder - adding a profile needs an installed server of the datadir's version",
+            dir.display()
+        ));
+    }
+    if let (Some(data), Some(binary)) = (datadir_engine, binary_engine) {
+        if data != binary {
+            warnings.push(format!(
+                "the datadir was written by {} but this folder's server is {} - they can't open each other's data",
+                data.label(),
+                binary.label()
+            ));
+        }
+    }
+
+    Ok(DbDirInspection {
+        folder: dir.display().to_string(),
+        config_file: config.map(|path| path.display().to_string()),
+        datadir: datadir.map(|path| path.display().to_string()),
+        datadir_exists,
+        datadir_engine,
+        port: content.as_deref().and_then(ini_port),
+        binary_dir,
+        binary_version,
+        binary_engine,
+        warnings,
+    })
+}
+
+/// `datadir=` out of a `my.ini`'s text, tolerating the quoting and slash
+/// direction these files vary in.
+fn ini_datadir(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("datadir") else {
+            continue;
+        };
+        let value = rest
+            .trim_start()
+            .strip_prefix('=')?
+            .trim()
+            .trim_matches('"');
+        if !value.is_empty() {
+            return Some(value.replace('/', "\\"));
+        }
+    }
+    None
+}
+
+/// `port=` out of a `my.ini`'s text: the server's own (`[mysqld]`,
+/// `[mariadb]`, `[server]` and their variants) over a client section's,
+/// which names where clients connect, not where the server listens.
+fn ini_port(content: &str) -> Option<u16> {
+    let mut section = String::new();
+    let mut any = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "port" {
+            continue;
+        }
+        let Ok(port) = value.trim().trim_matches('"').parse::<u16>() else {
+            continue;
+        };
+        let server_section =
+            section.starts_with("mysqld") || section.starts_with("mariadb") || section == "server";
+        if server_section {
+            return Some(port);
+        }
+        any.get_or_insert(port);
+    }
+    any
 }
 
 // ------------------------------------------------------------------ actions
@@ -1572,6 +1752,137 @@ mod tests {
 
             assert!(matches!(err, AppError::ProfileNotFound { .. }));
             assert!(r.calls().is_empty());
+        }
+    }
+
+    mod inspect {
+        use super::*;
+
+        /// A throwaway install folder named `folder` under a fresh temp
+        /// root, with `files` (relative path, contents) written into it.
+        /// Removed when dropped.
+        struct Install {
+            root: PathBuf,
+            dir: PathBuf,
+        }
+
+        impl Drop for Install {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn install(folder: &str, files: &[(&str, &str)]) -> Install {
+            let root =
+                std::env::temp_dir().join(format!("rezure-inspect-{}", uuid::Uuid::new_v4()));
+            let dir = root.join(folder);
+            for (path, contents) in files {
+                let path = dir.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            Install { root, dir }
+        }
+
+        #[test]
+        fn a_folder_with_a_config_reports_its_datadir_port_and_server() {
+            let i = install(
+                "mariadb-10.4.32-winx64",
+                &[
+                    ("bin/mysqld.exe", ""),
+                    ("data/aria_log_control", ""),
+                    (
+                        "my.ini",
+                        "[client]\nport=3307\n\n[mysqld]\n# datadir=C:/elsewhere\ndatadir=\"data\"\nport = 3308\n",
+                    ),
+                ],
+            );
+
+            let found = inspect_dir(&i.dir.display().to_string()).unwrap();
+
+            assert_eq!(
+                found.config_file,
+                Some(i.dir.join("my.ini").display().to_string())
+            );
+            assert_eq!(
+                found.datadir,
+                Some(i.dir.join("data").display().to_string())
+            );
+            assert!(found.datadir_exists);
+            assert_eq!(found.datadir_engine, Some(Engine::MariaDb));
+            // The server's own section wins over the client's.
+            assert_eq!(found.port, Some(3308));
+            assert_eq!(
+                found.binary_dir,
+                Some(i.dir.join("bin").display().to_string())
+            );
+            // An empty stand-in has no version resource: the folder name.
+            assert_eq!(found.binary_version.as_deref(), Some("10.4.32"));
+            assert_eq!(found.binary_engine, Some(Engine::MariaDb));
+            assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        }
+
+        #[test]
+        fn a_folder_without_a_config_says_so() {
+            let i = install("mysql-8.0.30-winx64", &[("bin/mysqld.exe", "")]);
+
+            let found = inspect_dir(&i.dir.display().to_string()).unwrap();
+
+            assert_eq!(found.config_file, None);
+            assert_eq!(found.datadir, None);
+            assert_eq!(found.binary_engine, Some(Engine::MySql));
+            assert!(
+                found.warnings.iter().any(|w| w.contains("no my.ini")),
+                "{:?}",
+                found.warnings
+            );
+        }
+
+        #[test]
+        fn a_missing_datadir_and_a_mismatched_engine_are_warned_about() {
+            let missing = install(
+                "mysql-8.0.30-winx64",
+                &[
+                    ("bin/mysqld.exe", ""),
+                    ("my.ini", "[mysqld]\ndatadir=D:/no/such/rezure-datadir\n"),
+                ],
+            );
+            let found = inspect_dir(&missing.dir.display().to_string()).unwrap();
+            assert!(!found.datadir_exists);
+            assert_eq!(found.datadir_engine, None);
+            assert!(
+                found.warnings.iter().any(|w| w.contains("doesn't exist")),
+                "{:?}",
+                found.warnings
+            );
+
+            let mismatched = install(
+                "mariadb-10.11.6-winx64",
+                &[
+                    ("bin/mysqld.exe", ""),
+                    ("data/mysql.ibd", ""),
+                    ("my.ini", "[mysqld]\ndatadir=data\n"),
+                ],
+            );
+            let found = inspect_dir(&mismatched.dir.display().to_string()).unwrap();
+            assert_eq!(found.datadir_engine, Some(Engine::MySql));
+            assert!(
+                found.warnings.iter().any(|w| w.contains("can't open")),
+                "{:?}",
+                found.warnings
+            );
+        }
+
+        #[test]
+        fn only_an_existing_full_path_is_inspected() {
+            for path in ["mysql-8.0.30", r"C:\no\such\rezure-folder", ""] {
+                let err = inspect_dir(path).unwrap_err();
+                assert!(
+                    matches!(err, AppError::NotAFolder { .. }),
+                    "{path}: {err:?}"
+                );
+            }
         }
     }
 }

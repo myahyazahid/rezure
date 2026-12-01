@@ -351,6 +351,57 @@ impl Client {
         let conn = self.connect(database)?;
         run(&conn, sql).map_err(|e| self.error(e))
     }
+
+    /// Ends the session running Rezure's own `BACKUP` of `name`, from a
+    /// second connection. `Ok(false)` when there's none (yet): the
+    /// statement hasn't reached the server, or has already ended.
+    fn kill_backup(&self, name: &str) -> Result<bool, AppError> {
+        let rows = self.query("master", &kill_backup_sql(name))?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.first())
+            .is_some_and(|spid| spid.is_some()))
+    }
+}
+
+/// The batch [`Client::kill_backup`] runs: finds the request backing up
+/// `name` for a session Rezure opened (`APP=Rezure` in every connection
+/// string here), never this batch's own, ends it with `KILL`, and returns
+/// its session id, or `NULL` when there was none.
+///
+/// Why `KILL` rather than running the backup through a process to kill, as
+/// the other engines' dumps are: SQL Server's `BACKUP` runs inside the
+/// server, reached over ODBC, and `sqlcmd` isn't something Rezure can count
+/// on being installed. Export only runs on Rezure's own LocalDB, whose
+/// sessions are all this developer's, so ending one is theirs to ask for.
+fn kill_backup_sql(name: &str) -> String {
+    format!(
+        "SET NOCOUNT ON; \
+         DECLARE @spid int = (SELECT TOP (1) r.session_id \
+           FROM sys.dm_exec_requests r \
+           JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id \
+           WHERE r.command = N'BACKUP DATABASE' AND r.database_id = DB_ID({name}) \
+             AND s.program_name = N'Rezure' AND r.session_id <> @@SPID); \
+         IF @spid IS NOT NULL EXEC (N'KILL ' + CAST(@spid AS nvarchar(10))); \
+         SELECT @spid;",
+        name = nstring(name)
+    )
+}
+
+/// Deletes the `.bak` a stopped or failed backup left. The server may still
+/// hold the file for a moment after its session ends, so this tries a few
+/// times before leaving it (logged) for the user to remove.
+fn remove_backup_file(dest: &Path) {
+    for attempt in 0..10 {
+        match std::fs::remove_file(dest) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if attempt == 9 => {
+                log::warn!("could not remove {}: {err}", dest.display());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
 }
 
 /// Runs one batch and returns the rows of every result set it produced, each
@@ -778,12 +829,20 @@ impl DbClient for Client {
             nstring(&dest.display().to_string())
         );
 
+        // Listed so `database::cancel_export` can cancel it like any other
+        // export, though there's no process here to kill.
+        let cancel = progress.cancel_token().clone();
+        let _listed = database::list_export(name, cancel.clone());
+
         // The backup blocks this thread until it finishes; the file it
         // writes is watched from another, the way the MySQL export watches
-        // `mysqldump`'s output.
+        // `mysqldump`'s output. That thread is also what stops it: once the
+        // token is cancelled, it ends the backup's session from a second
+        // connection (`KILL`), which fails the `BACKUP` statement here.
         let done = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
+                let mut killed = false;
                 while !done.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(400));
                     let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -795,6 +854,14 @@ impl DbClient for Client {
                             estimated_total_bytes,
                         },
                     );
+                    if !killed && cancel.is_cancelled() {
+                        // Not found yet means the BACKUP hasn't reached the
+                        // server: asked again at the next poll.
+                        match self.kill_backup(name) {
+                            Ok(found) => killed = found,
+                            Err(err) => log::warn!("could not stop the backup of {name}: {err}"),
+                        }
+                    }
                 }
             });
             let result = self.query("master", &sql);
@@ -802,8 +869,14 @@ impl DbClient for Client {
             result
         });
 
+        // As on the other engines, a cancel wins even over a backup that
+        // finished in the same moment: the user asked for no file.
+        if cancel.is_cancelled() {
+            remove_backup_file(&dest);
+            return Err(AppError::ExportCancelled(name.to_string()));
+        }
         if let Err(err) = result {
-            let _ = std::fs::remove_file(&dest);
+            remove_backup_file(&dest);
             return Err(err);
         }
         Ok(dest)
@@ -982,8 +1055,10 @@ impl Client {
 fn decode_script(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -1035,6 +1110,22 @@ fn split_batches(script: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stopping a backup only ever ends Rezure's own `BACKUP` of that one
+    /// database, never this batch's session, and quotes the name.
+    #[test]
+    fn the_backup_kill_targets_only_rezures_own_backup_of_that_database() {
+        let sql = kill_backup_sql("shop'; DROP DATABASE x; --");
+
+        assert!(
+            sql.contains("DB_ID(N'shop''; DROP DATABASE x; --')"),
+            "{sql}"
+        );
+        assert!(sql.contains("r.command = N'BACKUP DATABASE'"), "{sql}");
+        assert!(sql.contains("s.program_name = N'Rezure'"), "{sql}");
+        assert!(sql.contains("r.session_id <> @@SPID"), "{sql}");
+        assert!(sql.trim_end().ends_with("SELECT @spid;"), "{sql}");
+    }
 
     fn client(auth: Auth, tls: TlsMode, trust: bool) -> Client {
         Client {

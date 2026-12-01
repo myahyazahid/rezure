@@ -56,8 +56,8 @@ pub enum AppError {
     #[error("{id} isn't available for PHP {php_version} yet")]
     ExtensionUnavailable { id: String, php_version: String },
 
-    #[error("unknown PHP extension: {0}")]
-    UnknownExtension(String),
+    #[error("unknown PHP extension: {id}{}", choices(available))]
+    UnknownExtension { id: String, available: Vec<String> },
 
     #[error("download failed: {0}")]
     Download(String),
@@ -215,6 +215,11 @@ pub enum AppError {
         "{path} doesn't look like a {engine} data directory - pick the folder that holds ibdata1"
     )]
     NotADatadir { path: String, engine: String },
+
+    /// A path a caller typed (not picked from a dialog) that should be an
+    /// existing folder and isn't.
+    #[error("{path} isn't a folder that exists - {expected}")]
+    NotAFolder { path: String, expected: String },
 
     #[error(
         "no {engine} {version} binary is installed - this profile's data needs that version, so install a matching one from the Switch page"
@@ -488,6 +493,7 @@ impl AppError {
             Self::ProfileUndeletable { .. } => "ProfileUndeletable",
             Self::DatadirAlreadyRegistered { .. } => "DatadirAlreadyRegistered",
             Self::NotADatadir { .. } => "NotADatadir",
+            Self::NotAFolder { .. } => "NotAFolder",
             Self::EngineBinaryMissing { .. } => "EngineBinaryMissing",
             Self::EngineMismatch { .. } => "EngineMismatch",
             Self::DatadirInUse { .. } => "DatadirInUse",

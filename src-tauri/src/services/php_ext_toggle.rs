@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::php;
+use crate::services::activity::{Actor, Change, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::{lifecycle, php_pool, ServiceStatus};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -593,36 +596,124 @@ pub fn status_for(php_version: &str) -> Result<Vec<ExtensionToggle>, AppError> {
         .collect())
 }
 
-/// Records the user's choice and returns the refreshed list, so the UI can't
-/// end up showing a toggle in a state that didn't actually save.
+/// The `ops_lock` key for one PHP version's extension override file.
+pub fn config_key(php_version: &str) -> String {
+    format!("config:php-ext@{php_version}")
+}
+
+/// The extension `id` names in [`CATALOG`], or an error listing every id
+/// that would have matched.
+pub fn resolve(id: &str) -> Result<&'static ExtensionMeta, AppError> {
+    find(id).ok_or_else(|| AppError::UnknownExtension {
+        id: id.to_string(),
+        available: CATALOG.iter().map(|ext| ext.id.to_string()).collect(),
+    })
+}
+
+/// What [`set_enabled`] left behind.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleOutcome {
+    /// The PHP version the choice was saved for, as installed (`8.3.20`
+    /// for a request that said `8.3`).
+    pub version: String,
+    /// The refreshed list, so the UI can't show a toggle in a state that
+    /// didn't save.
+    pub extensions: Vec<ExtensionToggle>,
+    /// A PHP service serving this version is running on what it loaded at
+    /// its last start: it has to restart before the change applies.
+    pub restart_needed: bool,
+}
+
+/// Turns bundled extension `id` on or off for the installed PHP version
+/// `php_version` names, for `actor`.
 ///
-/// Only ever writes the override file — never touches `conf.d` or the
-/// generated ini directly. The change reaches PHP the next time it starts
-/// and `php_ini::render` asks [`enabled_ids`] again, same as any other
-/// change to what a version's `ext/` contains.
+/// Only ever writes the override file, holding `config:php-ext@<version>`,
+/// never `conf.d` or the generated ini. The change reaches PHP the next time
+/// it starts and `php_ini::render` asks [`enabled_ids`] again, which is why
+/// the outcome says whether a running PHP needs a restart.
 pub fn set_enabled(
+    ctx: &Ctx,
     php_version: &str,
     id: &str,
     enabled: bool,
-) -> Result<Vec<ExtensionToggle>, AppError> {
-    let meta = find(id).ok_or_else(|| AppError::UnknownExtension(id.to_string()))?;
-    // Ensures the version itself is real before writing state for it — an
-    // override file for a version that was never installed would just be
-    // dead weight nothing ever reads.
-    php_dir_for(php_version)?;
+    actor: Actor,
+) -> Result<ToggleOutcome, AppError> {
+    // Both inputs are checked before anything is written: an override file
+    // for a version that was never installed would be dead weight nothing
+    // ever reads.
+    let meta = resolve(id)?;
+    let version = php::resolve_installed(php_version)?.version;
 
-    let mut overrides = load_overrides(php_version);
+    save_locked(ctx, &version, meta, enabled, actor)?;
+
+    Ok(ToggleOutcome {
+        extensions: status_for(&version)?,
+        restart_needed: serving(ctx, &version),
+        version,
+    })
+}
+
+/// [`save_choice`] for an already resolved `version`, holding its key, and
+/// recorded as an activity entry: `set_extension <version>`, `<id> on/off`.
+/// A busy key is no attempt, so it isn't recorded.
+fn save_locked(
+    ctx: &Ctx,
+    version: &str,
+    meta: &ExtensionMeta,
+    enabled: bool,
+    actor: Actor,
+) -> Result<(), AppError> {
+    let held = ctx.ops.acquire(
+        &[config_key(version)],
+        actor.clone(),
+        "set_extension",
+        lifecycle::mode_for(&actor),
+    )?;
+    let result = save_choice(version, meta, enabled);
+    drop(held);
+
+    let change = Change::new(actor, Domain::Php, "set_extension", version).detail(format!(
+        "{} {}",
+        meta.id,
+        if enabled { "on" } else { "off" }
+    ));
+    match &result {
+        Ok(()) => {
+            ctx.record_activity(change);
+        }
+        Err(err) => {
+            ctx.record_activity(change.failed(err.to_string()));
+        }
+    }
+    result
+}
+
+/// Writes one choice into `version`'s override file.
+fn save_choice(version: &str, meta: &ExtensionMeta, enabled: bool) -> Result<(), AppError> {
+    let mut overrides = load_overrides(version);
     // Kept minimal: a choice that matches the default isn't an override
     // worth remembering, and dropping it means a future change to
     // `default_on` takes effect for anyone who never touched this extension.
     if enabled == meta.default_on {
-        overrides.remove(id);
+        overrides.remove(meta.id);
     } else {
-        overrides.insert(id.to_string(), enabled);
+        overrides.insert(meta.id.to_string(), enabled);
     }
-    save_overrides(php_version, &overrides)?;
+    save_overrides(version, &overrides)
+}
 
-    status_for(php_version)
+/// Whether a running PHP service serves `version`: the default `php`
+/// service while `version` is the active one, or the pooled service a
+/// project pinned to it.
+fn serving(ctx: &Ctx, version: &str) -> bool {
+    let running = |id: &str| {
+        ctx.services
+            .find(id)
+            .is_ok_and(|service| service.info().status == ServiceStatus::Running)
+    };
+    (php::active_id() == version && running(php::SERVICE_ID))
+        || running(&php_pool::service_id(version))
 }
 
 #[cfg(test)]
@@ -688,9 +779,10 @@ mod tests {
             let state = state_path(&version).unwrap();
             let original = std::fs::read(&state).ok();
 
-            set_enabled(&version, candidate.id, true).unwrap();
+            let ctx = Ctx::for_test(crate::services::ServiceManager::new(Vec::new())).0;
+            set_enabled(&ctx, &version, candidate.id, true, Actor::Ui).unwrap();
             let (on, on_text) = loaded_modules(&exe);
-            set_enabled(&version, candidate.id, false).unwrap();
+            set_enabled(&ctx, &version, candidate.id, false, Actor::Ui).unwrap();
             let (off, _) = loaded_modules(&exe);
 
             match &original {
@@ -802,23 +894,110 @@ mod tests {
         cleanup(fake_version);
     }
 
-    #[test]
-    fn an_unknown_extension_id_is_refused_before_touching_any_php_version() {
-        // The version doesn't need to exist for this to fail correctly —
-        // the id is checked first, so this can't accidentally write state
-        // for a version that was never installed.
-        assert!(matches!(
-            set_enabled("0.0.0-does-not-exist", "not-a-real-extension", true),
-            Err(AppError::UnknownExtension(_))
-        ));
+    fn test_ctx() -> Ctx {
+        Ctx::for_test(crate::services::ServiceManager::new(Vec::new())).0
     }
 
     #[test]
-    fn set_enabled_rejects_a_php_version_that_isnt_installed() {
-        assert!(matches!(
-            set_enabled("0.0.0-rezure-test-not-installed", "sodium", true),
-            Err(AppError::PhpVersionNotFound { .. })
-        ));
+    fn an_unknown_extension_id_is_refused_with_the_valid_ids() {
+        // The version doesn't need to exist for this to fail correctly —
+        // the id is checked first, so this can't accidentally write state
+        // for a version that was never installed.
+        let err = set_enabled(
+            &test_ctx(),
+            "0.0.0-does-not-exist",
+            "not-a-real-extension",
+            true,
+            Actor::Ui,
+        )
+        .unwrap_err();
+        match &err {
+            AppError::UnknownExtension { id, available } => {
+                assert_eq!(id, "not-a-real-extension");
+                assert!(available.iter().any(|id| id == "intl"));
+            }
+            other => panic!("expected UnknownExtension, got {other:?}"),
+        }
+        assert!(err.to_string().contains("choose one of"), "{err}");
+    }
+
+    #[test]
+    fn a_php_version_that_isnt_installed_is_refused_before_writing() {
+        let fake_version = "0.0.0-rezure-test-not-installed";
+        cleanup(fake_version);
+        let ctx = test_ctx();
+
+        let err = set_enabled(&ctx, fake_version, "sodium", true, Actor::Ui).unwrap_err();
+
+        assert!(
+            matches!(err, AppError::PhpVersionNotFound { .. }),
+            "{err:?}"
+        );
+        assert!(!state_path(fake_version).unwrap().exists());
+        assert!(ctx.activity.after(0).is_empty());
+    }
+
+    #[test]
+    fn a_saved_choice_is_recorded_with_who_and_what() {
+        let fake_version = "0.0.0-rezure-test-recorded";
+        cleanup(fake_version);
+        let ctx = test_ctx();
+        let actor = Actor::Mcp {
+            client: "Claude Code".to_string(),
+        };
+
+        save_locked(
+            &ctx,
+            fake_version,
+            find("sodium").unwrap(),
+            true,
+            actor.clone(),
+        )
+        .unwrap();
+
+        assert!(enabled_ids(fake_version).contains(&"sodium"));
+        let entries = ctx.activity.after(0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].actor, actor);
+        assert_eq!(entries[0].domain, Domain::Php);
+        assert_eq!(entries[0].action, "set_extension");
+        assert_eq!(entries[0].target, fake_version);
+        assert_eq!(entries[0].detail.as_deref(), Some("sodium on"));
+        assert!(ctx.ops.holder(&config_key(fake_version)).is_none());
+
+        cleanup(fake_version);
+    }
+
+    #[test]
+    fn a_choice_is_turned_away_while_the_versions_key_is_held() {
+        let fake_version = "0.0.0-rezure-test-busy";
+        cleanup(fake_version);
+        let ctx = test_ctx();
+        let _held = ctx
+            .ops
+            .acquire(
+                &[config_key(fake_version)],
+                Actor::Ui,
+                "set_extension",
+                crate::services::ops_lock::Mode::Try,
+            )
+            .unwrap();
+
+        let err = save_locked(
+            &ctx,
+            fake_version,
+            find("sodium").unwrap(),
+            true,
+            Actor::Mcp {
+                client: "Claude Code".to_string(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::ServiceBusy { .. }), "{err:?}");
+        assert!(!state_path(fake_version).unwrap().exists());
+        // Busy is no attempt: nothing to record.
+        assert!(ctx.activity.after(0).is_empty());
     }
 
     #[test]

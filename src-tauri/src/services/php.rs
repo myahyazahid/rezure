@@ -43,6 +43,10 @@ use crate::utils::error::AppError;
 const FAMILY: &str = "php";
 const EXE: &str = "php.exe";
 
+/// The id of the default PHP service, the one serving the active version.
+/// A version a project pins gets its own: `php_pool::service_id`.
+pub const SERVICE_ID: &str = "php";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpVersionStatus {

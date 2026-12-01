@@ -28,6 +28,7 @@ export type ActivityDomain =
   | 'hosts'
   | 'share'
   | 'localDb'
+  | 'support'
 
 /** How a change went - mirrors `services::activity::Outcome`. */
 export type ActivityOutcome = { status: 'done' } | { status: 'failed'; message: string }

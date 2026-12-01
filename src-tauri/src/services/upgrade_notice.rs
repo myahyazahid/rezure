@@ -33,7 +33,7 @@ fn major_of(version: &str) -> Option<u64> {
 /// wrong in a visible way — a 4.x install told "v4 is out", or a button
 /// that `open_external_link` would refuse — so both are checked here too.
 fn worth_showing(notice: &UpgradeNotice, current_version: &str) -> bool {
-    let is_newer = major_of(current_version).map_or(true, |current| notice.major > current);
+    let is_newer = major_of(current_version).is_none_or(|current| notice.major > current);
     let is_web_link = notice.url.starts_with("https://") || notice.url.starts_with("http://");
     is_newer && is_web_link
 }

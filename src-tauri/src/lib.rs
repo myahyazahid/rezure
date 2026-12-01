@@ -148,6 +148,8 @@ pub fn run() {
                 commands::settings::update_settings,
                 commands::settings::list_code_editors,
                 commands::settings::storage_paths,
+                commands::mcp::mcp_status,
+                commands::mcp::set_mcp_access,
                 commands::db_profiles::list_db_profiles,
                 commands::db_profiles::active_db_profile,
                 commands::db_profiles::detect_db_profiles,
@@ -419,6 +421,9 @@ pub fn run() {
                     });
                 }
 
+                // What the MCP server follows; `Ctx` carries it, so it's
+                // registered with the settings it's made from.
+                app.manage(services::mcp::Signal::new(settings.mcp_access));
                 app.manage(config::settings::SettingsState::new(settings));
                 app.manage(config::device::DeviceIdState(config::device::load()));
                 app.manage(services::telemetry::SessionIdState(
@@ -576,6 +581,17 @@ pub fn run() {
                     // error instead of the whole app refusing to start over a
                     // local SQLite file problem (disk full, permissions, ...).
                     Err(err) => log::error!("failed to open the project database: {err}"),
+                }
+
+                // The MCP pipe, open while the access level isn't Off — see
+                // `services::mcp::pipe`. After the database, so calls are
+                // recorded from the first one; without it, MCP still works,
+                // unrecorded.
+                match services::ctx::Ctx::from_app(app.handle()) {
+                    Ok(ctx) => {
+                        tauri::async_runtime::spawn(services::mcp::pipe::run(ctx));
+                    }
+                    Err(err) => log::warn!("MCP not started: {err}"),
                 }
 
                 // Last, once the vhosts above are written and pooled PHP is

@@ -1,4 +1,4 @@
-# 142 commands
+# 144 commands
 binaries::pub fn list_binaries() -> Vec<BinaryStatus>
 binaries::pub async fn install_binary(app: AppHandle, id: String, accept_license: Option<bool>) -> Result<BinaryStatus, AppError>
 binaries::pub async fn list_localdb_releases() -> Result<Vec<msi::LocalDbRelease>, AppError>
@@ -10,7 +10,7 @@ changelog::pub async fn fetch_upgrade_notice(app: AppHandle) -> Option<UpgradeNo
 changelog::pub fn last_seen_changelog_version() -> Option<String>
 changelog::pub fn mark_changelog_seen(version: String) -> Result<(), AppError>
 composer::pub fn composer_installed() -> bool
-composer::pub async fn install_composer() -> Result<(), AppError>
+composer::pub async fn install_composer(app: AppHandle) -> Result<(), AppError>
 composer::pub fn list_composer_versions() -> Vec<ComposerVersionStatus>
 composer::pub async fn set_active_composer_version(id: String, app: AppHandle) -> Result<Vec<ComposerVersionStatus>, AppError>
 composer::pub async fn list_composer_catalog(refresh: bool) -> Result<Vec<ComposerRelease>, AppError>
@@ -51,6 +51,8 @@ dev_servers::pub async fn stop_outside_dev_server(id: String, app: AppHandle) ->
 donate::pub async fn fetch_donate_config() -> DonatePage
 donate::pub fn open_external_link(url: String) -> Result<(), AppError>
 logs::pub fn log_backlog(source: Option<String>, lines: Option<usize>, app: AppHandle) -> Result<Vec<LogLine>, AppError>
+mcp::pub fn mcp_status(app: AppHandle) -> Result<McpStatus, AppError>
+mcp::pub fn set_mcp_access(level: Level, app: AppHandle) -> Result<McpStatus, AppError>
 node::pub fn list_node_versions() -> Vec<NodeVersionStatus>
 node::pub async fn set_active_node_version(id: String, app: AppHandle) -> Result<Vec<NodeVersionStatus>, AppError>
 node::pub async fn list_node_catalog(refresh: bool) -> Result<Vec<NodeRelease>, AppError>
@@ -74,7 +76,7 @@ php::pub fn open_php_drop_in_dir() -> Result<(), AppError>
 php::pub async fn php_extensions(php_version: String) -> Result<Vec<ExtensionStatus>, AppError>
 php::pub async fn install_php_extension(app: AppHandle, id: String, php_version: String) -> Result<Vec<ExtensionStatus>, AppError>
 php::pub async fn list_bundled_php_extensions(php_version: String) -> Result<Vec<ExtensionToggle>, AppError>
-php::pub async fn set_bundled_php_extension(php_version: String, id: String, enabled: bool) -> Result<Vec<ExtensionToggle>, AppError>
+php::pub async fn set_bundled_php_extension(php_version: String, id: String, enabled: bool, app: AppHandle) -> Result<ToggleOutcome, AppError>
 php::pub async fn diagnose_project(id: String, app: AppHandle) -> Result<ProjectDiagnosis, AppError>
 php::pub async fn check_php_tls() -> Result<TlsCheck, AppError>
 php::pub fn ca_bundle_status() -> Result<CaBundleStatus, AppError>

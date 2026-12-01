@@ -1,3 +1,5 @@
+import type { McpAccess } from '@/types/mcp'
+
 export type DomainSuffix = 'test' | 'local' | 'dev'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
@@ -178,6 +180,8 @@ export interface Settings {
   /** Whether startup already turned "Use Rezure's PHP everywhere" on once. */
   phpPathAutoEnabled: boolean
   codeEditor: CodeEditor
+  /** Changed only through `set_mcp_access` — see `stores/mcp.ts`. */
+  mcpAccess: McpAccess
 }
 
 export interface SettingsPatch {

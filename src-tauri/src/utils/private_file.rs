@@ -80,10 +80,12 @@ pub fn create(path: &Path) -> io::Result<File> {
 }
 
 /// The current user's SID as a string (`S-1-5-21-…`), for an SDDL ACE.
+/// Shared with the MCP pipe (`services::mcp::pipe`), which only this user
+/// may open.
 ///
 /// The SID itself rather than a name: a name is translated through the
 /// locale and the domain, a SID is what the check compares against.
-fn current_user_sid() -> io::Result<String> {
+pub(crate) fn current_user_sid() -> io::Result<String> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
     // closing; `token` is closed once read; the buffer is sized by

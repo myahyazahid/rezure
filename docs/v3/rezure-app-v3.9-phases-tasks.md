@@ -289,7 +289,7 @@ terlalu besar). Setiap tahap punya test-nya sendiri, dan baru dianggap selesai k
 **Tujuan:** memutuskan library MCP sebelum menulis kode, karena dukungannya menentukan desain
 TahapMCP-04 (transport), 06 (progres), 07 (langganan), 09 (elicitation), dan 11 (completion).
 
-- [ ] Cek SDK resmi `rmcp` (`modelcontextprotocol/rust-sdk`): versi terbaru, versi spesifikasi MCP
+- [x] Cek SDK resmi `rmcp` (`modelcontextprotocol/rust-sdk`): versi terbaru, versi spesifikasi MCP
       yang didukung, dan lisensinya. Untuk setiap fitur di bawah, catat: didukung, didukung
       sebagian, atau tidak:
       - transport kustom di atas stream apa pun (`AsyncRead + AsyncWrite`), untuk named pipe;
@@ -303,17 +303,103 @@ TahapMCP-04 (transport), 06 (progres), 07 (langganan), 09 (elicitation), dan 11 
       - roots (`roots/list` dan `notifications/roots/list_changed`);
       - completion (`completion/complete`) untuk argumen prompt;
       - hasil tool dengan `isError: true` dan `structuredContent`.
-- [ ] Cek dependensinya: runtime `tokio` (Rezure sudah memakainya lewat Tauri), ukuran tambahan di
+- [x] Cek dependensinya: runtime `tokio` (Rezure sudah memakainya lewat Tauri), ukuran tambahan di
       binary, dan apakah ada yang bentrok dengan versi crate di `Cargo.lock`.
-- [ ] Bandingkan dengan menulis JSON-RPC sendiri untuk subset yang dipakai. Perkirakan jumlah baris
+- [x] Bandingkan dengan menulis JSON-RPC sendiri untuk subset yang dipakai. Perkirakan jumlah baris
       dan apa yang harus diuji sendiri.
-- [ ] Putuskan, lalu catat alasannya di dokumen ini (di bawah tahap ini) dan nanti di
+- [x] Putuskan, lalu catat alasannya di dokumen ini (di bawah tahap ini) dan nanti di
       `docs/v1/architecture.md` (TahapMCP-15). Kalau memilih `rmcp`, tulis fitur yang tidak
       didukung dan cara menutupnya (misalnya elicitation tidak ada → dialog Rezure selalu dipakai
       untuk persetujuan).
 
 **Selesai bila:** keputusan library dan tabel dukungan fitur tercatat di dokumen ini, dan
 `Cargo.toml` belum diubah kecuali untuk spike yang langsung dibuang.
+
+### Hasil TahapMCP-01 (2026-12-01)
+
+**Keputusan: pakai `rmcp` 3.12** (`modelcontextprotocol/rust-sdk`, rilis 2026-11-26, lisensi
+Apache-2.0, MSRV Rust 1.88), dengan `default-features = false, features = ["server",
+"elicitation"]`. Tanpa `macros`, karena registry tool Rezure dibangun dari metadata `ToolMeta`
+(TahapMCP-03), bukan dari atribut `#[tool]`.
+
+**Perubahan spesifikasi sejak dokumen ini ditulis.** Revisi MCP terbaru adalah **2026-07-28**, dan
+isinya mengubah beberapa asumsi di tahap-tahap berikutnya:
+
+- Handshake `initialize` dihapus (SEP-2567). Versi protokol, `clientInfo`, dan capability client
+  dikirim di `_meta` setiap request, dan ada `server/discover`. Client lama (2024-11-05 sampai
+  2025-11-25) masih memakai `initialize`. Server harus melayani **dua-duanya** sekaligus.
+- Request dari server ke client (`elicitation/create`, `roots/list`, sampling) **dilarang** di
+  2026-07-28. Penggantinya *Multi Round-Trip Request* (SEP-2322): tool mengembalikan
+  `InputRequiredResult` berisi request elicitation, lalu client mengulang panggilan dengan
+  jawabannya dan `requestState`.
+- Roots dan logging ditandai deprecated (SEP-2577).
+- `resources/subscribe` dan notifikasi `list_changed` yang dikirim sembarang waktu menjadi jalur
+  lama. Di 2026-07-28, client membuka `subscriptions/listen`, dan server mengirim notifikasi lewat
+  langganan itu.
+
+Spesifikasi ini tidak diperiksa langsung dari dokumen spesifikasinya. Semua poin di atas dibaca dari
+source dan doc comment `rmcp` 3.12.0 (`model.rs`, `model/mrtr.rs`, `handler/server.rs`,
+`service/server.rs`), yang merujuk ke nomor SEP-nya.
+
+**Tabel dukungan fitur `rmcp` 3.12.0** (dicek dari source crate, dan sebagian lewat spike):
+
+| Fitur | Dukungan | Catatan |
+|---|---|---|
+| Transport kustom di atas stream apa pun | ✓ | `IntoTransport` untuk semua `AsyncRead + AsyncWrite` (`transport/async_rw.rs`). **Spike:** `tokio::net::windows::named_pipe::NamedPipeServer` langsung dipakai `serve_server` |
+| Beberapa sesi sekaligus, state per sesi | ✓ | Satu `serve_server(handler.clone(), conn)` per koneksi pipe. **Spike:** dua client (`claude-code`, `cursor`) tersambung bersamaan, dan `RequestContext::client_info()` mengembalikan nama masing-masing |
+| Tool annotations | ✓ | `ToolAnnotations { read_only_hint, destructive_hint, idempotent_hint, open_world_hint }`. **Spike:** `readOnlyHint` sampai ke client |
+| `tools/list_changed`, `prompts/list_changed` | ✓ | Client lama: `Peer::notify_tool_list_changed()`. **Spike:** setelah level dinaikkan, kedua sesi menerima notifikasi dan `tools/list` berikutnya berisi tool baru. Client 2026-07-28: lewat `SubscriptionSink` dari `listen()` |
+| `notifications/progress` dengan `progressToken` | ✓ | `Peer::notify_progress(ProgressNotificationParam)`. Token dibaca dari `_meta` request |
+| `resources/subscribe` + `resources/updated` | ✓ sebagian | Jalur lama (`subscribe`/`unsubscribe`) ditandai deprecated. Jalur 2026-07-28: `accepted_subscription_filter` + `listen`. Keduanya harus diimplementasi (TahapMCP-07) |
+| Elicitation dan capability client | ✓ | Client lama: `Peer::create_elicitation` / `elicit_with_timeout`, dengan capability dari `supported_elicitation_modes()`. Client 2026-07-28: `InputRequiredResult` (MRTR). Request dari server ke client ditolak SDK di 2026-07-28 |
+| Roots | ✓ sebagian | `Peer::list_roots` (deprecated, hanya client lama). Di 2026-07-28 hanya lewat MRTR. Diperlakukan sebagai bonus, bukan andalan (TahapMCP-08) |
+| Completion (`completion/complete`) | ✓ | `ServerHandler::complete` |
+| `isError: true` dan `structuredContent` | ✓ | `CallToolResult::error`, `structured`, `structured_error`. **Spike:** keduanya sampai ke client |
+| Versi protokol per request | ✓ | `RequestContext::protocol_version()`, `client_info()`, `client_capabilities()` membaca `_meta` dulu, lalu state handshake lama |
+| Tasks (SEP-2663) | ✓ | `CallToolResponse::Task` + `get_task`/`cancel_task`. Bisa jadi jalur kedua untuk job (TahapMCP-06). Job sendiri tetap dipakai, karena tidak semua client mendukung tasks |
+
+**Spike** (di scratchpad, dibuang setelahnya, `Cargo.toml` app tidak diubah):
+- `ServerOptions::first_pipe_instance(true)` kedua untuk nama yang sama ditolak. Perlindungan dari
+  proses yang mendahului membuat pipe sudah tersedia di tokio.
+- Ukuran: binary server `rmcp` saja 3,17 MB, dibanding 0,56 MB untuk baseline tokio + serde_json +
+  named pipe. Tambahannya sekitar **2,6 MB**, dan di app kemungkinan lebih kecil karena `url`,
+  `idna`, dan `tokio` sudah ada. Sebagai pembanding, `rezureapp.exe` rilis sekarang 24,5 MB.
+
+**Dependensi terhadap `Cargo.lock`:** tidak ada yang bentrok. `tokio` 1, `tokio-util` 0.7,
+`serde`, `thiserror` 2, `uuid` 1, `url` 2, `schemars` 1, dan `tracing` 0.1 sudah ada di lock. Yang
+baru: `rmcp`, `futures`, `jiff`, `indexmap`, `pastey`, `unicode-*`, dan `sha2` 0.11 (duplikat dengan
+0.10 yang sudah ada).
+
+**Yang harus ikut diubah saat `rmcp` ditambahkan (TahapMCP-04):**
+- `rust-version` di `src-tauri/Cargo.toml` naik dari `1.77.2` ke `1.88`. Toolchain lokal (1.98) dan CI
+  (`dtolnay/rust-toolchain@stable`) sudah di atasnya.
+- `rmcp` menulis log lewat `tracing`, sedangkan app memakai `log`. Tambahkan `tracing = { version =
+  "0.1", features = ["log"] }`, supaya event `rmcp` diteruskan ke `log` (dan ke `tauri-plugin-log`
+  di build debug) tanpa memasang subscriber `tracing`.
+- Versi di-pin ke `3.12` (dengan `Cargo.lock`). `rmcp` rilis sangat cepat (3.5 → 3.12 dalam dua
+  bulan), jadi naik versi dilakukan sengaja, bukan ikut `cargo update`.
+
+**Dibanding menulis JSON-RPC sendiri.** Subset lama saja (initialize, tools, resources, prompts,
+progress, elicitation, list_changed) sekitar 800–1.200 baris ditambah test. Dengan revisi
+2026-07-28, server juga harus melayani `_meta` per request, `server/discover`, MRTR,
+`subscriptions/listen`, cache hint, dan menghapus field baru untuk client lama, **sambil tetap**
+melayani handshake lama. Itu kira-kira 2.000+ baris dan matriks test per versi protokol, yang harus
+diikuti setiap kali spesifikasi berubah. `rmcp` sudah mengerjakan semua itu dan diuji terhadap
+semua versi yang dikenalnya. Ini alasan utama memilih `rmcp`.
+
+**Dampak ke tahap lain** (berlaku mulai tahap terkait, dicatat di sini supaya tidak terlewat):
+
+| Tahap | Dampak |
+|---|---|
+| TahapMCP-04 | `clientInfo` dan capability dibaca per request (`RequestContext`), bukan hanya disimpan saat `initialize`. `list_changed` dikirim lewat dua jalur: `Peer` untuk client lama, `SubscriptionSink` untuk client 2026-07-28 |
+| TahapMCP-07 | `rezure://status` didukung lewat `resources/subscribe` (lama) dan `subscriptions/listen` (2026-07-28) |
+| TahapMCP-08 | Roots hanya bonus. Tanpa roots, parameter `project` wajib, atau tool menjawab dengan daftar pilihan |
+| TahapMCP-09 | Urutan persetujuan menjadi tiga jalur: (1) client 2026-07-28 → `InputRequiredResult` berisi elicitation, dengan `requestState` hanya sebagai handle ke persetujuan yang disimpan di Rezure (tidak memuat data yang dipercaya); (2) client lama dengan capability elicitation → `elicit_with_timeout`; (3) lainnya → dialog Rezure |
+| TahapMCP-11 | Completion argumen prompt didukung (`ServerHandler::complete`) |
+
+**Fitur yang tidak didukung dan cara menutupnya:** tidak ada. Satu-satunya batasan adalah client
+yang tidak mendukung elicitation sama sekali, dan untuk itu dialog Rezure tetap dipakai sesuai
+desain TahapMCP-09.
 
 ## TahapMCP-02 — Aksi yang belum ada (sisa v3.8)
 
@@ -330,13 +416,13 @@ diambil sekali di batas fungsi, dan aktivitas dicatat. Sisa nomor 8, 9, dan 12 d
 | `install:composer@<versi>` | Install Composer, sama seperti paket lain lewat `installs::run` |
 
 ### Tasks
-- [ ] **(Sisa 8)** `php_ext_toggle::set_enabled(ctx, php_version, id, enabled, actor)`: resolver
+- [x] **(Sisa 8)** `php_ext_toggle::set_enabled(ctx, php_version, id, enabled, actor)`: resolver
       versi PHP (`php::resolve_installed`) dan id extension (`find`, error dengan daftar id yang
       valid), kunci `config:php-ext@<versi>`, aktivitas `Php` `set_extension` dengan detail
       `<id> on/off`. Perilakunya tetap sama: hanya menulis file override, dan perubahan berlaku saat
       PHP start berikutnya. Command `set_bundled_php_extension` menjadi satu panggilan. Hasilnya
       menyebut apakah PHP perlu di-restart, supaya tool MCP bisa menyampaikannya.
-- [ ] **(Sisa 9)** `install_composer` menjadi aksi:
+- [x] **(Sisa 9)** `install_composer` menjadi aksi:
       - `composer::install` lewat `installs::run` (kunci `install:composer@<versi>`, `Progress`,
         aktivitas `Composer`), lalu `php_path::relink_tool(ctx, Tool::Composer, actor)` setelah
         kunci install dilepas, seperti install Node/Composer versi tertentu di TahapFND-14.
@@ -345,7 +431,7 @@ diambil sekali di batas fungsi, dan aktivitas dicatat. Sisa nomor 8, 9, dan 12 d
         memegang kunci project (aturan target v3.8 nomor 8). Di dalam kunci project, scaffold hanya
         memakai `composer::active_exe()`.
       - Command `install_composer` menjadi satu panggilan.
-- [ ] **(Sisa 12)** Export PostgreSQL dan SQL Server bisa dibatalkan:
+- [x] **(Sisa 12)** Export PostgreSQL dan SQL Server bisa dibatalkan:
       - PostgreSQL: `pg_dump` dijalankan sebagai proses yang handle-nya disimpan, lalu di-poll dan
         dibunuh saat `CancelToken` dibatalkan, sama seperti dump MySQL/MariaDB di TahapFND-05. File
         dump yang setengah jadi dihapus.
@@ -353,25 +439,25 @@ diambil sekali di batas fungsi, dan aktivitas dicatat. Sisa nomor 8, 9, dan 12 d
         query dibatalkan lewat koneksi kedua (`KILL`). Pilih yang paling sederhana, dan catat
         alasannya. Kalau dua-duanya tidak aman, catat dan biarkan tidak bisa dibatalkan.
       - `cancel_export` berfungsi untuk ketiga engine.
-- [ ] `doctor::machine(ctx) -> MachineReport` (fungsi baca baru, tanpa efek samping) untuk tool
+- [x] `doctor::machine(ctx) -> MachineReport` (fungsi baca baru, tanpa efek samping) untuk tool
       `run_doctor`: status service, port bawaan beserta pemegangnya (`ports::holder`), TLS PHP aktif
       (`check_active_tls`), kesehatan LocalDB (`localdb_health`), status PATH, dan profil database
       aktif. Setiap bagian yang gagal dibaca menjadi temuan, bukan error untuk seluruh laporan.
-- [ ] `ports::free_owned(ctx, port, actor)` untuk tool `free_port`: hanya mematikan pemegang dengan
+- [x] `ports::free_owned(ctx, port, actor)` untuk tool `free_port`: hanya mematikan pemegang dengan
       `HolderKind::Rezure`. Pemegang `Foreign`, `Service`, dan `System` tidak disentuh. Hasilnya
       berupa `PortHolder` beserta penjelasan cara menghentikannya, misalnya "port 80 dipegang IIS
       (`w3svc`), matikan manual". Aktivitas dicatat seperti `ports::free`. `ports::free` (untuk
       UI) tidak berubah.
-- [ ] `db_profiles::inspect_dir(path) -> DbDirInspection` (fungsi baca baru) untuk tool
+- [x] `db_profiles::inspect_dir(path) -> DbDirInspection` (fungsi baca baru) untuk tool
       `inspect_db_dir` dan prompt `adopt-database`/`migrate-from-laragon`: diberi folder instalasi
       MySQL/MariaDB (misalnya `D:\laragon\bin\mysql\mysql-8.0.30`), mencari `my.ini`/`my.cnf` di
       folder itu dan di `bin`, membaca `datadir=` dengan parser yang sudah ada, membaca versi
       binary, dan mengecek apakah datadir ada. Tidak menulis apa pun. Path harus folder yang ada.
       File di luar `my.ini`/`my.cnf` tidak dibaca.
-- [ ] Cek ulang setiap baris di tabel tool TahapMCP-08 dan 10 terhadap kode: fungsi yang dirujuk
+- [x] Cek ulang setiap baris di tabel tool TahapMCP-08 dan 10 terhadap kode: fungsi yang dirujuk
       ada, menerima `Ctx` + `Actor` (untuk aksi), dan memakai resolver. Fungsi yang ternyata belum
       ada ditambahkan di tahap ini, dan tabelnya dibetulkan.
-- [ ] Unit test: toggle extension memegang kunci dan mencatat aktivitas, toggle ke versi yang tidak
+- [x] Unit test: toggle extension memegang kunci dan mencatat aktivitas, toggle ke versi yang tidak
       ada ditolak sebelum menulis, `create` project tidak mengambil `php_path` sambil memegang
       kunci project, `free_owned` menolak pemegang `Foreign`, dan `inspect_dir` pada folder contoh
       (dengan `my.ini`, tanpa `my.ini`, dan `datadir` yang tidak ada). Pembatalan export PostgreSQL
@@ -381,77 +467,142 @@ diambil sekali di batas fungsi, dan aktivitas dicatat. Sisa nomor 8, 9, dan 12 d
 `architecture.rs`), dan di app toggle extension, install Composer, buat project Laravel di mesin
 tanpa Composer, dan batal export PostgreSQL berjalan seperti biasa.
 
+### Hasil TahapMCP-02 (2026-12-01)
+
+`cargo test --lib`: 860 lolos, 0 gagal (70 `#[ignore]`). `cargo clippy --all-targets` bersih.
+**Tes manual di app belum dijalankan** (toggle extension, install Composer, Laravel tanpa
+Composer, batal export PostgreSQL/SQL Server). Test `#[ignore]` yang butuh mesin sungguhan juga
+belum dijalankan: `postgres_client::tests::a_cancelled_export_leaves_no_file`,
+`projects::actions::tests::composer_is_ensured_before_the_project_key`, dan
+`doctor::tests::print_machine_report`.
+
+| Sisa / fungsi | Hasil |
+|---|---|
+| Sisa 8 | `php_ext_toggle::set_enabled(ctx, version, id, enabled, actor) -> ToggleOutcome { version, extensions, restart_needed }`. Id dicek dulu (`php_ext_toggle::resolve`, `AppError::UnknownExtension { id, available }` dengan daftar id), lalu versi (`php::resolve_installed`), lalu kunci `config:php-ext@<versi>` dengan `lifecycle::mode_for`. Aktivitas `Php` `set_extension <versi>`, detail `<id> on/off`. `restart_needed` true kalau service `php` (versi aktif) atau `php-<versi>` (pool) sedang jalan. Command mengembalikan `ToggleOutcome`, dan store `php.ts` membaca `extensions` |
+| Sisa 9 | Aksi baru `composer::ensure_installed(ctx, actor)`: tidak melakukan apa pun kalau sudah ada, kalau belum `composer::install_version` versi terbaru di katalog (kunci install, `Progress`, aktivitas, relink di bawah `php_path` setelah kunci install dilepas). `projects::create` memanggil `scaffold::check_new` (nama, template, folder belum ada), lalu `ensure_installed` untuk template ber-tag `composer`, **baru** mengambil `project:<nama>`. `scaffold_laravel` hanya memakai `composer::active_exe()`. `scaffold::install_composer`, `ensure_composer`, dan `composer::install_silent` dihapus. Command `install_composer` jadi satu panggilan |
+| Sisa 12 | Registry export di `database` jadi umum: `RunningExport { child: Option<Child>, cancel }`. `database::run_dump` (spawn, daftar, `watch_export`, hapus file kalau batal/gagal) dipakai MySQL dan `pg_dump`. **SQL Server: `KILL` lewat koneksi kedua**, dipilih karena `BACKUP` berjalan di dalam server lewat ODBC dan `sqlcmd` tidak dijamin ter-install. Saat token dibatalkan, thread pemantau mencari request `BACKUP DATABASE` untuk database itu dari sesi `program_name = 'Rezure'` (bukan sesinya sendiri), lalu `KILL`. Export hanya jalan di LocalDB milik Rezure, jadi semua sesinya milik user ini. File `.bak` dihapus dengan beberapa kali coba. `cancel_export` berlaku untuk ketiga engine, dan tombol batal di halaman Databases kini muncul untuk semuanya |
+| `doctor::machine(ctx)` | `MachineReport { services (beserta pemegang tiap port), tls, localdb, php_path, db_profile, findings }`. Semua port dicek dengan satu kali `netstat` (`ports::holders`, baru). Aturan temuan ada di fungsi murni `report()` dan dites tanpa mesin |
+| `ports::free_owned(ctx, port, actor)` | Hanya mematikan `HolderKind::Rezure`, dan berhenti di pemegang pertama yang bukan Rezure. `FreeOutcome { stopped, holder, message }` beserta saran sesuai jenis pemegang (nama service Windows, IIS/`System`, atau program lain). Tunggu-sampai-lepas dipakai bersama dengan `reclaim` (`wait_released`) |
+| `db_profiles::inspect_dir(path)` | Path harus absolut dan folder yang ada (`AppError::NotAFolder`, baru). Hanya membaca `my.ini`/`my.cnf` di folder atau `bin` (`datadir=`, `port=` dari section server). **Versi binary dibaca dari version resource exe (`utils::file_version`, baru), tidak dengan menjalankan `mysqld --version`**, karena folder itu bisa disebut AI, dan menjalankan exe dari path bebas melanggar aturan target nomor 6. Fallback ke nama folder. Peringatan untuk config yang tidak ada, datadir yang tidak ada, dan engine datadir yang beda dengan engine binary. Parser `datadir=` dipakai bersama `detect` (`ini_datadir`) |
+
+**Fungsi yang ternyata belum ada (dari cek ulang tabel TahapMCP-08 dan 10):**
+- `support::submit` belum berupa aksi (tanpa `Ctx`/`Actor`, tanpa aktivitas). Sekarang
+  `support::submit(ctx, payload, device_id, app_version, actor)` mencatat aktivitas `Support`
+  `submit_ticket <kategori>`, tanpa judul, isi, atau lampiran. `Domain::Support` baru (Rust dan
+  `types/activity.ts`). Catatan untuk TahapMCP-10: tool `submit_ticket` tidak boleh meneruskan
+  `attachment_paths`.
+- Status share untuk `get_status`: belum ada fungsi daftar. Ditambah `share::active() ->
+  Vec<ActiveShare { project_id, url }>`.
+- Fungsi lain di kedua tabel ada dan menerima `Ctx` + `Actor` (untuk aksi). Nama yang dibetulkan di
+  tabel: `share::active`, `db_profiles::active`, `postgres_roles::set_role_password`, dan fungsi
+  `install_version` per runtime.
+
+Snapshot `commands.txt` diperbarui untuk dua signature yang berubah (`install_composer`,
+`set_bundled_php_extension`).
+
 ## TahapMCP-03 — Setting `mcp_access` dan metadata level
 
 **Tujuan:** sumber kebenaran untuk level akses, dibuat sebelum ada kode MCP yang membacanya.
 
-- [ ] `Settings::mcp_access`: `Off` (default) / `ReadOnly` / `Manage` / `Full`. Disimpan di config
+- [x] `Settings::mcp_access`: `Off` (default) / `ReadOnly` / `Manage` / `Full`. Disimpan di config
       dan dimuat ke `AppState` seperti setting lain. Upgrade dari 3.8 (field tidak ada) menjadi
       `Off`.
-- [ ] **AI tidak bisa menaikkan levelnya sendiri.** `mcp_access` ditambahkan ke daftar
+- [x] **AI tidak bisa menaikkan levelnya sendiri.** `mcp_access` ditambahkan ke daftar
       `protected_from` untuk `Actor::Mcp` di `services::settings`, di samping `shareUsageData`.
       Field itu diabaikan dan dilaporkan sebagai ditolak.
-- [ ] `services::mcp::access`: enum `Level`, metadata `ToolMeta { min_level, needs_approval_below,
+- [x] `services::mcp::access`: enum `Level`, metadata `ToolMeta { min_level, needs_approval_below,
       annotations }` dan `PromptMeta { min_level }`, dan fungsi `visible(meta, level)` serta
       `check(meta, level) -> Allow | NeedsApproval | Deny`. Belum ada tool. Yang ada baru tipe dan
       aturannya.
-- [ ] Aksi `mcp::set_access(ctx, level, actor)`: hanya menerima `Actor::Ui` (selain itu ditolak),
+- [x] Aksi `mcp::set_access(ctx, level, actor)`: hanya menerima `Actor::Ui` (selain itu ditolak),
       menyimpan setting, dan mencatat aktivitas `Settings` `mcp_access`. Membuka/menutup pipe dan
       mengirim `list_changed` dipasang di TahapMCP-04.
-- [ ] `commands/mcp.rs` (tipis): `mcp_status` (untuk sekarang hanya level) dan `set_mcp_access`.
-- [ ] Pilihan level sederhana di halaman Settings (Off / Read-only / Manage / Full access), supaya
+- [x] `commands/mcp.rs` (tipis): `mcp_status` (untuk sekarang hanya level) dan `set_mcp_access`.
+- [x] Pilihan level sederhana di halaman Settings (Off / Read-only / Manage / Full access), supaya
       tahap berikutnya bisa dites manual. Penjelasan per level, status, dan Copy config dilengkapi
       di TahapMCP-12. Store Pinia `mcp`.
-- [ ] Unit test: default `Off`, upgrade tanpa field, `settings::update` dari `Actor::Mcp` tidak
+- [x] Unit test: default `Off`, upgrade tanpa field, `settings::update` dari `Actor::Mcp` tidak
       bisa mengubah `mcp_access`, `set_access` dari `Actor::Mcp` ditolak, dan tabel
       `check()` untuk keempat level × tiga jenis tool (baca, kelola, destruktif, data keluar).
 
 **Selesai bila:** level bisa diganti dari Settings, tersimpan setelah Rezure dibuka ulang, dan test
 `check()` lolos.
 
+### Hasil TahapMCP-03 (2026-12-01)
+
+`cargo test --lib`: 872 lolos (12 test baru), `cargo clippy --all-targets` bersih. Frontend:
+`vue-tsc --build`, `npm run lint`, `vite build`, dan `npm run test:unit` lolos. **Tes manual (ganti
+level, tutup dan buka ulang Rezure) belum dijalankan.**
+
+- **Satu tipe untuk level.** `config::settings::McpAccess` (`Off`/`ReadOnly`/`Manage`/`Full`,
+  terurut, serde `off`/`readOnly`/`manage`/`full`) disimpan sebagai `Settings::mcp_access`, dan
+  `services::mcp::access::Level` adalah re-export dari tipe yang sama. `#[serde(default,
+  deserialize_with = "lenient")]`: field yang tidak ada (upgrade dari 3.8) dan nilai yang tidak
+  dikenal sama-sama terbaca `Off`, jadi tidak pernah jadi akses lebih.
+- **`settings::update` tidak pernah mengubah `mcpAccess`.** `SettingsPatch::mcp_access` ada supaya
+  patch yang membawanya ditolak dengan jelas, bukan diabaikan diam-diam. Dari `Actor::Mcp`:
+  `SettingLocked` (via `protected_from`, di samping `shareUsageData`), dan seluruh patch ditolak.
+  Dari aktor lain: `AppError::Settings` yang mengarahkan ke Settings → MCP. Alasannya: level hanya
+  boleh berubah lewat `mcp::set_access`, yang di TahapMCP-04 juga membuka/menutup pipe.
+- **`services::mcp::access`:** `ToolMeta { min_level, needs_approval_below, annotations }` dengan
+  empat konstruktor sesuai kelompok tool (`read`, `manage`, `destructive`, `data_out`) dan penanda
+  `idempotent`/`open_world`/`marked_destructive` (untuk `force_stop_service`/`free_port`, yang
+  destruktif tapi tetap tool kelola tanpa persetujuan). `PromptMeta { min_level }`. `check() ->
+  Allow | NeedsApproval | Deny { needs }`, `visible()`, `prompt_visible()`, dan `denied_message()`
+  (menyebut level yang dibutuhkan, atau "MCP is turned off"). `Annotations` milik Rezure sendiri.
+  Konversi ke tipe `rmcp` dibuat di TahapMCP-04.
+- **`mcp::set_access(ctx, level, actor)`:** selain `Actor::Ui` ditolak dengan `SettingLocked`.
+  Disimpan dengan cara yang sama seperti `settings::update` (gagal tulis berarti tidak ada yang
+  berubah), lalu dicatat sebagai aktivitas `Settings` `mcp_access` dengan detail nama level.
+- **Command** `mcp_status` dan `set_mcp_access` di `commands/mcp.rs`. Snapshot `commands.txt`
+  diperbarui (142 → 144).
+- **Frontend:** `types/mcp.ts`, store Pinia `mcp`, dan bagian "MCP" di halaman Settings (empat
+  pilihan, satu baris penjelasan per level). `useActivity` me-refresh store `mcp` saat ada aktivitas
+  `settings`. Penjelasan lengkap, status, dan Copy config tetap di TahapMCP-12.
+
 ## TahapMCP-04 — Inti MCP, named pipe, redact, dan riwayat
 
 **Tujuan:** server MCP yang bisa diajak bicara lewat named pipe, belum dengan tool sungguhan.
 
-- [ ] `services::mcp::pipe`: listener `\\.\pipe\rezure-mcp-<username>` dengan
+- [x] `services::mcp::pipe`: listener `\\.\pipe\rezure-mcp-<username>` dengan
       `FILE_FLAG_FIRST_PIPE_INSTANCE` untuk instance pertama, supaya proses lain tidak bisa
       mendahului membuat pipe dengan nama yang sama. Security descriptor hanya mengizinkan SID user
       yang sedang login. Beberapa koneksi sekaligus didukung, satu sesi MCP per koneksi. Feature
       `windows-sys` yang dibutuhkan (`Win32_System_Pipes`, dan lainnya) ditambahkan.
-- [ ] Pipe hanya dibuka kalau akses ≠ Off. Kalau akses diubah ke Off, semua sesi yang sedang
+- [x] Pipe hanya dibuka kalau akses ≠ Off. Kalau akses diubah ke Off, semua sesi yang sedang
       jalan ditutup. Saat level berganti antara L1/L2/L3, sesi yang jalan menerima
       `notifications/tools/list_changed` dan `prompts/list_changed`. Dipicu dari
       `mcp::set_access` (TahapMCP-03).
-- [ ] `services::mcp::server`: `initialize` menyimpan `clientInfo` dan capability client
+- [x] `services::mcp::server`: `initialize` menyimpan `clientInfo` dan capability client
       (elicitation, roots), lalu mengembalikan `instructions` tingkat server. Isinya pendek:
       Rezure bukan Laragon/XAMPP, panggil `get_status` dulu sebelum troubleshooting, jangan mencari
       di `C:\laragon` atau `C:\xampp`, jangan mematikan proses sendiri tapi gunakan tool Rezure,
       perhatikan field `changes` di setiap hasil tool dan jangan mengulang aksi yang baru dibatalkan
       user tanpa bertanya (TahapMCP-07), dan baca resource panduan untuk detail. Teksnya di file
       Markdown yang di-embed (`src-tauri/agent-docs/mcp-instructions.md`).
-- [ ] Resources:
+- [x] Resources:
       - `rezure://guide`: `how-rezure-works.md` yang sudah ada (embed yang sama dengan
         `agent_docs`, `{{home}}`/`{{version}}` diisi).
       - `rezure://machine`: isi `AGENTS.md` saat itu (render yang sama dengan `agent_docs`).
       - `rezure://status`: didaftarkan di sini, isinya dan langganannya di TahapMCP-07.
-- [ ] Kerangka tool: registry tool dengan `ToolMeta` (TahapMCP-03). `tools/list` disaring per level,
+- [x] Kerangka tool: registry tool dengan `ToolMeta` (TahapMCP-03). `tools/list` disaring per level,
       dan panggilan di atas level ditolak saat dipanggil dengan pesan yang menyebut level yang
       dibutuhkan. Satu tool contoh (`storage_paths`) untuk test.
-- [ ] Semua error tool dikembalikan sebagai hasil tool dengan `isError: true` dan pesan dari
+- [x] Semua error tool dikembalikan sebagai hasil tool dengan `isError: true` dan pesan dari
       `AppError`, bukan dengan memutus koneksi.
-- [ ] `services::mcp::redact`: sensor nilai yang mirip password, token, dan connection string.
+- [x] `services::mcp::redact`: sensor nilai yang mirip password, token, dan connection string.
       Baris `.env` dengan key `*PASSWORD*`, `*SECRET*`, `*KEY*`, dan `*TOKEN*` ditampilkan dengan
       nilai `[redacted]`. DSN (`mysql://user:pass@…`) disensor bagian password-nya. Dipasang di
       satu titik di `server`, sehingga semua hasil tool, pesan error, dan isi resource lewat sini.
-- [ ] `services::mcp::audit`: catatan riwayat di SQLite lewat migration baru (`rusqlite_migration`,
+- [x] `services::mcp::audit`: catatan riwayat di SQLite lewat migration baru (`rusqlite_migration`,
       `src-tauri/src/db/`). Isinya: waktu, nama client (dari `clientInfo`), id sesi, tool, ringkasan
       argumen yang sudah disensor, persetujuan (tidak perlu / disetujui / ditolak / waktu habis),
       hasil (ok/error dan pesannya), dan durasi. Disimpan maksimal 1.000 baris terakhir. Dicatat di
       satu titik di `server`, jadi tidak ada tool yang lupa.
-- [ ] Logging lewat crate `log` (sesi dibuka/ditutup, tool dipanggil). Argumen tool tidak di-log
+- [x] Logging lewat crate `log` (sesi dibuka/ditutup, tool dipanggil). Argumen tool tidak di-log
       mentah, harus lewat `redact` dulu. Di build rilis logger tidak terpasang, jadi riwayat SQLite
       yang jadi rekaman.
-- [ ] Unit test (lewat stream di memori, tanpa pipe sungguhan): handshake `initialize`,
+- [x] Unit test (lewat stream di memori, tanpa pipe sungguhan): handshake `initialize`,
       `tools/list` per tingkat akses, panggilan tool di atas level ditolak, `list_changed` terkirim
       saat akses diganti, sesi ditutup saat Off, error tool menjadi `isError: true`, redaction
       (password di log, `.env`, DSN), dan baris riwayat tercatat dengan argumen tersensor dan
@@ -459,6 +610,48 @@ tanpa Composer, dan batal export PostgreSQL berjalan seperti biasa.
 
 **Selesai bila:** test di atas lolos, dan di app pipe muncul saat level ≠ Off dan hilang saat Off
 (cek dengan `[System.IO.Directory]::GetFiles("\\.\pipe\")`).
+
+### Hasil TahapMCP-04 (2026-12-01)
+
+`cargo test --lib`: 902 lolos (31 test baru untuk MCP), `cargo clippy --all-targets` bersih,
+`cargo fmt --check` bersih. **Tes manual di app (pipe muncul/hilang saat level diganti) belum
+dijalankan.** Perilaku yang sama sudah diuji otomatis dengan pipe sungguhan
+(`pipe::tests::the_pipe_opens_and_closes_with_the_level`), dan ada satu test end-to-end: client MCP
+lewat named pipe sampai `tools/list` (`an_mcp_client_over_the_pipe_lists_the_tools`).
+
+**Dependensi:** `rmcp = "3.12"` (`server`, `elicitation`), `tokio-util = "0.7"`, dan `tracing`
+dengan feature `log`. `rmcp` dengan feature `client` hanya di `[dev-dependencies]`, untuk test.
+`rust-version` naik ke `1.88`. Akibatnya:
+- `Cargo.lock` pindah ke format v4. Tidak ada versi crate lama yang berubah, hanya crate baru yang
+  ditambahkan.
+- Clippy mulai memberi saran yang hanya aktif kalau MSRV ≥ 1.82/1.88 (`is_none_or`, `as_chunks`)
+  di lima file lama (`localdb_health`, `logs`, `mssql`, `upgrade_notice`, `utils::exe_icon`).
+  Semuanya sudah dibetulkan, tanpa mengubah perilaku.
+
+**Yang dibuat:**
+
+| Bagian | Isi |
+|---|---|
+| `services::mcp::Signal` | `watch` channel untuk level, dibawa `Ctx` (`ctx.mcp`) dan dikelola Tauri, dibuat dari setting saat startup. `mcp::set_access` mengubahnya di bawah lock settings. Pipe dan setiap sesi mengikuti sinyal ini |
+| `pipe.rs` | `\\.\pipe\rezure-mcp-<user>`. Nama user disaring ke `[A-Za-z0-9._-]` (user seperti `- LENOVO -` punya spasi), dan jembatan di TahapMCP-05 harus memakai aturan yang sama (`pipe_name_for`). Memakai named pipe dari tokio, jadi tidak perlu feature `windows-sys` baru. DACL `D:P(A;;GA;;;<SID user>)` (SID lewat `utils::private_file::current_user_sid`, yang dijadikan `pub(crate)`), `reject_remote_clients`, dan `first_pipe_instance` untuk instance pertama. Kalau nama sudah diambil proses lain, Rezure menolak melayani. Instance berikutnya dibuat **sebelum** koneksi diserahkan ke sesi. `run(ctx)` membuka pipe saat level ≠ Off dan menutupnya saat Off |
+| `server.rs` | `RezureServer` (`rmcp::ServerHandler`), satu per koneksi. `initialize` menyimpan nama client. Untuk client 2026-07-28, nama dibaca dari `_meta` setiap request (`RequestContext::client_info`). `instructions` dari `agent-docs/mcp-instructions.md` (embed). `tools/list` dan pengecekan saat dipanggil sama-sama memakai `access::check`, dengan level dibaca **setiap request** dari sinyal. Tool dijalankan lewat `spawn_blocking` sebagai `Actor::Mcp { client }`. Semua hasil, error, dan isi resource lewat `redact`. Setiap panggilan dicatat ke riwayat. Error tool selalu `isError: true`, dan koneksi tidak diputus. Tool yang tidak ada dijawab dengan daftar tool yang tersedia di level itu |
+| Perubahan level | Per sesi, `follow_level`: menutup sesi saat Off, dan mengirim `tools/list_changed` + `prompts/list_changed` lewat `Peer` untuk client yang memakai `initialize`. Client 2026-07-28 menerimanya lewat `subscriptions/listen` (`accepted_subscription_filter` + `listen`) |
+| Persetujuan | Belum ada (TahapMCP-09). Sampai saat itu, tool yang butuh persetujuan **ditolak**, tidak pernah diloloskan, dan dicatat sebagai `denied` |
+| Resources | `rezure://guide` (`agent_docs::guide`, baru), `rezure://machine` (`agent_docs::agents_md`, baru, render yang sama dengan `AGENTS.md`), dan `rezure://status`. Isi status untuk sekarang: level dan service yang ter-install beserta statusnya. Ringkasan lengkap dan langganannya di TahapMCP-07 |
+| `tools.rs` | `ToolDef { name, title, description, meta, input_schema, run }` dan `REGISTRY`. Isinya baru satu tool contoh, `storage_paths`. Server bisa diberi registry lain untuk test |
+| `redact.rs` | `text()` dan `value()`: baris `KEY=value`/`KEY: value` dengan key rahasia (`password`, `secret`, `token`, `*key`, `pwd`, `auth`, `credential`, `private`). Semua pemisah dicek, bukan hanya yang pertama, jadi `10:00:00 … password: x` juga kena. Pasangan connection string (`Password=…;`) disensor per pasangan. Password di URL/DSN. Field JSON bernama rahasia (nilai boolean/null dibiarkan, misalnya `hasPassword`) |
+| `audit.rs` + `db::mcp_calls` | Migration `mcp_calls` (waktu, client, sesi, tool, argumen tersensor dengan batas 2.000 karakter, persetujuan, hasil, pesan tersensor, durasi). Dipangkas ke 1.000 baris terakhir setiap kali insert. `audit::history`/`clear` untuk panel di TahapMCP-12 |
+| Logging | Lewat `log`: sesi dibuka/ditutup, tool dipanggil (hanya nama dan ok/error, tanpa argumen), pipe dibuka/ditutup. Event `rmcp` diteruskan dari `tracing` ke `log` |
+| `lib.rs` | `Signal` dikelola bersama `SettingsState`. `pipe::run` dijalankan setelah database dibuka, jadi panggilan sudah tercatat sejak yang pertama. Tanpa database, MCP tetap jalan tanpa riwayat |
+
+**Test** (semua lewat stream di memori dengan client `rmcp` sungguhan, kecuali test pipe):
+handshake dan `instructions`, `tools/list` per level, panggilan di atas level ditolak, tool
+destruktif di Manage ditolak tanpa persetujuan, aktor dan riwayat sebuah panggilan, error menjadi
+`isError` dengan pesan tersensor, rahasia di hasil tersensor, tool tidak dikenal, `list_changed`
+saat level diganti, sesi ditutup saat Off, resources, client 2026-07-28 tanpa `initialize`, nama
+client, redaksi (`.env`, DSN, connection string, log, JSON), riwayat tersensor dan dipangkas di
+1.000, nama pipe, ACL dan pemilik pipe, penolakan pipe yang sudah diambil proses lain, pipe
+buka/tutup mengikuti level, dan end-to-end lewat pipe.
 
 ## TahapMCP-05 — Jembatan `rezure-mcp.exe`
 
@@ -554,7 +747,7 @@ samping (aturan target v3.8 nomor 4, dan aturan target v3.9 nomor 2).
 
 | Tool | Isi | Sumber |
 |---|---|---|
-| `get_status` | Ringkasan: service dan statusnya (termasuk siapa yang sedang mengoperasikannya), versi aktif PHP/Node/Composer/PostgreSQL, profil database aktif, dev server yang jalan, status share, job yang sedang jalan | `lifecycle::list_visible` (dengan `busy` dari `ops_lock`), `runtime`, `dev_servers::statuses`, `share`, `db_profiles`, `mcp::jobs` |
+| `get_status` | Ringkasan: service dan statusnya (termasuk siapa yang sedang mengoperasikannya), versi aktif PHP/Node/Composer/PostgreSQL, profil database aktif, dev server yang jalan, status share, job yang sedang jalan | `lifecycle::list_visible` (dengan `busy` dari `ops_lock`), `runtime`, `dev_servers::statuses`, `share::active` (baru, TahapMCP-02), `db_profiles::active`, `mcp::jobs` |
 | `list_projects` | Project, domain, path, framework, docroot, versi PHP yang melayani, dan **kebutuhan PHP/Node dari `composer.json`/`package.json`** | `projects::list` (anotasi `project_stack`) |
 | `diagnose_project` | Diagnosis per project: extension yang kurang, setelan mail, SQL Server, dan PostgreSQL di `.env`, ditambah saran langkah | `doctor::check_project` |
 | `run_doctor` | Pemeriksaan menyeluruh | `doctor::machine` (baru, TahapMCP-02) |
@@ -648,7 +841,7 @@ dari TahapMCP-07. `Actor::Mcp` memakai mode `try` untuk lifecycle service (`life
 | `set_project_php_version`, `set_project_node_version`, `set_project_framework` | `destructiveHint: false`, `idempotentHint: true` | `projects::{set_php_version, set_node_version, set_framework}` | |
 | `set_php_extension` | `destructiveHint: false`, `idempotentHint: true` | `php_ext_toggle::set_enabled` (TahapMCP-02) | Hasilnya menyebut kalau PHP perlu di-restart |
 | `install_php_extension` | `destructiveHint: false` | `php_ext::install` (lewat `installs::run`) | Job |
-| `install_version` | `destructiveHint: false`, `openWorldHint: true` | `installs::run` (PHP, MariaDB, Node, PostgreSQL, Composer), `msi` (LocalDB) | Job. Download dari katalog yang sudah di-pin, bukan URL bebas |
+| `install_version` | `destructiveHint: false`, `openWorldHint: true` | `php::install_version`, `mariadb_catalog::install_version`, `node_catalog::install_version`, `postgres_catalog::install_version`, `composer::install_version` (semuanya lewat `installs::run`), `installs::install_binary` (LocalDB lewat `msi`) | Job. Download dari katalog yang sudah di-pin, bukan URL bebas |
 | `create_project` | `destructiveHint: false`, `openWorldHint: true` | `projects::create` | Job. Nama project divalidasi `scaffold::validate_name` seperti di UI |
 | `link_project`, `unlink_project` | `destructiveHint: false` | `projects::{link, unlink}` | `unlink` tidak menghapus file |
 | `sync_hosts` | `destructiveHint: false`, `idempotentHint: true` | `hosts::sync` | UAC tetap muncul. Kalau UAC dibatalkan, hasilnya error yang jelas |
@@ -678,8 +871,8 @@ dari TahapMCP-07. `Actor::Mcp` memakai mode `try` untuk lifecycle service (`life
 |---|---|---|
 | `export_database` | `destructiveHint: false` | `database::export` (job, bisa dibatalkan untuk ketiga engine sejak TahapMCP-02) |
 | `import_sql` | `destructiveHint: true` | `database::import` (job). Hanya file `.sql` yang path-nya diberikan user lewat AI. Rezure memastikan file ada dan ekstensinya `.sql` |
-| `set_db_connection_password`, `set_postgres_role_password` | `destructiveHint: true` | `connections::set_connection_password`, `postgres_roles` |
-| `submit_ticket` | `openWorldHint: true` | `support::submit` |
+| `set_db_connection_password`, `set_postgres_role_password` | `destructiveHint: true` | `connections::set_connection_password`, `postgres_roles::set_role_password` |
+| `submit_ticket` | `openWorldHint: true` | `support::submit` (aksi sejak TahapMCP-02). Tool **tidak** menerima `attachment_paths`: lampiran adalah path file bebas, jadi jalur keluar data dari disk user |
 | `update_settings` | `destructiveHint: false` | `settings::update`, kecuali `mcp_access` dan pengaturan telemetry (`protected_from`, TahapMCP-03) |
 
 - [ ] Implementasi semua tool di atas dengan metadata `min_level` / `needs_approval_below` dari
@@ -923,7 +1116,7 @@ Also
 
 ## Keputusan terbuka
 
-- [ ] Library MCP: `rmcp` atau JSON-RPC sendiri (TahapMCP-01).
+- [x] Library MCP: `rmcp` 3.12 (TahapMCP-01, lihat "Hasil TahapMCP-01").
 - [ ] Apakah jembatan boleh membuka Rezure otomatis kalau Rezure belum jalan? Default v3.9:
       tidak, cukup menampilkan pesan "Open Rezure".
 - [ ] Nama Level 2: "Manage" (usulan saat ini).
@@ -940,10 +1133,10 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 
 | Tahap | Status | Catatan |
 |---|---|---|
-| TahapMCP-01 | Belum | |
-| TahapMCP-02 | Belum | |
-| TahapMCP-03 | Belum | |
-| TahapMCP-04 | Belum | |
+| TahapMCP-01 | Selesai | `rmcp` 3.12 dipilih. Revisi MCP 2026-07-28 mengubah desain 04, 07, 08, 09 (lihat "Dampak ke tahap lain") |
+| TahapMCP-02 | Selesai (tes manual di app belum) | Sisa 8, 9, 12 + `doctor::machine`, `ports::free_owned`, `db_profiles::inspect_dir`, `support::submit` (aksi), `share::active`. SQL Server dibatalkan lewat `KILL` |
+| TahapMCP-03 | Selesai (tes manual di app belum) | `McpAccess` di settings (default `Off`, lenient), `services::mcp::access` (`ToolMeta`, `check`), `mcp::set_access` hanya dari UI, pilihan level di Settings |
+| TahapMCP-04 | Selesai (tes manual di app belum) | `rmcp` 3.12 di atas named pipe per user (DACL user saja), `Signal` level di `Ctx`, redact, riwayat SQLite (1.000 baris), resources guide/machine/status, tool contoh `storage_paths`. MSRV 1.88 |
 | TahapMCP-05 | Belum | |
 | TahapMCP-06 | Belum | |
 | TahapMCP-07 | Belum | |

@@ -430,7 +430,7 @@ const exporting = computed(
       :label="busyLabel"
       :detail="busyDetail"
       :percent="exporting ? store.exportPercent : null"
-      :on-cancel="exporting && !isSqlServer && !isPostgres ? store.cancelExport : undefined"
+      :on-cancel="exporting ? store.cancelExport : undefined"
     />
 
     <!-- Search, import and the totals sit above the table so the table itself

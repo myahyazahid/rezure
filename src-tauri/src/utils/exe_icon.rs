@@ -117,9 +117,14 @@ unsafe fn icon_pixels(
     let (width, height) = (width as u32, height as u32);
 
     let mut pixels = bgra_rows(color, width, height)?;
-    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+    if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
         let mask = bgra_rows(mask, width, height)?;
-        for (pixel, masked) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        for (pixel, masked) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0)
+        {
             // A black mask pixel is drawn; a white one is see-through.
             pixel[3] = if masked[0] == 0 { 255 } else { 0 };
         }

@@ -32,6 +32,7 @@ use crate::config::settings::SettingsState;
 use crate::db::DbState;
 use crate::services::activity::{self, Activity, Change, Entry};
 use crate::services::logs::Logs;
+use crate::services::mcp;
 use crate::services::ops_lock::OpsLock;
 use crate::services::progress::Progress;
 use crate::services::projects::{Hosting, Nginx};
@@ -90,6 +91,9 @@ pub struct Ctx {
     pub hosting: Arc<dyn Hosting>,
     /// Starting Rezure with Windows — see `services::settings::Autostart`.
     pub autostart: Arc<dyn Autostart>,
+    /// The MCP access level as the running server follows it — see
+    /// `services::mcp::Signal`.
+    pub mcp: mcp::Signal,
     /// `None` when the project database couldn't be opened at startup. Read
     /// it through [`Ctx::db`], which says so.
     db: Option<DbState>,
@@ -132,6 +136,11 @@ impl Ctx {
             .ok_or_else(|| AppError::NotReady("the log buffers".to_string()))?
             .inner()
             .clone();
+        let mcp = app
+            .try_state::<mcp::Signal>()
+            .ok_or_else(|| AppError::NotReady("the MCP access level".to_string()))?
+            .inner()
+            .clone();
         let db = app.try_state::<DbState>().map(|db| db.inner().clone());
         Ok(Self {
             services,
@@ -141,6 +150,7 @@ impl Ctx {
             logs,
             hosting: Arc::new(Nginx),
             autostart: Arc::new(AppAutostart(app.clone())),
+            mcp,
             db,
             events: Arc::new(AppSink(app.clone())),
         })
@@ -215,6 +225,7 @@ mod testing {
     use crate::db::{self, DbState};
     use crate::services::activity::Activity;
     use crate::services::logs::Logs;
+    use crate::services::mcp;
     use crate::services::ops_lock::OpsLock;
     use crate::services::projects::{FakeHosting, Hosting};
     use crate::services::settings::{Autostart, FakeAutostart};
@@ -283,6 +294,7 @@ mod testing {
                 logs: Logs::new(),
                 hosting: Arc::new(FakeHosting::default()),
                 autostart: Arc::new(FakeAutostart::default()),
+                mcp: mcp::Signal::new(mcp::Level::Off),
                 db: Some(DbState::new(db::init_migrations_for_test())),
                 events: sink.clone(),
             };

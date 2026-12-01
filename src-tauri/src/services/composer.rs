@@ -105,8 +105,8 @@ pub fn active_id() -> String {
 }
 
 /// The active version's `composer.phar`. Errors when nothing is installed
-/// yet — callers that scaffold on demand (`services::scaffold`) install the
-/// newest catalog version first rather than surfacing this to the user.
+/// yet — `projects::create` runs [`ensure_installed`] before scaffolding a
+/// Composer template, so a fresh install doesn't surface this to the user.
 pub fn active_exe() -> Result<PathBuf, AppError> {
     let present = installed();
     let active = active_from(&present);
@@ -236,33 +236,6 @@ pub async fn install(
     Ok(list())
 }
 
-/// Same download-verify-write as [`install`], but with no [`Progress`] and
-/// no progress events — for `services::scaffold::ensure_composer`'s lazy
-/// self-heal, which never reported progress for this even before this
-/// module existed (there was no per-version download to report on) and has
-/// no `Progress` in scope to report through.
-pub async fn install_silent(version: &str) -> Result<PathBuf, AppError> {
-    if let Some(existing) = installed().into_iter().find(|r| r.version == version) {
-        return Ok(existing.exe);
-    }
-
-    let release = composer_catalog::find(version).await?;
-    let sha256 = composer_catalog::checksum_for(&release).await?;
-
-    let bytes = reqwest::get(&release.download_url)
-        .await
-        .map_err(|e| AppError::Download(format!("{}: {e}", release.download_url)))?
-        .error_for_status()
-        .map_err(|e| AppError::Download(format!("{}: {e}", release.download_url)))?
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| AppError::Download(format!("{}: {e}", release.download_url)))?;
-
-    binaries::verify_checksum(&format!("composer-{version}"), &sha256, &bytes)?;
-    write_version(version, &bytes)
-}
-
 /// Switches the active Composer version, re-pointing the global
 /// `composer` link when it's on — see `runtime::switch_active`.
 pub fn switch_active(
@@ -300,6 +273,28 @@ pub async fn install_version(
     })
     .await;
     Ok(versions)
+}
+
+/// Makes sure some Composer is installed, for `actor`: nothing to do when
+/// one already is, otherwise the newest stable release from the catalog,
+/// installed through [`install_version`] — its install key, a `Progress`,
+/// an activity entry, and the global link re-pointed under `php_path` once
+/// that key is released.
+///
+/// What `projects::create` calls for a template built with Composer,
+/// **before** it takes the project's key, so `php_path` is never asked for
+/// while a project key is held (the v3.8 target rule on taking every key
+/// once). PHP needs no such step: a version ships bundled.
+pub async fn ensure_installed(ctx: &Ctx, actor: Actor) -> Result<(), AppError> {
+    if !installed().is_empty() {
+        return Ok(());
+    }
+    let releases = composer_catalog::list(false).await?;
+    let newest = releases.first().ok_or_else(|| {
+        AppError::Download("Composer's version index listed nothing to install".to_string())
+    })?;
+    install_version(ctx, &newest.version, actor).await?;
+    Ok(())
 }
 
 #[cfg(test)]

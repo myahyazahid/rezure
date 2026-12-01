@@ -12,7 +12,7 @@ use crate::services::doctor::{self, ProjectDiagnosis, TlsCheck};
 use crate::services::php::{self, PhpSwitchResult, PhpVersionStatus};
 use crate::services::php_catalog::{self, PhpRelease};
 use crate::services::php_ext::{self, ExtensionStatus};
-use crate::services::php_ext_toggle::{self, ExtensionToggle};
+use crate::services::php_ext_toggle::{self, ExtensionToggle, ToggleOutcome};
 use crate::services::php_ini;
 use crate::services::php_path::{self, PhpPathStatus};
 use crate::utils::error::AppError;
@@ -125,18 +125,22 @@ pub async fn list_bundled_php_extensions(
         .map_err(joined)?
 }
 
-/// Turns one bundled extension on or off for a PHP version. Only writes
-/// that version's own toggle state — the change reaches PHP the next time
-/// it starts, same as installing a PECL extension does.
+/// Turns one bundled extension on or off for a PHP version — see
+/// `php_ext_toggle::set_enabled`. The change reaches PHP the next time it
+/// starts; the outcome says whether a running one needs a restart.
 #[tauri::command]
 pub async fn set_bundled_php_extension(
     php_version: String,
     id: String,
     enabled: bool,
-) -> Result<Vec<ExtensionToggle>, AppError> {
-    tokio::task::spawn_blocking(move || php_ext_toggle::set_enabled(&php_version, &id, enabled))
-        .await
-        .map_err(joined)?
+    app: AppHandle,
+) -> Result<ToggleOutcome, AppError> {
+    let ctx = Ctx::from_app(&app)?;
+    tokio::task::spawn_blocking(move || {
+        php_ext_toggle::set_enabled(&ctx, &php_version, &id, enabled, Actor::Ui)
+    })
+    .await
+    .map_err(joined)?
 }
 
 /// Reads a project's requirements back against the active PHP and

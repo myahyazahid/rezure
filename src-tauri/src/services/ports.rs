@@ -121,12 +121,12 @@ fn parse_listening(text: &str) -> Vec<(u16, u32)> {
     sockets
 }
 
-/// The PID listening on `port`.
-fn listening_pid(port: u16) -> Option<u32> {
-    listening_sockets()
-        .into_iter()
+/// The PID listening on `port`, among `sockets`.
+fn listening_pid(port: u16, sockets: &[(u16, u32)]) -> Option<u32> {
+    sockets
+        .iter()
         .find(|(bound, _)| *bound == port)
-        .map(|(_, pid)| pid)
+        .map(|(_, pid)| *pid)
 }
 
 /// The ports `root` and every process it started are listening on, sorted.
@@ -167,7 +167,22 @@ pub fn ports_held_by_tree(root: u32) -> Vec<u16> {
 
 /// Identifies whoever is listening on `port`, or `None` if it's free.
 pub fn holder(port: u16) -> Option<PortHolder> {
-    let pid = listening_pid(port)?;
+    holder_among(port, &listening_sockets())
+}
+
+/// [`holder`] for each of `ports`, from one read of the listening sockets
+/// rather than one per port.
+pub fn holders(ports: &[u16]) -> Vec<(u16, Option<PortHolder>)> {
+    let sockets = listening_sockets();
+    ports
+        .iter()
+        .map(|&port| (port, holder_among(port, &sockets)))
+        .collect()
+}
+
+/// [`holder`], against sockets already read.
+fn holder_among(port: u16, sockets: &[(u16, u32)]) -> Option<PortHolder> {
+    let pid = listening_pid(port, sockets)?;
 
     // pid 0 (Idle) and 4 (System) are the kernel. `System` is what owns a
     // port handed to `http.sys`, i.e. IIS or the Windows HTTP service.
@@ -345,19 +360,7 @@ pub fn reclaim(port: u16, disable_autostart: bool) -> Result<(), AppError> {
             None => super::process::kill_process_tree(tree_root(holder.pid)),
         }
         stopped.push(holder.pid);
-
-        // Confirm rather than assume: `taskkill` reporting success doesn't
-        // mean the socket is released yet, and a still-held port would
-        // otherwise show up as a confusing second failure on the retry.
-        for _ in 0..25 {
-            let still_held = listening_sockets()
-                .into_iter()
-                .any(|(bound, pid)| bound == port && pid == holder.pid);
-            if !still_held {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        wait_released(port, holder.pid);
     }
 
     match holder(port) {
@@ -366,6 +369,129 @@ pub fn reclaim(port: u16, disable_autostart: bool) -> Result<(), AppError> {
             port,
             reason: format!("{} did not release port {port}", holder.name),
         }),
+    }
+}
+
+/// Waits up to 2.5 s for `pid` to let go of `port`. Confirms rather than
+/// assumes: `taskkill` reporting success doesn't mean the socket is released
+/// yet, and a still-held port would otherwise show up as a confusing second
+/// failure on the retry.
+fn wait_released(port: u16, pid: u32) {
+    for _ in 0..25 {
+        let still_held = listening_sockets()
+            .into_iter()
+            .any(|(bound, held_by)| bound == port && held_by == pid);
+        if !still_held {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// What [`free_owned`] did about a port.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeOutcome {
+    pub port: u16,
+    /// Rezure's own leftover process it stopped, if there was one.
+    pub stopped: Option<PortHolder>,
+    /// Whoever holds the port now. Anything that isn't Rezure's own is left
+    /// running.
+    pub holder: Option<PortHolder>,
+    /// What happened, and what's left for the user to do, in words.
+    pub message: String,
+}
+
+/// Frees `port` for `actor` only from Rezure's own processes: a holder of
+/// kind [`HolderKind::Rezure`] (a binary under Rezure's folders, usually an
+/// orphan of an earlier run) is stopped; anyone else's (`Foreign`,
+/// `Service`, `System`) is never touched, only reported with how to stop it.
+///
+/// The limited counterpart of [`free`], for a caller that must not decide to
+/// stop the user's other programs (an AI app over MCP). Recorded like it.
+pub fn free_owned(ctx: &Ctx, port: u16, actor: Actor) -> Result<FreeOutcome, AppError> {
+    let before = holder(port);
+    let result = reclaim_owned(port, before.clone());
+    let mut change = Change::new(actor, Domain::Services, "free_port", port.to_string());
+    if let Some(before) = &before {
+        change = change.detail(before.description.clone());
+    }
+    if let Err(err) = &result {
+        change = change.failed(err.to_string());
+    }
+    ctx.record_activity(change);
+    let stopped = result?;
+    let after = holder(port);
+    Ok(FreeOutcome {
+        port,
+        message: describe_freed(port, stopped.as_ref(), after.as_ref()),
+        stopped,
+        holder: after,
+    })
+}
+
+/// Stops Rezure's own holders of `port`, starting from `first` (already
+/// read), and stops at the first that isn't Rezure's. Returns the first one
+/// it stopped.
+fn reclaim_owned(port: u16, first: Option<PortHolder>) -> Result<Option<PortHolder>, AppError> {
+    let mut stopped: Option<PortHolder> = None;
+    let mut killed: Vec<u32> = Vec::new();
+    let mut current = first;
+    // A few rounds at most: a port can have a holder per stack.
+    for _ in 0..3 {
+        let Some(holder) = current else {
+            break;
+        };
+        if holder.kind != HolderKind::Rezure {
+            break;
+        }
+        if killed.contains(&holder.pid) {
+            return Err(AppError::PortHolderProtected {
+                port,
+                reason: format!("{} did not release port {port}", holder.name),
+            });
+        }
+        super::process::kill_process_tree(tree_root(holder.pid));
+        killed.push(holder.pid);
+        wait_released(port, holder.pid);
+        stopped.get_or_insert(holder);
+        current = self::holder(port);
+    }
+    Ok(stopped)
+}
+
+/// The sentence [`free_owned`] answers with.
+fn describe_freed(port: u16, stopped: Option<&PortHolder>, now: Option<&PortHolder>) -> String {
+    let stopped_part = stopped.map(|holder| {
+        format!(
+            "stopped a leftover Rezure process ({}, pid {})",
+            holder.name, holder.pid
+        )
+    });
+    let Some(now) = now else {
+        return match stopped_part {
+            Some(stopped) => format!("{stopped} - port {port} is free now"),
+            None => format!("port {port} is free"),
+        };
+    };
+    let advice = match (now.kind, &now.service) {
+        (HolderKind::Service, Some(service)) => format!(
+            "Rezure doesn't stop other programs: stop the Windows service \"{}\" ({}) yourself, \
+             or use another port",
+            service.display_name, service.name
+        ),
+        (HolderKind::System, _) => {
+            "Windows itself holds it: stop IIS or the World Wide Web Publishing service \
+             yourself, or use another port"
+                .to_string()
+        }
+        _ => {
+            "Rezure doesn't stop other programs: close it yourself, or use another port".to_string()
+        }
+    };
+    match stopped_part {
+        Some(stopped) => format!("{stopped}, but {} - {advice}", now.description),
+        None => format!("{} - {advice}", now.description),
     }
 }
 
@@ -458,6 +584,59 @@ mod tests {
         assert_eq!(entries[0].target, port.to_string());
         assert_eq!(entries[0].detail, None);
         assert!(matches!(entries[0].outcome, Outcome::Done));
+    }
+
+    /// `free_owned` never stops a process that isn't Rezure's: this test
+    /// process, listening on a port, is someone else's as far as Rezure is
+    /// concerned, and is left running with how to stop it.
+    #[test]
+    fn freeing_an_owned_port_leaves_a_foreign_holder_alone() {
+        use crate::services::ServiceManager;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Checked first, so this can never get as far as stopping itself.
+        let found = holder(port).expect("a bound port must report a holder");
+        assert_eq!(found.kind, HolderKind::Foreign, "{found:?}");
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+
+        let outcome = free_owned(&ctx, port, Actor::Ui).unwrap();
+
+        assert!(outcome.stopped.is_none());
+        let now = outcome.holder.expect("still held");
+        assert_eq!(now.pid, std::process::id());
+        assert!(
+            outcome.message.contains("doesn't stop other programs"),
+            "{}",
+            outcome.message
+        );
+        // Still ours to use.
+        assert!(listener.local_addr().is_ok());
+        assert_eq!(ctx.activity.after(0)[0].action, "free_port");
+    }
+
+    #[test]
+    fn a_service_holder_is_named_with_how_to_stop_it() {
+        let held = PortHolder {
+            port: 80,
+            pid: 4120,
+            name: "inetinfo.exe".to_string(),
+            path: None,
+            kind: HolderKind::Service,
+            service: Some(WindowsService {
+                name: "W3SVC".to_string(),
+                display_name: "World Wide Web Publishing Service".to_string(),
+                starts_with_windows: true,
+            }),
+            description: "port 80 is held by the Windows service \"World Wide Web Publishing \
+                          Service\" (inetinfo.exe, pid 4120)"
+                .to_string(),
+        };
+
+        let message = describe_freed(80, None, Some(&held));
+
+        assert!(message.contains("(W3SVC) yourself"), "{message}");
+        assert_eq!(describe_freed(80, None, None), "port 80 is free");
     }
 
     #[test]

@@ -193,3 +193,12 @@ export interface BundledExtension {
   /** The DLL isn't in this version's ext/ build at all. */
   available: boolean
 }
+
+/** What `set_bundled_php_extension` left behind. */
+export interface BundledExtensionToggleOutcome {
+  /** The version the choice was saved for, as installed. */
+  version: string
+  extensions: BundledExtension[]
+  /** A running PHP serves this version on its old setting until restarted. */
+  restartNeeded: boolean
+}

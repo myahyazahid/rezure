@@ -5,6 +5,7 @@ pub mod command;
 pub mod elevation;
 pub mod error;
 pub mod exe_icon;
+pub mod file_version;
 pub mod install_locations;
 pub mod migrate;
 pub mod paths;

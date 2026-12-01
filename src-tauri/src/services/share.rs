@@ -54,6 +54,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::time::Instant;
 
 use super::activity::{Actor, Change, Domain};
@@ -291,6 +292,32 @@ pub fn existing_url(project_id: &str) -> Option<String> {
     let mut registry = shares();
     let share = registry.get_mut(project_id)?;
     matches!(share.child.try_wait(), Ok(None)).then(|| share.url.clone())
+}
+
+/// One project being shared right now, and where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveShare {
+    pub project_id: String,
+    /// The public `https://*.trycloudflare.com` address anyone with it can
+    /// open.
+    pub url: String,
+}
+
+/// Every share whose tunnel is still running, by project id. Reads only.
+pub fn active() -> Vec<ActiveShare> {
+    let mut registry = shares();
+    let mut active: Vec<ActiveShare> = registry
+        .iter_mut()
+        .filter_map(|(project_id, share)| {
+            matches!(share.child.try_wait(), Ok(None)).then(|| ActiveShare {
+                project_id: project_id.clone(),
+                url: share.url.clone(),
+            })
+        })
+        .collect();
+    active.sort_by(|a, b| a.project_id.cmp(&b.project_id));
+    active
 }
 
 /// Stops sharing one project, if it's being shared.

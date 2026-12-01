@@ -98,6 +98,53 @@ pub struct Settings {
     /// the whole file unreadable.
     #[serde(default, deserialize_with = "lenient")]
     pub code_editor: CodeEditor,
+    /// How much an AI app connected over MCP may do (v3.9) — see
+    /// `services::mcp::access`. `Off` for a fresh install and for one
+    /// upgraded from a version without the field; read leniently, so an
+    /// unknown value falls back to `Off`, never to more access. Changed only
+    /// through `services::mcp::set_access`, by the user.
+    #[serde(default, deserialize_with = "lenient")]
+    pub mcp_access: McpAccess,
+}
+
+/// How much an AI app connected over MCP may do, chosen in Settings → MCP.
+/// Ordered: each level allows everything the one before it does.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAccess {
+    /// No MCP at all: the pipe isn't even opened. The default.
+    #[default]
+    Off,
+    /// Read tools, resources and prompts only — help troubleshooting.
+    ReadOnly,
+    /// Also manage services, versions, projects and sharing. Destructive
+    /// actions need the user's approval, call by call.
+    Manage,
+    /// Everything, with no approval from Rezure — destructive actions and
+    /// tools that send data out included.
+    Full,
+}
+
+impl McpAccess {
+    /// Every level, lowest first.
+    pub const ALL: [McpAccess; 4] = [
+        McpAccess::Off,
+        McpAccess::ReadOnly,
+        McpAccess::Manage,
+        McpAccess::Full,
+    ];
+
+    /// How the level reads in a sentence and in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            McpAccess::Off => "Off",
+            McpAccess::ReadOnly => "Read-only",
+            McpAccess::Manage => "Manage",
+            McpAccess::Full => "Full access",
+        }
+    }
 }
 
 /// The code editors a project can be opened in, chosen on the Settings
@@ -321,6 +368,7 @@ impl Default for Settings {
             start_on_launch: Vec::new(),
             php_path_auto_enabled: false,
             code_editor: CodeEditor::default(),
+            mcp_access: McpAccess::default(),
         }
     }
 }
@@ -534,6 +582,7 @@ mod tests {
             hidden_services: vec!["sqlserver".to_string()],
             start_on_launch: vec!["postgres".to_string()],
             code_editor: CodeEditor::PhpStorm,
+            mcp_access: McpAccess::Manage,
         };
         save_to(&path, &settings).unwrap();
         let loaded = load_from(&path);
@@ -551,7 +600,38 @@ mod tests {
         assert_eq!(loaded.hidden_services, ["sqlserver"]);
         assert_eq!(loaded.start_on_launch, ["postgres"]);
         assert_eq!(loaded.code_editor, CodeEditor::PhpStorm);
+        assert_eq!(loaded.mcp_access, McpAccess::Manage);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// MCP is off for a fresh install, for a file written before the field
+    /// existed (an upgrade from 3.8), and for a value Rezure doesn't know:
+    /// an unreadable level must never read as more access.
+    #[test]
+    fn mcp_access_is_off_unless_a_known_level_was_saved() {
+        let path = temp_path("mcp-access");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_from(&path).mcp_access, McpAccess::Off);
+
+        std::fs::write(&path, r#"{"defaultPort":80,"shareUsageData":true}"#).unwrap();
+        assert_eq!(load_from(&path).mcp_access, McpAccess::Off);
+
+        std::fs::write(&path, r#"{"defaultPort":80,"mcpAccess":"godMode"}"#).unwrap();
+        let settings = load_from(&path);
+        assert_eq!(settings.mcp_access, McpAccess::Off);
+        assert_eq!(settings.default_port, 80);
+
+        for level in McpAccess::ALL {
+            let json = serde_json::to_string(&level).unwrap();
+            std::fs::write(&path, format!(r#"{{"defaultPort":80,"mcpAccess":{json}}}"#)).unwrap();
+            assert_eq!(load_from(&path).mcp_access, level, "{json}");
+        }
+        assert_eq!(
+            serde_json::to_string(&McpAccess::ReadOnly).unwrap(),
+            r#""readOnly""#
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// VS Code until chosen otherwise. Every name the frontend can send

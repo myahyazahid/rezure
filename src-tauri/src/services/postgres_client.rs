@@ -38,12 +38,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use super::progress::Progress;
 
-use super::database::{self, DatabaseInfo, DbClient, ExportProgress, ServerInfo};
+use super::database::{self, DatabaseInfo, DbClient, ServerInfo};
 use super::projects::scan_projects;
 use super::{connections, postgres, secrets, tunnel};
 use crate::config::connections::{Connection, ServerKind, SshTunnel, TlsMode};
@@ -613,35 +611,17 @@ impl DbClient for Client {
             .stdout(file)
             .stderr(Stdio::piped());
 
-        // `pg_dump` blocks this thread until it finishes; the file it writes
-        // is watched from another, as the other exports do.
-        let done = AtomicBool::new(false);
-        let output = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(400));
-                    let bytes_written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                    database::emit_export_progress(
-                        progress,
-                        &ExportProgress {
-                            name: name.to_string(),
-                            bytes_written,
-                            estimated_total_bytes,
-                        },
-                    );
-                }
-            });
-            let output = command.output();
-            done.store(true, Ordering::SeqCst);
-            output
-        });
-
-        let output = output.map_err(|e| AppError::DatabaseQueryFailed(e.to_string()))?;
-        if !output.status.success() {
-            let _ = std::fs::remove_file(&dest);
-            return Err(self.error(&output.stderr, "the export failed"));
-        }
-        Ok(dest)
+        // A process the export keeps a handle on, polled and killed on
+        // cancel, the way the MySQL dump is: a cancelled `pg_dump` leaves no
+        // half-written file. `self` (and its pass file) lives until it ends.
+        database::run_dump(
+            progress,
+            name,
+            &dest,
+            estimated_total_bytes,
+            &mut command,
+            |stderr| self.error(stderr, "the export failed"),
+        )
     }
 
     /// Runs a `.sql` file in `name`, creating the database first if needed.
@@ -829,5 +809,54 @@ mod tests {
         client.drop_database(name).unwrap();
         client.drop_database(copy).unwrap();
         let _ = std::fs::remove_file(dump);
+    }
+
+    /// A cancelled export stops `pg_dump` and leaves no file in the dumps
+    /// folder. Needs Rezure's PostgreSQL running, like the round trip. Run
+    /// with
+    /// `cargo test --lib services::postgres_client::tests::a_cancelled_export_leaves_no_file -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_cancelled_export_leaves_no_file() {
+        let mut client = managed_client();
+        client.bin = postgres::active_tool(postgres::CLIENT_EXE)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let name = "rezure_cancelled_export";
+        let _ = client.drop_database(name);
+        client.create_database(name, "UTF8").unwrap();
+        client
+            .query(
+                name,
+                "CREATE TABLE filler AS SELECT g AS id, md5(g::text) AS body \
+                 FROM generate_series(1, 200000) g",
+            )
+            .unwrap();
+        let dumps_of = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(database::dumps_dir().unwrap())
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .filter(|path| {
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with(name))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let before = dumps_of();
+
+        let progress = database::test_progress();
+        progress.cancel_token().cancel();
+        let err = client.export_database(&progress, name).unwrap_err();
+
+        client.drop_database(name).unwrap();
+        assert!(matches!(err, AppError::ExportCancelled(_)), "{err:?}");
+        assert_eq!(dumps_of(), before, "a cancelled export left a file behind");
     }
 }

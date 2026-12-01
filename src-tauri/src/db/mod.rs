@@ -6,6 +6,7 @@
 //! Schema changes are migrations appended to [`migrations`], never a
 //! hand-edit of an existing one, per `CLAUDE.md`.
 
+pub mod mcp_calls;
 pub mod projects;
 pub mod telemetry;
 
@@ -54,6 +55,22 @@ fn migrations() -> &'static Migrations<'static> {
             // this one: it only decides what `services::launcher::open_terminal`
             // puts first on `PATH` when opening this project's terminal.
             M::up("ALTER TABLE projects ADD COLUMN node_version TEXT"),
+            // Every tool an AI app called over MCP (v3.9) — see
+            // `db::mcp_calls`. Arguments and messages arrive redacted.
+            M::up(
+                "CREATE TABLE mcp_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at INTEGER NOT NULL,
+                client TEXT NOT NULL,
+                session TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                args TEXT NOT NULL,
+                approval TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                message TEXT,
+                duration_ms INTEGER NOT NULL
+            )",
+            ),
         ])
     })
 }

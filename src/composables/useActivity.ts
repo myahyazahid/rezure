@@ -30,6 +30,7 @@ import { useDatabasesStore } from '@/stores/databases'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useDecorationsStore } from '@/stores/decorations'
+import { useMcpStore } from '@/stores/mcp'
 import { createRefetchScheduler, type Refetchers } from '@/composables/activitySync'
 import type { ActivityEntry } from '@/types/activity'
 
@@ -52,6 +53,7 @@ export function useActivity() {
   const settings = useSettingsStore()
   const appearance = useAppearanceStore()
   const decorations = useDecorationsStore()
+  const mcp = useMcpStore()
 
   // One function per refetch, made once: the scheduler runs each at most
   // once per burst by identity, so a domain sharing one with another (the
@@ -64,6 +66,7 @@ export function useActivity() {
   const managedServices = () => (services.managed.length ? services.fetchManaged() : undefined)
   const devServerRows = () => (devServers.rows.length ? devServers.fetchRows() : undefined)
   const settingsPage = () => (settings.loaded ? settings.fetchAll() : undefined)
+  const mcpLevel = () => (mcp.loaded ? mcp.fetchStatus() : undefined)
   // Switching versions re-points the global `php`/`node`/`composer` links.
   const pathStatus = () => php.refreshPathStatusIfOn()
   // `list_projects` also re-reads the services, for the pooled PHP ones.
@@ -84,7 +87,7 @@ export function useActivity() {
     dbProfiles: [() => dbProfiles.fetchAll(), databaseList],
     connections: [() => dbConnections.fetchAll(), databaseList],
     databases: [databaseList],
-    settings: [settingsPage, () => appearance.load(), () => decorations.load()],
+    settings: [settingsPage, () => appearance.load(), () => decorations.load(), mcpLevel],
   }
 
   const scheduler = createRefetchScheduler(refetchers)

@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { onActivated } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
+import { useMcpStore } from '@/stores/mcp'
 import BasePill from '@/components/common/BasePill.vue'
+import type { McpAccess } from '@/types/mcp'
 
 const settingsStore = useSettingsStore()
+const mcpStore = useMcpStore()
 
 // `onActivated`, not `onMounted`: the view is kept alive, so it mounts once
 // and this is what runs on every return to the page. It fires on the first
@@ -12,7 +15,17 @@ onActivated(() => {
   settingsStore.fetchAll()
   settingsStore.fetchStoragePaths()
   settingsStore.fetchEditors()
+  mcpStore.fetchStatus()
 })
+
+// The short version: each level's full explanation, the connection status
+// and the config to copy into an AI app arrive with the full MCP panel.
+const MCP_LEVELS: { id: McpAccess; label: string; hint: string }[] = [
+  { id: 'off', label: 'Off', hint: 'No AI app can connect.' },
+  { id: 'readOnly', label: 'Read-only', hint: 'Reads status, projects and logs.' },
+  { id: 'manage', label: 'Manage', hint: 'Also acts; deleting asks you first.' },
+  { id: 'full', label: 'Full access', hint: 'Everything, without asking.' },
+]
 
 function onPortChange(event: Event) {
   const port = Number((event.target as HTMLInputElement).value)
@@ -237,6 +250,43 @@ const PATH_ROWS = [
             />
           </button>
         </div>
+      </div>
+    </div>
+
+    <div class="mt-6">
+      <h2 class="text-sm font-semibold text-neutral-900 dark:text-neutral-100">MCP</h2>
+      <p class="mt-0.5 text-xs text-neutral-500">
+        How much an AI app you connect (Claude, Cursor, VS Code) may do in Rezure.
+      </p>
+      <p v-if="mcpStore.error" class="mt-2 text-xs text-red-600 dark:text-red-400">
+        {{ mcpStore.error }}
+      </p>
+
+      <div
+        role="radiogroup"
+        aria-label="MCP access level"
+        class="glass mt-3 grid grid-cols-2 gap-2 rounded-2xl p-3 sm:grid-cols-4"
+      >
+        <button
+          v-for="level in MCP_LEVELS"
+          :key="level.id"
+          type="button"
+          role="radio"
+          :aria-checked="mcpStore.access === level.id"
+          :disabled="mcpStore.saving"
+          class="rounded-xl px-3 py-2.5 text-left transition disabled:opacity-60"
+          :class="
+            mcpStore.access === level.id
+              ? 'glass-selected ring-2 ring-accent-500/60'
+              : 'glass-ghost'
+          "
+          @click="mcpStore.setAccess(level.id)"
+        >
+          <span class="block text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {{ level.label }}
+          </span>
+          <span class="block text-xs text-neutral-500">{{ level.hint }}</span>
+        </button>
       </div>
     </div>
 

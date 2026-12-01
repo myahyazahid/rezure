@@ -27,7 +27,7 @@ use crate::services::frameworks::{self, FrameworkCatalog, ServeProfile};
 use crate::services::ops_lock::{self, Mode, OpsGuard};
 use crate::services::runtime::Runtime;
 use crate::services::{
-    editors, launcher, lifecycle, project_stack, scaffold, telemetry, ServiceStatus,
+    composer, editors, launcher, lifecycle, project_stack, scaffold, telemetry, ServiceStatus,
 };
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
@@ -494,15 +494,35 @@ pub fn reload_frameworks(ctx: &Ctx, actor: Actor) -> Result<FrameworkCatalog, Ap
 /// Composer dependencies over the network); holds the project's key the
 /// whole time, so a second create of the same name waits and then fails on
 /// the existing folder.
+///
+/// A template built with Composer gets one installed first, through
+/// `composer::ensure_installed`, **before** the project's key is taken: that
+/// install re-points the global link under `php_path`, and no key is asked
+/// for while another is held.
 pub async fn create(ctx: &Ctx, name: &str, template: &str, actor: Actor) -> Result<(), AppError> {
-    let held = take(ctx, &[project_key(name)], &actor, "create")?;
-    let result = scaffold::create_project(name, template).await;
-    drop(held);
+    let result = create_unrecorded(ctx, name, template, &actor).await;
     if result.is_ok() {
         sync(ctx, actor.clone());
     }
     record(ctx, actor, "create", name, &result);
     result
+}
+
+/// [`create`] up to the scaffold: checks, tools, then the project's key.
+async fn create_unrecorded(
+    ctx: &Ctx,
+    name: &str,
+    template: &str,
+    actor: &Actor,
+) -> Result<(), AppError> {
+    // Checked before anything is downloaded: a bad name or an existing
+    // folder shouldn't cost a Composer install.
+    let template = scaffold::check_new(name, template)?;
+    if template.needs_composer() {
+        composer::ensure_installed(ctx, actor.clone()).await?;
+    }
+    let _held = take(ctx, &[project_key(name)], actor, "create")?;
+    scaffold::create_project(name, template.id).await
 }
 
 // ------------------------------------------------------------------ opening
@@ -870,5 +890,73 @@ mod tests {
             ),
             ("pin_php", "shop", Some("cleared"))
         );
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// A bad name is refused before any key is taken or anything (Composer
+    /// for a Laravel template) is downloaded.
+    #[test]
+    fn a_bad_name_is_refused_before_any_key_or_download() {
+        let s = setup();
+
+        let err = block_on(create(&s.ctx, "Bad Name", "laravel", Actor::Ui)).unwrap_err();
+
+        assert!(matches!(err, AppError::InvalidProjectName(_)), "{err:?}");
+        let entries = s.ctx.activity.after(0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            (entries[0].domain, entries[0].action.as_str()),
+            (Domain::Projects, "create")
+        );
+    }
+
+    /// A template that needs no Composer never asks for `php_path`: the
+    /// create goes through while someone else holds it.
+    #[test]
+    fn a_create_without_composer_never_waits_on_php_path() {
+        let s = setup();
+        let name = "rezure-test-mcp02-blank";
+        let target = crate::services::projects::www_root().unwrap().join(name);
+        let _ = fs::remove_dir_all(&target);
+        let _path = s
+            .ctx
+            .ops
+            .acquire(&["php_path"], Actor::Supervisor, "relink", Mode::Try)
+            .unwrap();
+
+        let result = block_on(create(&s.ctx, name, "blank-php", Actor::Ui));
+        let _ = fs::remove_dir_all(&target);
+
+        result.unwrap();
+        assert!(s.ctx.ops.holder(&project_key(name)).is_none());
+    }
+
+    /// The Composer step runs before the project's key is taken: with that
+    /// key held elsewhere, a Laravel create still installs Composer, then
+    /// finds the key busy. Needs the network (a real Composer install when
+    /// none is there). Run with:
+    /// `cargo test --lib services::projects::actions::tests::composer_is_ensured_before_the_project_key -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn composer_is_ensured_before_the_project_key() {
+        let s = setup();
+        let name = "rezure-test-mcp02-laravel";
+        let _project = s
+            .ctx
+            .ops
+            .acquire(&[project_key(name)], Actor::Supervisor, "create", Mode::Try)
+            .unwrap();
+
+        let err = block_on(create(&s.ctx, name, "laravel", Actor::Ui)).unwrap_err();
+
+        assert!(matches!(err, AppError::ServiceBusy { .. }), "{err:?}");
+        assert!(scaffold::composer_installed());
     }
 }

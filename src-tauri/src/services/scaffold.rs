@@ -15,9 +15,9 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
+use super::composer;
 use super::php_ini;
 use super::projects::www_root;
-use super::{composer, composer_catalog};
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 
@@ -59,6 +59,14 @@ pub const TEMPLATES: &[ProjectTemplate] = &[
     },
 ];
 
+impl ProjectTemplate {
+    /// Built by running Composer, which `projects::create` installs first
+    /// when none is there yet (`composer::ensure_installed`).
+    pub fn needs_composer(&self) -> bool {
+        self.tag == "composer"
+    }
+}
+
 pub fn find_template(id: &str) -> Result<&'static ProjectTemplate, AppError> {
     TEMPLATES
         .iter()
@@ -92,13 +100,8 @@ pub fn validate_name(name: &str) -> Result<(), AppError> {
 /// new folder — this doesn't construct a `ProjectInfo` itself, since the
 /// filesystem scan is the single source of truth for what's detected.
 pub async fn create_project(name: &str, template_id: &str) -> Result<(), AppError> {
-    validate_name(name)?;
-    let template = find_template(template_id)?;
-
+    let template = check_new(name, template_id)?;
     let target = www_root()?.join(name);
-    if target.exists() {
-        return Err(AppError::ProjectAlreadyExists(name.to_string()));
-    }
 
     match template.id {
         "laravel" => scaffold_laravel(&target).await,
@@ -107,6 +110,18 @@ pub async fn create_project(name: &str, template_id: &str) -> Result<(), AppErro
         "static-html" => scaffold_static_html(&target),
         _ => unreachable!("find_template only ever returns a known id"),
     }
+}
+
+/// Whether a project `name` can be created from `template_id`: a valid
+/// name, a known template, and no folder by that name in `www_root()` yet.
+/// Reads only, so a caller can check before downloading anything.
+pub fn check_new(name: &str, template_id: &str) -> Result<&'static ProjectTemplate, AppError> {
+    validate_name(name)?;
+    let template = find_template(template_id)?;
+    if www_root()?.join(name).exists() {
+        return Err(AppError::ProjectAlreadyExists(name.to_string()));
+    }
+    Ok(template)
 }
 
 async fn download_bytes(url: &str) -> Result<Vec<u8>, AppError> {
@@ -218,38 +233,6 @@ pub fn composer_installed() -> bool {
     !composer::installed().is_empty()
 }
 
-/// Downloads the newest catalog version if nothing is installed yet — the
-/// explicit, user-triggered counterpart to `ensure_composer`'s on-demand
-/// fetch during a Laravel scaffold. Neither path reports progress: this one
-/// never did (there was no version-specific download to report on before
-/// `services::composer` existed), and the Switch page's own install button
-/// is what shows a progress bar now, through `composer::install`.
-pub async fn install_composer() -> Result<(), AppError> {
-    ensure_composer().await.map(|_| ())
-}
-
-/// Resolves the active Composer version, self-healing by installing the
-/// newest catalog release first if nothing is on disk yet. PHP's
-/// `active_exe` needs no such fallback — a version ships bundled — but
-/// nothing is bundled for Composer, so scaffolding on a fresh install would
-/// otherwise fail outright instead of just taking a moment longer.
-async fn ensure_composer() -> Result<PathBuf, AppError> {
-    if composer::installed().is_empty() {
-        let releases = composer_catalog::list(false).await?;
-        let newest = releases.first().ok_or_else(|| {
-            AppError::Download("Composer's version index listed nothing to install".to_string())
-        })?;
-        let phar = composer::install_silent(&newest.version).await?;
-        // Gives an already-enabled global `composer` link its first target.
-        let _ = tokio::task::spawn_blocking(|| {
-            super::php_path::refresh_tool_link(super::php_path::Tool::Composer)
-        })
-        .await;
-        return Ok(phar);
-    }
-    composer::active_exe()
-}
-
 async fn scaffold_laravel(target: &Path) -> Result<(), AppError> {
     // Whichever PHP version is currently active in the Switch UI — same
     // resolution `services::process` uses for the FastCGI service.
@@ -258,7 +241,9 @@ async fn scaffold_laravel(target: &Path) -> Result<(), AppError> {
         return Err(AppError::BinaryNotInstalled("PHP".to_string()));
     }
     let ini_path = php_ini::ensure_php_ini(&php_exe)?;
-    let composer_phar = ensure_composer().await?;
+    // Installed beforehand by `projects::create` (`composer::ensure_installed`),
+    // outside the project's key: nothing here takes another key.
+    let composer_phar = composer::active_exe()?;
 
     let target = target.to_path_buf();
     let mut cmd = Command::new(&php_exe);

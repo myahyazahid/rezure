@@ -3,15 +3,15 @@
 //! OS) — TahapFND-11 in `docs/v3/rezure-app-v3.8-phases-tasks.md`.
 //!
 //! Some fields are the user's alone to change: [`protected_from`] lists
-//! them per [`Actor`]. Today that's usage sharing, which an AI app over MCP
-//! (v3.9) may read but never switch on or off; v3.9 adds its own
-//! `mcp_access` to the same list.
+//! them per [`Actor`]. That's usage sharing, which an AI app over MCP may
+//! read but never switch on or off, and `mcpAccess`, so an AI app can't
+//! raise its own access (TahapMCP-03).
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::config::settings::{AppearanceSettings, CodeEditor, Settings};
+use crate::config::settings::{AppearanceSettings, CodeEditor, McpAccess, Settings};
 use crate::config::stickers::Decorations;
 use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
@@ -40,6 +40,11 @@ pub struct SettingsPatch {
     /// when it isn't installed: the user may be about to install it, and
     /// opening a project then says so.
     pub code_editor: Option<CodeEditor>,
+    /// Never applied here: the level is changed through
+    /// `services::mcp::set_access`, which also opens or closes the MCP pipe.
+    /// A field so a patch carrying it is refused out loud rather than
+    /// silently dropped — see [`update`].
+    pub mcp_access: Option<McpAccess>,
 }
 
 impl SettingsPatch {
@@ -55,6 +60,7 @@ impl SettingsPatch {
             ("appearance", self.appearance.is_some()),
             ("decorations", self.decorations.is_some()),
             ("codeEditor", self.code_editor.is_some()),
+            (MCP_ACCESS_FIELD, self.mcp_access.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -62,14 +68,19 @@ impl SettingsPatch {
     }
 }
 
+/// The MCP access level's name in a patch.
+pub const MCP_ACCESS_FIELD: &str = "mcpAccess";
+
 /// The fields `actor` may not change, named as in [`SettingsPatch::fields`].
 ///
 /// Usage sharing is a consent, and only the person it's about gives it: an
 /// AI app over MCP can be asked to "turn off telemetry" by text it read on
-/// some web page as easily as by the user.
+/// some web page as easily as by the user. The MCP access level is the same
+/// and more so: an AI app that could raise it would make every level
+/// meaningless.
 pub fn protected_from(actor: &Actor) -> &'static [&'static str] {
     match actor {
-        Actor::Mcp { .. } => &["shareUsageData"],
+        Actor::Mcp { .. } => &["shareUsageData", MCP_ACCESS_FIELD],
         Actor::Ui | Actor::Supervisor | Actor::Startup => &[],
     }
 }
@@ -140,6 +151,12 @@ pub fn update(ctx: &Ctx, patch: SettingsPatch, actor: Actor) -> Result<Settings,
             field: field.to_string(),
             by: ops_lock::actor_label(&actor),
         });
+    }
+    if patch.mcp_access.is_some() {
+        return Err(AppError::Settings(format!(
+            "{MCP_ACCESS_FIELD} isn't changed here - Settings -> MCP changes it, which also opens \
+             or closes the MCP connection"
+        )));
     }
 
     let next = {
@@ -288,6 +305,55 @@ mod tests {
             mcp,
         )
         .is_ok());
+    }
+
+    /// An AI app can't raise its own access through a settings patch: the
+    /// whole patch is refused, out loud, and the level stays where it was.
+    #[test]
+    fn mcp_access_cant_be_changed_by_an_ai_app() {
+        let (ctx, _) = ctx();
+        lock(&ctx.settings.0).mcp_access = McpAccess::ReadOnly;
+
+        let err = update(
+            &ctx,
+            SettingsPatch {
+                mcp_access: Some(McpAccess::Full),
+                notify_on_crash: Some(true),
+                ..Default::default()
+            },
+            Actor::Mcp {
+                client: "Claude".to_string(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, AppError::SettingLocked { ref field, .. } if field == MCP_ACCESS_FIELD),
+            "{err:?}"
+        );
+        assert_eq!(current(&ctx).mcp_access, McpAccess::ReadOnly);
+        assert!(!current(&ctx).notify_on_crash);
+        assert!(ctx.activity.after(0).is_empty());
+    }
+
+    /// Not even the user changes it through a patch: that's
+    /// `mcp::set_access`'s job, since it opens and closes the pipe too.
+    #[test]
+    fn mcp_access_is_never_changed_through_a_patch() {
+        let (ctx, _) = ctx();
+
+        let err = update(
+            &ctx,
+            SettingsPatch {
+                mcp_access: Some(McpAccess::Manage),
+                ..Default::default()
+            },
+            Actor::Ui,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::Settings(_)), "{err:?}");
+        assert_eq!(current(&ctx).mcp_access, McpAccess::Off);
     }
 
     #[test]

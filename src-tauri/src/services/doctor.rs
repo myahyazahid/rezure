@@ -31,9 +31,14 @@ use std::process::Command;
 use serde::Serialize;
 
 use super::ctx::Ctx;
-use super::localdb_health::LocalDbHealth;
+use super::localdb_health::{LocalDbHealth, SectorVerdict};
+use super::php_path::{self, PhpPathStatus};
+use super::ports::{self, HolderKind, PortHolder};
 use super::process::MAILPIT_SMTP_PORT;
-use super::{ca_bundle, mssql_localdb, odbc, php, php_ini, postgres, ServiceStatus};
+use super::{
+    ca_bundle, db_profiles, mssql_localdb, odbc, php, php_ini, postgres, ServiceInfo, ServiceStatus,
+};
+use crate::config::profiles::Profile;
 use crate::utils::command::HiddenWindow;
 use crate::utils::error::AppError;
 
@@ -614,6 +619,314 @@ pub fn check_project(ctx: &Ctx, project: &str) -> Result<ProjectDiagnosis, AppEr
     Ok(diagnosis)
 }
 
+// ------------------------------------------------------------- the machine
+//
+// `check_project` asks about one project. [`machine`] asks about Rezure as a
+// whole — what an AI troubleshooting "nothing works" (`run_doctor` over MCP)
+// and a health check need first: which services run, who holds their ports,
+// whether PHP can reach HTTPS, LocalDB's disk, the PATH link and the
+// database profile. Every part that can't be read becomes a finding rather
+// than an error for the whole report.
+
+/// How much a [`Finding`] matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Severity {
+    /// Something won't work until it's dealt with.
+    Error,
+    /// Works for now, but worth fixing.
+    Warning,
+    /// Worth knowing, nothing to fix.
+    Info,
+}
+
+/// One thing [`machine`] found, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    pub severity: Severity,
+    /// What it's about: a service id, `tls`, `localdb`, `path`, `database`.
+    pub area: String,
+    pub message: String,
+}
+
+impl Finding {
+    fn new(severity: Severity, area: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity,
+            area: area.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// One port a service binds, and whoever is listening on it right now.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortCheck {
+    pub port: u16,
+    pub holder: Option<PortHolder>,
+}
+
+/// One service, as [`machine`] reports it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceCheck {
+    pub id: String,
+    pub name: String,
+    pub status: ServiceStatus,
+    pub installed: bool,
+    /// Every port it binds while running — empty for one reached another
+    /// way (LocalDB's named pipe).
+    pub ports: Vec<PortCheck>,
+}
+
+/// Rezure as a whole, for troubleshooting. Built by [`machine`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineReport {
+    pub services: Vec<ServiceCheck>,
+    /// Whether the active PHP can verify an HTTPS certificate. `None` when
+    /// it couldn't be asked (a finding says why).
+    pub tls: Option<TlsCheck>,
+    /// LocalDB's disk check. `None` when LocalDB isn't installed.
+    pub localdb: Option<LocalDbHealth>,
+    /// Rezure's PHP on the user's PATH. `None` when it couldn't be read.
+    pub php_path: Option<PhpPathStatus>,
+    /// The database profile the MySQL-family server runs against.
+    pub db_profile: Option<Profile>,
+    /// What's wrong or worth knowing, most serious first.
+    pub findings: Vec<Finding>,
+}
+
+/// Checks Rezure as a whole — see [`MachineReport`]. Reads only: it starts,
+/// stops and writes nothing. Waits on the network for a few seconds at most
+/// (the TLS probe), so call it off the async runtime.
+pub fn machine(ctx: &Ctx) -> MachineReport {
+    let infos: Vec<ServiceInfo> = ctx
+        .services
+        .list()
+        .into_iter()
+        .filter(|info| info.installed)
+        .collect();
+    let wanted: Vec<u16> = infos.iter().flat_map(service_ports).collect();
+    let holders = ports::holders(&wanted);
+    let services = infos
+        .into_iter()
+        .map(|info| ServiceCheck {
+            ports: service_ports(&info)
+                .into_iter()
+                .map(|port| PortCheck {
+                    port,
+                    holder: holders
+                        .iter()
+                        .find(|(held, _)| *held == port)
+                        .and_then(|(_, holder)| holder.clone()),
+                })
+                .collect(),
+            id: info.id,
+            name: info.name,
+            status: info.status,
+            installed: info.installed,
+        })
+        .collect::<Vec<_>>();
+
+    let localdb_installed = services
+        .iter()
+        .any(|service| service.id == mssql_localdb::SERVICE_ID);
+    let parts = Parts {
+        tls: check_active_tls(),
+        localdb: localdb_installed.then(super::localdb_health::check),
+        php_path: php_path::status(),
+        db_profile: db_profiles::active(),
+    };
+    report(services, parts)
+}
+
+/// What [`machine`] read besides the services, each as it came back.
+struct Parts {
+    tls: Result<TlsCheck, AppError>,
+    localdb: Option<LocalDbHealth>,
+    php_path: Result<PhpPathStatus, AppError>,
+    db_profile: Option<Profile>,
+}
+
+/// The ports a service binds: all of them for a multi-port one, its one
+/// port otherwise, none for one with no TCP port.
+fn service_ports(info: &ServiceInfo) -> Vec<u16> {
+    if !info.ports.is_empty() {
+        info.ports.clone()
+    } else if info.port != 0 {
+        vec![info.port]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Puts the report together and works out its findings. Pure, so the rules
+/// are tested without a machine to read.
+fn report(services: Vec<ServiceCheck>, parts: Parts) -> MachineReport {
+    let mut findings = Vec::new();
+
+    for service in &services {
+        for check in &service.ports {
+            if let Some(finding) = port_finding(service, check) {
+                findings.push(finding);
+            }
+        }
+    }
+
+    let tls = match parts.tls {
+        Ok(tls) => {
+            findings.extend(tls_finding(&tls));
+            Some(tls)
+        }
+        Err(err) => {
+            findings.push(Finding::new(
+                Severity::Warning,
+                "tls",
+                format!("couldn't check whether PHP can verify HTTPS: {err}"),
+            ));
+            None
+        }
+    };
+
+    if let Some(health) = &parts.localdb {
+        findings.extend(localdb_finding(health));
+    }
+
+    let php_path = match parts.php_path {
+        Ok(status) => {
+            findings.extend(path_findings(&status));
+            Some(status)
+        }
+        Err(err) => {
+            findings.push(Finding::new(
+                Severity::Warning,
+                "path",
+                format!("couldn't read whether Rezure's PHP is on PATH: {err}"),
+            ));
+            None
+        }
+    };
+
+    if parts.db_profile.is_none() {
+        findings.push(Finding::new(
+            Severity::Info,
+            "database",
+            "no database profile is set up yet - the MySQL-family server has no data folder to run against",
+        ));
+    }
+
+    findings.sort_by_key(|finding| finding.severity as u8);
+    MachineReport {
+        services,
+        tls,
+        localdb: parts.localdb,
+        php_path,
+        db_profile: parts.db_profile,
+        findings,
+    }
+}
+
+/// What a port's holder means for the service that binds it.
+fn port_finding(service: &ServiceCheck, check: &PortCheck) -> Option<Finding> {
+    let holder = check.holder.as_ref()?;
+    let running = service.status == ServiceStatus::Running;
+    match (running, holder.kind) {
+        // The service itself, or one of its workers.
+        (true, HolderKind::Rezure) => None,
+        (false, HolderKind::Rezure) => Some(Finding::new(
+            Severity::Warning,
+            &service.id,
+            format!(
+                "{} is stopped but {} - Rezure can take the port back",
+                service.name, holder.description
+            ),
+        )),
+        (false, _) => Some(Finding::new(
+            Severity::Error,
+            &service.id,
+            format!("{} can't start: {}", service.name, holder.description),
+        )),
+        (true, _) => Some(Finding::new(
+            Severity::Warning,
+            &service.id,
+            format!(
+                "{} is running, but {} as well",
+                service.name, holder.description
+            ),
+        )),
+    }
+}
+
+fn tls_finding(tls: &TlsCheck) -> Option<Finding> {
+    let detail = tls
+        .detail
+        .as_deref()
+        .map(|detail| format!(" ({detail})"))
+        .unwrap_or_default();
+    match tls.outcome {
+        TlsOutcome::Verified => None,
+        TlsOutcome::Untrusted => Some(Finding::new(
+            Severity::Error,
+            "tls",
+            format!(
+                "PHP can't verify HTTPS certificates{detail} - outbound API calls and Composer \
+                 fail with cURL error 60 until the CA bundle is updated"
+            ),
+        )),
+        TlsOutcome::Unreachable => Some(Finding::new(
+            Severity::Info,
+            "tls",
+            format!("couldn't reach the internet to test HTTPS{detail}"),
+        )),
+        TlsOutcome::Unavailable => Some(Finding::new(
+            Severity::Warning,
+            "tls",
+            format!("couldn't test HTTPS from PHP{detail}"),
+        )),
+    }
+}
+
+fn localdb_finding(health: &LocalDbHealth) -> Option<Finding> {
+    let message = match health.verdict {
+        SectorVerdict::Supported | SectorVerdict::Unknown => return None,
+        SectorVerdict::NeedsFix => {
+            "LocalDB can't start on this disk's sector size until Microsoft's registry fix is applied"
+        }
+        SectorVerdict::RestartPending => {
+            "LocalDB's disk fix is applied but Windows hasn't restarted since"
+        }
+        SectorVerdict::FixIneffective => {
+            "LocalDB's disk fix is applied but doesn't reach this disk's driver - SQL Server LocalDB 2019 may still start"
+        }
+    };
+    Some(Finding::new(Severity::Error, "localdb", message))
+}
+
+fn path_findings(status: &PhpPathStatus) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if status.on_path && !status.in_sync {
+        findings.push(Finding::new(
+            Severity::Warning,
+            "path",
+            "Rezure's PHP link on PATH doesn't point at the active PHP version",
+        ));
+    }
+    if status.on_path && !status.conflicts.is_empty() {
+        findings.push(Finding::new(
+            Severity::Info,
+            "path",
+            format!(
+                "other PHP installs are also on PATH: {}",
+                status.conflicts.join(", ")
+            ),
+        ));
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1260,138 @@ mod tests {
         assert!(diagnosis.missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------- the machine
+
+    fn holder(port: u16, kind: HolderKind, description: &str) -> PortHolder {
+        PortHolder {
+            port,
+            pid: 1234,
+            name: "nginx.exe".to_string(),
+            path: Some(r"D:\laragon\bin\nginx\nginx.exe".to_string()),
+            kind,
+            service: None,
+            description: description.to_string(),
+        }
+    }
+
+    fn service(id: &str, status: ServiceStatus, ports: Vec<PortCheck>) -> ServiceCheck {
+        ServiceCheck {
+            id: id.to_string(),
+            name: id.to_string(),
+            status,
+            installed: true,
+            ports,
+        }
+    }
+
+    fn healthy_parts() -> Parts {
+        Parts {
+            tls: Ok(TlsCheck {
+                bundle_installed: true,
+                outcome: TlsOutcome::Verified,
+                detail: None,
+            }),
+            localdb: None,
+            php_path: Ok(PhpPathStatus {
+                link_dir: r"C:\rezure\current\php".to_string(),
+                on_path: true,
+                target: None,
+                in_sync: true,
+                conflicts: Vec::new(),
+                composer_target: None,
+                node_target: None,
+            }),
+            db_profile: None,
+        }
+    }
+
+    #[test]
+    fn a_stopped_service_whose_port_someone_else_holds_cannot_start() {
+        let services = vec![
+            service(
+                "nginx",
+                ServiceStatus::Stopped,
+                vec![PortCheck {
+                    port: 80,
+                    holder: Some(holder(
+                        80,
+                        HolderKind::Foreign,
+                        "port 80 is held by Laragon (nginx.exe, pid 1234)",
+                    )),
+                }],
+            ),
+            // Its own worker on its own port: nothing to say.
+            service(
+                "php",
+                ServiceStatus::Running,
+                vec![PortCheck {
+                    port: 9100,
+                    holder: Some(holder(9100, HolderKind::Rezure, "ours")),
+                }],
+            ),
+        ];
+
+        let report = report(services, healthy_parts());
+
+        let errors: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{:?}", report.findings);
+        assert_eq!(errors[0].area, "nginx");
+        assert!(errors[0].message.contains("can't start"));
+        assert!(errors[0].message.contains("Laragon"));
+        assert!(!report.findings.iter().any(|f| f.area == "php"));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_read_is_a_finding_not_a_failed_report() {
+        let parts = Parts {
+            tls: Err(AppError::BinaryNotInstalled("PHP".to_string())),
+            php_path: Err(AppError::Io("registry unreadable".to_string())),
+            ..healthy_parts()
+        };
+
+        let report = report(Vec::new(), parts);
+
+        assert!(report.tls.is_none());
+        assert!(report.php_path.is_none());
+        let areas: Vec<&str> = report.findings.iter().map(|f| f.area.as_str()).collect();
+        assert!(areas.contains(&"tls"), "{areas:?}");
+        assert!(areas.contains(&"path"), "{areas:?}");
+    }
+
+    #[test]
+    fn findings_come_most_serious_first() {
+        let mut parts = healthy_parts();
+        parts.tls = Ok(TlsCheck {
+            bundle_installed: false,
+            outcome: TlsOutcome::Untrusted,
+            detail: Some("SSL certificate problem".to_string()),
+        });
+        parts.localdb = Some(LocalDbHealth {
+            verdict: SectorVerdict::Supported,
+            sector_bytes: Some(4096),
+            fix_applied: false,
+        });
+
+        let report = report(Vec::new(), parts);
+
+        // No profile (info) and an untrusted certificate (error).
+        let severities: Vec<Severity> = report.findings.iter().map(|f| f.severity).collect();
+        assert_eq!(severities, [Severity::Error, Severity::Info]);
+        assert!(report.findings[0].message.contains("CA bundle"));
+    }
+
+    /// The whole check against this machine. Run with
+    /// `cargo test --lib services::doctor::tests::print_machine_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn print_machine_report() {
+        let ctx = Ctx::for_test(crate::services::ServiceManager::new(Vec::new())).0;
+        println!("{:#?}", machine(&ctx));
     }
 }

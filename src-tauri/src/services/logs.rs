@@ -312,7 +312,7 @@ fn php_declared(text: &str) -> Option<String> {
         }
         let rest = &bytes[at + 4..];
         for phrase in PHRASES {
-            let ends_word = rest.get(phrase.len()).map_or(true, |b| !is_word(*b));
+            let ends_word = rest.get(phrase.len()).is_none_or(|b| !is_word(*b));
             if starts_with_ignore_case(rest, phrase) && ends_word {
                 return Some(phrase.to_string());
             }

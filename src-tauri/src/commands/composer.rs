@@ -17,13 +17,12 @@ pub fn composer_installed() -> bool {
     scaffold::composer_installed()
 }
 
-/// Downloads the newest catalog version if nothing is installed yet.
-/// Pre-existing entry point (predates per-version installs); scaffolding a
-/// Laravel project does the same thing lazily on its own, so this exists
-/// for a user who wants Composer ready ahead of time.
+/// Installs the newest catalog version if nothing is installed yet — see
+/// `composer::ensure_installed`. Creating a Laravel project does the same
+/// on its own; this is for a user who wants Composer ready ahead of time.
 #[tauri::command]
-pub async fn install_composer() -> Result<(), AppError> {
-    scaffold::install_composer().await
+pub async fn install_composer(app: AppHandle) -> Result<(), AppError> {
+    composer::ensure_installed(&Ctx::from_app(&app)?, Actor::Ui).await
 }
 
 /// The Composer versions currently on disk, and which one is active.

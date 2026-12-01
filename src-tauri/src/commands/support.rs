@@ -3,6 +3,8 @@
 use tauri::{AppHandle, State};
 
 use crate::config::device::DeviceIdState;
+use crate::services::activity::Actor;
+use crate::services::ctx::Ctx;
 use crate::services::support::{self, AttachmentInfo, SubmitTicketPayload, TicketHistoryItem};
 use crate::utils::error::AppError;
 
@@ -19,7 +21,14 @@ pub async fn submit_ticket(
     app: AppHandle,
     device: State<'_, DeviceIdState>,
 ) -> Result<(), AppError> {
-    support::submit(payload, &device.0, &app.package_info().version.to_string()).await
+    support::submit(
+        &Ctx::from_app(&app)?,
+        payload,
+        &device.0,
+        &app.package_info().version.to_string(),
+        Actor::Ui,
+    )
+    .await
 }
 
 #[tauri::command]

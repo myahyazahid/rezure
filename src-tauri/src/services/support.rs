@@ -13,6 +13,9 @@ use reqwest::multipart;
 use serde::{Deserialize, Serialize};
 
 use crate::config::api;
+use crate::services::activity::{Actor, Domain};
+use crate::services::ctx::Ctx;
+use crate::services::lifecycle;
 use crate::utils::error::AppError;
 
 const MAX_ATTACHMENTS: usize = 5;
@@ -286,10 +289,32 @@ pub struct SubmitTicketPayload {
     pub log_text: Option<String>,
 }
 
-/// Sends the ticket `payload` describes from this device, with the app and
-/// OS versions only when the user ticked "include system info" — see
-/// [`submit_ticket`].
+/// Sends the ticket `payload` describes from this device for `actor`, with
+/// the app and OS versions only when "include system info" is ticked — see
+/// [`submit_ticket`]. Recorded under its category alone: never the title,
+/// the description or the attachments.
 pub async fn submit(
+    ctx: &Ctx,
+    payload: SubmitTicketPayload,
+    device_id: &str,
+    app_version: &str,
+    actor: Actor,
+) -> Result<(), AppError> {
+    let category = payload.category.clone();
+    let result = send(payload, device_id, app_version).await;
+    lifecycle::record(
+        ctx,
+        actor,
+        Domain::Support,
+        "submit_ticket",
+        &category,
+        &result,
+    );
+    result
+}
+
+/// [`submit`], unrecorded.
+async fn send(
     payload: SubmitTicketPayload,
     device_id: &str,
     app_version: &str,

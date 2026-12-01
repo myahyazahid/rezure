@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type {
   BundledExtension,
+  BundledExtensionToggleOutcome,
   CaBundleStatus,
   ExtensionStatus,
   PhpPathStatus,
@@ -354,11 +355,12 @@ export const usePhpStore = defineStore('php', () => {
     togglingExtension.value = id
     error.value = null
     try {
-      bundledExtensions.value = await invoke<BundledExtension[]>('set_bundled_php_extension', {
+      const outcome = await invoke<BundledExtensionToggleOutcome>('set_bundled_php_extension', {
         phpVersion,
         id,
         enabled,
       })
+      bundledExtensions.value = outcome.extensions
       return true
     } catch (e) {
       error.value = errorMessage(e)

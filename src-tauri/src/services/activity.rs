@@ -62,6 +62,9 @@ pub enum Domain {
     Hosts,
     Share,
     LocalDb,
+    /// A support ticket was sent. Nothing on screen depends on it; it's in
+    /// the stream so who sent one (the user, or an AI app) is on record.
+    Support,
 }
 
 /// How a change went.

@@ -31,6 +31,7 @@ pub mod localdb_bridge;
 pub mod localdb_health;
 pub mod logs;
 pub mod mariadb_catalog;
+pub mod mcp;
 pub mod msi;
 pub mod mssql;
 pub mod mssql_discovery;

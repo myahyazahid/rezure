@@ -863,9 +863,8 @@ pub fn drop_database(name: &str) -> Result<(), AppError> {
 /// Dumps `name` and returns the path of the file written, reporting
 /// [`EXPORT_PROGRESS_EVENT`] through `progress` as the file grows.
 ///
-/// A MySQL/MariaDB dump stops when `progress` is cancelled (or through
-/// [`cancel_export`]), and leaves no file behind. PostgreSQL's and SQL
-/// Server's can't be stopped part-way yet.
+/// The dump stops when `progress` is cancelled (or through
+/// [`cancel_export`]) and leaves no file behind, on all three engines.
 pub fn export_database(progress: &Progress, name: &str) -> Result<PathBuf, AppError> {
     validate_identifier(name, "database")?;
     active_client()?.export_database(progress, name)
@@ -1067,29 +1066,19 @@ impl DbClient for Conn {
         // leaving the one the user actually asked for empty. Passing `name`
         // bare dumps just that database's tables, with no `USE` to fight the
         // one `import` already selects.
-        let child = command
+        command
             .arg(name)
             .stdout(file)
             .stderr(Stdio::piped())
-            .hidden()
-            .spawn()
-            .map_err(|e| AppError::DatabaseQueryFailed(e.to_string()))?;
-
-        exports().insert(
-            name.to_string(),
-            RunningExport {
-                child,
-                cancel: progress.cancel_token().clone(),
-            },
-        );
-
-        // The registry entry is this function's own, start to finish — removed
-        // here regardless of how `watch_export` returned, so a failed or
-        // cancelled dump can't leave a dead entry that shadows the next export
-        // of the same database.
-        let result = watch_export(progress, self, name, &dest, estimated_total_bytes);
-        exports().remove(name);
-        result
+            .hidden();
+        run_dump(
+            progress,
+            name,
+            &dest,
+            estimated_total_bytes,
+            &mut command,
+            |stderr| client_error(self, stderr, "the export failed"),
+        )
     }
 
     /// Pipes a `.sql` file into `name`.
@@ -1208,13 +1197,18 @@ pub(crate) fn test_progress() -> Progress {
     ctx.progress(super::activity::Actor::Ui)
 }
 
-/// A dump in flight, tracked so [`cancel_export`] has something to kill.
+/// A dump in flight, tracked so [`cancel_export`] has something to stop.
 struct RunningExport {
-    child: Child,
+    /// The dump's own process, for the engines that dump through one
+    /// (`mariadb-dump`, `pg_dump`): killed at once by [`cancel_export`].
+    /// `None` for SQL Server's `BACKUP`, which runs inside the server: its
+    /// export stops it through the token instead (see
+    /// `mssql::Client::export_database`).
+    child: Option<Child>,
     /// The export's own cancel token. Cancelled by [`cancel_export`] or by
-    /// whoever else holds the export's `Progress`; once the killed process
-    /// exits, it's what lets [`watch_export`] tell "stopped on purpose"
-    /// from "the client crashed" — the exit status alone can't.
+    /// whoever else holds the export's `Progress`; once the stopped dump
+    /// ends, it's what tells "stopped on purpose" from "the client crashed"
+    /// — the exit status alone can't.
     cancel: CancelToken,
 }
 
@@ -1227,20 +1221,88 @@ fn exports() -> MutexGuard<'static, HashMap<String, RunningExport>> {
     export_registry().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Kills a dump still in progress, if `name` has one.
+/// Stops a dump still in progress, if `name` has one: cancels its token,
+/// and kills its process when it has one. Works the same for all three
+/// engines.
 ///
 /// A race with the dump finishing on its own is expected and harmless: if
-/// it has already exited there's nothing left to kill, and this just
+/// it has already exited there's nothing left to stop, and this just
 /// reports that rather than treating it as an error.
 pub fn cancel_export(name: &str) -> bool {
     match exports().get_mut(name) {
         Some(export) => {
             export.cancel.cancel();
-            let _ = export.child.kill();
+            if let Some(child) = export.child.as_mut() {
+                let _ = child.kill();
+            }
             true
         }
         None => false,
     }
+}
+
+/// An export of `name` with no process of its own, listed so
+/// [`cancel_export`] can cancel its token. Unlisted when dropped, on every
+/// path out of the export.
+pub(super) struct ListedExport(String);
+
+impl Drop for ListedExport {
+    fn drop(&mut self) {
+        exports().remove(&self.0);
+    }
+}
+
+/// Lists an export of `name` that runs without a process of its own (SQL
+/// Server's `BACKUP`) under `cancel`.
+pub(super) fn list_export(name: &str, cancel: CancelToken) -> ListedExport {
+    exports().insert(
+        name.to_string(),
+        RunningExport {
+            child: None,
+            cancel,
+        },
+    );
+    ListedExport(name.to_string())
+}
+
+/// Runs a dump client — `command`, whose stdout already goes to `dest` and
+/// whose stderr is piped — listed under `name` so [`cancel_export`] can
+/// kill it, and follows it to the end through [`watch_export`]. Shared by
+/// the MySQL-family and PostgreSQL exports.
+///
+/// Leaves no file behind unless the dump succeeded: a cancelled one is
+/// [`AppError::ExportCancelled`], a failed one the error `failed` builds
+/// from the client's stderr.
+pub(super) fn run_dump(
+    progress: &Progress,
+    name: &str,
+    dest: &Path,
+    estimated_total_bytes: Option<u64>,
+    command: &mut Command,
+    failed: impl FnOnce(&[u8]) -> AppError,
+) -> Result<PathBuf, AppError> {
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = std::fs::remove_file(dest);
+            return Err(AppError::DatabaseQueryFailed(err.to_string()));
+        }
+    };
+    exports().insert(
+        name.to_string(),
+        RunningExport {
+            child: Some(child),
+            cancel: progress.cancel_token().clone(),
+        },
+    );
+
+    // The registry entry is this function's own, start to finish — removed
+    // here regardless of how `watch_export` returned, so a failed or
+    // cancelled dump can't leave a dead entry that shadows the next export
+    // of the same database.
+    let result = watch_export(progress, name, dest, estimated_total_bytes, failed);
+    exports().remove(name);
+    result
 }
 
 /// The schema's current size, in the same bytes [`list_databases`] reports.
@@ -1277,10 +1339,10 @@ fn schema_size_bytes(conn: &Conn, name: &str) -> Result<u64, AppError> {
 /// same way.
 fn watch_export(
     progress: &Progress,
-    conn: &Conn,
     name: &str,
     dest: &Path,
     estimated_total_bytes: Option<u64>,
+    failed: impl FnOnce(&[u8]) -> AppError,
 ) -> Result<PathBuf, AppError> {
     loop {
         std::thread::sleep(EXPORT_POLL_INTERVAL);
@@ -1296,25 +1358,31 @@ fn watch_export(
         );
 
         let mut guard = exports();
-        // Only `export_database` ever removes its own entry, and it does so
-        // after this loop returns — so a missing one here points at a bug
-        // in that bookkeeping, not a race worth handling quietly.
-        let export = guard
+        // Only `run_dump` ever removes its own entry, and it does so after
+        // this loop returns — so a missing one here points at a bug in that
+        // bookkeeping, reported rather than panicked on.
+        let Some((child, cancel)) = guard
             .get_mut(name)
-            .expect("export_database's own registry entry is missing");
-        let status = match export.child.try_wait() {
+            .and_then(|export| Some((export.child.as_mut()?, export.cancel.clone())))
+        else {
+            let _ = std::fs::remove_file(dest);
+            return Err(AppError::DatabaseQueryFailed(format!(
+                "lost track of the export of {name}"
+            )));
+        };
+        let status = match child.try_wait() {
             Ok(Some(status)) => status,
             Ok(None) => {
-                if export.cancel.is_cancelled() {
-                    let _ = export.child.kill();
+                if cancel.is_cancelled() {
+                    let _ = child.kill();
                 }
                 continue;
             }
             Err(e) => return Err(AppError::DatabaseQueryFailed(e.to_string())),
         };
-        let cancelled = export.cancel.is_cancelled();
+        let cancelled = cancel.is_cancelled();
         let mut stderr = Vec::new();
-        if let Some(mut pipe) = export.child.stderr.take() {
+        if let Some(mut pipe) = child.stderr.take() {
             let _ = pipe.read_to_end(&mut stderr);
         }
         drop(guard);
@@ -1328,7 +1396,7 @@ fn watch_export(
         }
         if !status.success() {
             let _ = std::fs::remove_file(dest);
-            return Err(client_error(conn, &stderr, "the export failed"));
+            return Err(failed(&stderr));
         }
         return Ok(dest.to_path_buf());
     }

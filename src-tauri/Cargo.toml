@@ -6,7 +6,7 @@ authors = []
 license = "MIT"
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.88"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -50,4 +50,16 @@ http = "1"
 bytes = "1"
 url = "2"
 odbc-api = { version = "29.1.1", default-features = false, features = ["odbc_version_3_80"] }
+# MCP server (v3.9, TahapMCP-01): pinned to a minor on purpose — rmcp moves
+# fast, so upgrades are deliberate, not `cargo update`. No `macros`: tools are
+# built from Rezure's own registry.
+rmcp = { version = "3.12", default-features = false, features = ["server", "elicitation"] }
+tokio-util = "0.7"
+# rmcp logs through `tracing`; the `log` feature forwards its events to the
+# `log` crate the rest of the app uses, with no `tracing` subscriber.
+tracing = { version = "0.1", features = ["log"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# The client half, only to drive the MCP server from unit tests.
+rmcp = { version = "3.12", default-features = false, features = ["server", "client", "elicitation"] }
