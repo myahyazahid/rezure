@@ -226,6 +226,8 @@ pub fn port_holder(call: &Call<'_>) -> Result<Value, AppError> {
                 // Only a leftover of Rezure's own may be stopped by Rezure
                 // for an AI app (free_port). Anything else is the user's.
                 "rezureMayFreeIt": rezure_may_free,
+                // How the user stops it, when it isn't Rezure's.
+                "advice": ports::advice_for(&holder),
             })
         }
     })

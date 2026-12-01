@@ -843,7 +843,12 @@ pub const ADD_DB_PROFILE: ToolDef = ToolDef {
     title: "Add a database profile",
     description: "Registers an existing MySQL/MariaDB data folder (another tool's, found with \
                   list_db_profiles or inspect_db_dir) as a profile Rezure can run. Nothing in \
-                  the folder is changed or copied. Switch to it with switch_db_profile.",
+                  the folder is changed or copied. Switch to it with switch_db_profile. A \
+                  folder list_db_profiles detected (Laragon's or XAMPP's, in their usual place) \
+                  keeps running on that tool's own server build; any other folder runs on a \
+                  matching build Rezure installed (MariaDB from install_version). Rezure never \
+                  runs a server binary from a path an AI app names: a folder elsewhere that \
+                  needs its own MySQL build is added by the user from Rezure's Databases page.",
     meta: ToolMeta::manage(),
     job: JobKind::Quick,
     input_schema: add_profile_schema,
@@ -873,18 +878,38 @@ fn add_db_profile(call: &Call<'_>) -> Result<Value, AppError> {
             &["mysql", "mariadb"],
         )?),
     };
+    let datadir_path = string_arg(call, "datadir_path")?.to_string();
+    // The build (and its my.ini) only ever comes from a folder Rezure found
+    // itself in Laragon's or XAMPP's usual place — never from a path the AI
+    // app sent, since switching to the profile runs that binary.
+    let detected = db_profiles::detect()
+        .into_iter()
+        .find(|found| same_folder(&found.datadir_path, &datadir_path));
     let request = AddProfile {
         name: string_arg(call, "name")?.to_string(),
-        datadir_path: string_arg(call, "datadir_path")?.to_string(),
         engine,
         version: string_arg(call, "version")?.to_string(),
         port: super::port_arg(call)?,
-        source: ProfileSource::Custom,
-        binary_dir: None,
-        defaults_file: None,
+        source: detected
+            .as_ref()
+            .map_or(ProfileSource::Custom, |found| found.source),
+        binary_dir: detected.as_ref().and_then(|found| found.binary_dir.clone()),
+        defaults_file: detected.and_then(|found| found.defaults_file),
+        datadir_path,
     };
     let profiles = db_profiles::add_profile(call.ctx, request, call.actor.clone())?;
     Ok(json!({ "profiles": to_value(profiles)? }))
+}
+
+/// Whether `a` and `b` name the same folder, however they're spelled.
+fn same_folder(a: &str, b: &str) -> bool {
+    let spell = |path: &str| {
+        path.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    spell(a) == spell(b)
 }
 
 // ------------------------------------------------------------ connections
@@ -1033,3 +1058,25 @@ pub const TOOLS: &[ToolDef] = &[
     ADD_DB_CONNECTION,
     TEST_DB_CONNECTION,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How a detected datadir is matched with the one the AI app sent.
+    #[test]
+    fn a_folder_matches_however_it_is_spelled() {
+        assert!(same_folder(
+            r"C:\laragon\data\mysql-8",
+            "c:/Laragon/data/mysql-8/"
+        ));
+        assert!(!same_folder(
+            r"C:\laragon\data\mysql-8",
+            r"C:\laragon\data\mysql-8.4"
+        ));
+        assert!(!same_folder(
+            r"D:\laragon\data\mysql-8",
+            r"C:\laragon\data\mysql-8"
+        ));
+    }
+}

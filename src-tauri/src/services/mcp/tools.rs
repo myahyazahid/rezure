@@ -176,8 +176,11 @@ pub static REGISTRY: &[ToolDef] = &[
         description: "What one project needs that isn't there: PHP extensions its composer.json \
                       requires that the active PHP lacks, and whether its .env's mail, SQL \
                       Server and PostgreSQL settings point at a Rezure service that's installed \
-                      and running - with the steps to fix each. `project` can be left out when \
-                      your workspace folder is the project's.",
+                      and running - with the steps to fix each. Extensions are checked against \
+                      the active PHP: for a project pinned to another version \
+                      (pinnedPhpVersion in list_projects), check that version's extensions in \
+                      list_php_versions. `project` can be left out when your workspace folder \
+                      is the project's.",
         meta: ToolMeta::read().idempotent(),
         job: JobKind::Quick,
         input_schema: project_argument,
@@ -264,8 +267,14 @@ pub static REGISTRY: &[ToolDef] = &[
     ToolDef {
         name: "localdb_health",
         title: "SQL Server LocalDB health",
-        description: "Whether SQL Server LocalDB can run on this disk (NVMe sector size) and \
-                      whether the fix is in place.",
+        description: "Whether SQL Server LocalDB can run on this disk. Some NVMe drives \
+                      report sectors larger than SQL Server accepts, and sqlservr.exe then dies \
+                      at startup (its error.log says so - read_log sqlserver/error.log). The \
+                      verdict: supported; needsFix (Microsoft's registry fix, applied from \
+                      Rezure with a UAC prompt, then a Windows restart); restartPending; \
+                      fixIneffective (the fix can't reach this disk's driver - SQL Server LocalDB \
+                      2019 may still start: install_version localdb 2019, then \
+                      switch_localdb_release); unknown.",
         meta: ToolMeta::read().idempotent(),
         job: JobKind::Quick,
         input_schema: no_arguments,

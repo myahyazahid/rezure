@@ -461,6 +461,26 @@ fn reclaim_owned(port: u16, first: Option<PortHolder>) -> Result<Option<PortHold
 }
 
 /// The sentence [`free_owned`] answers with.
+/// How the user gets `holder` off its port, for anything that isn't
+/// Rezure's own (which Rezure frees itself): the Windows service to stop,
+/// IIS for Windows itself, or the program to close. `None` for Rezure's.
+pub fn advice_for(holder: &PortHolder) -> Option<String> {
+    Some(match (holder.kind, &holder.service) {
+        (HolderKind::Rezure, _) => return None,
+        (HolderKind::Service, Some(service)) => format!(
+            "Rezure doesn't stop other programs: stop the Windows service \"{}\" ({}) yourself, \
+             or use another port",
+            service.display_name, service.name
+        ),
+        (HolderKind::System, _) => "Windows itself holds it: stop IIS or the World Wide Web \
+                                    Publishing service yourself, or use another port"
+            .to_string(),
+        _ => {
+            "Rezure doesn't stop other programs: close it yourself, or use another port".to_string()
+        }
+    })
+}
+
 fn describe_freed(port: u16, stopped: Option<&PortHolder>, now: Option<&PortHolder>) -> String {
     let stopped_part = stopped.map(|holder| {
         format!(
@@ -474,21 +494,8 @@ fn describe_freed(port: u16, stopped: Option<&PortHolder>, now: Option<&PortHold
             None => format!("port {port} is free"),
         };
     };
-    let advice = match (now.kind, &now.service) {
-        (HolderKind::Service, Some(service)) => format!(
-            "Rezure doesn't stop other programs: stop the Windows service \"{}\" ({}) yourself, \
-             or use another port",
-            service.display_name, service.name
-        ),
-        (HolderKind::System, _) => {
-            "Windows itself holds it: stop IIS or the World Wide Web Publishing service \
-             yourself, or use another port"
-                .to_string()
-        }
-        _ => {
-            "Rezure doesn't stop other programs: close it yourself, or use another port".to_string()
-        }
-    };
+    let advice = advice_for(now)
+        .unwrap_or_else(|| "it's Rezure's own and can be freed with free_port".to_string());
     match stopped_part {
         Some(stopped) => format!("{stopped}, but {} - {advice}", now.description),
         None => format!("{} - {advice}", now.description),
@@ -637,6 +644,40 @@ mod tests {
 
         assert!(message.contains("(W3SVC) yourself"), "{message}");
         assert_eq!(describe_freed(80, None, None), "port 80 is free");
+    }
+
+    /// What `port_holder` tells an AI app: how to stop anything that isn't
+    /// Rezure's own, and nothing for Rezure's (it frees those itself).
+    #[test]
+    fn advice_says_how_to_stop_whatever_isnt_rezures() {
+        let holder = |kind, service| PortHolder {
+            port: 80,
+            pid: 4,
+            name: "System".to_string(),
+            path: None,
+            kind,
+            service,
+            description: "port 80 is held".to_string(),
+        };
+
+        let system = advice_for(&holder(HolderKind::System, None)).unwrap();
+        assert!(system.contains("IIS"), "{system}");
+        let service = advice_for(&holder(
+            HolderKind::Service,
+            Some(WindowsService {
+                name: "W3SVC".to_string(),
+                display_name: "World Wide Web Publishing Service".to_string(),
+                starts_with_windows: true,
+            }),
+        ))
+        .unwrap();
+        assert!(
+            service.contains("\"World Wide Web Publishing Service\" (W3SVC)"),
+            "{service}"
+        );
+        let foreign = advice_for(&holder(HolderKind::Foreign, None)).unwrap();
+        assert!(foreign.contains("close it yourself"), "{foreign}");
+        assert_eq!(advice_for(&holder(HolderKind::Rezure, None)), None);
     }
 
     #[test]
