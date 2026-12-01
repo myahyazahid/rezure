@@ -9,8 +9,13 @@
 //! access levels ([`ToolMeta`]). `server` lists and checks them from that
 //! one table. A tool that may outlast a call is marked with a [`JobKind`]
 //! and runs as a job (`jobs`). The read tools are in [`read`]
-//! (TahapMCP-08); the rest arrive in TahapMCP-10.
+//! (TahapMCP-08); the Manage ones in [`manage`], the destructive ones (with
+//! their approval summaries) in [`destructive`] and the Full-access ones in
+//! [`data_out`] (TahapMCP-10).
 
+use std::future::Future;
+
+use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::access::ToolMeta;
@@ -23,6 +28,9 @@ use crate::services::ctx::Ctx;
 use crate::services::{projects, settings};
 use crate::utils::error::AppError;
 
+pub mod data_out;
+pub mod destructive;
+pub mod manage;
 pub mod read;
 
 /// What a tool's [`ToolDef::run`] is handed.
@@ -314,6 +322,55 @@ pub static REGISTRY: &[ToolDef] = &[
         run: read::read_log,
         summary: None,
     },
+    // Manage (TahapMCP-10).
+    manage::START_SERVICE,
+    manage::STOP_SERVICE,
+    manage::RESTART_SERVICE,
+    manage::FORCE_STOP_SERVICE,
+    manage::START_DEV_SERVER,
+    manage::STOP_DEV_SERVER,
+    manage::STOP_ALL_DEV_SERVERS,
+    manage::INSTALL_DEV_DEPENDENCIES,
+    manage::FREE_PORT,
+    manage::SET_ACTIVE_VERSION,
+    manage::INSTALL_VERSION,
+    manage::SET_PROJECT_PHP_VERSION,
+    manage::SET_PROJECT_NODE_VERSION,
+    manage::SET_PROJECT_FRAMEWORK,
+    manage::CREATE_PROJECT,
+    manage::LINK_PROJECT,
+    manage::UNLINK_PROJECT,
+    manage::SYNC_HOSTS,
+    manage::SHARE_PROJECT,
+    manage::STOP_SHARING,
+    manage::SET_PHP_EXTENSION,
+    manage::INSTALL_PHP_EXTENSION,
+    manage::ENABLE_PHP_PATH,
+    manage::DISABLE_PHP_PATH,
+    manage::CREATE_DATABASE,
+    manage::CREATE_POSTGRES_ROLE,
+    manage::SWITCH_DB_PROFILE,
+    manage::USE_LOCAL_DB_PROFILE,
+    manage::ADD_DB_PROFILE,
+    manage::USE_DB_CONNECTION,
+    manage::ADD_DB_CONNECTION,
+    manage::TEST_DB_CONNECTION,
+    // Destructive: approval at Manage (TahapMCP-09, 10).
+    destructive::DROP_DATABASE,
+    destructive::DELETE_PROJECT,
+    destructive::DROP_POSTGRES_ROLE,
+    destructive::REMOVE_VERSION,
+    destructive::REMOVE_DB_PROFILE,
+    destructive::REMOVE_DB_CONNECTION,
+    destructive::RECREATE_LOCALDB_INSTANCE,
+    destructive::SWITCH_LOCALDB_RELEASE,
+    // Full access only (TahapMCP-10).
+    data_out::EXPORT_DATABASE,
+    data_out::IMPORT_SQL,
+    data_out::SET_DB_CONNECTION_PASSWORD,
+    data_out::SET_POSTGRES_ROLE_PASSWORD,
+    data_out::SUBMIT_TICKET,
+    data_out::UPDATE_SETTINGS,
 ];
 
 /// The tool called `name`.
@@ -322,7 +379,7 @@ pub fn find(name: &str) -> Option<&'static ToolDef> {
 }
 
 /// The schema of a tool that takes nothing.
-fn no_arguments() -> Value {
+pub(super) fn no_arguments() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
 }
 
@@ -338,7 +395,7 @@ fn job_id_argument() -> Value {
     })
 }
 
-const PROJECT_DESCRIPTION: &str = "The project's id, name, domain or folder (see \
+pub(super) const PROJECT_DESCRIPTION: &str = "The project's id, name, domain or folder (see \
      list_projects). Can be left out when your workspace folder is the project's.";
 
 fn project_argument() -> Value {
@@ -407,6 +464,69 @@ fn log_arguments() -> Value {
         },
         "additionalProperties": false,
     })
+}
+
+/// An object schema with `properties`, `required` among them, and nothing
+/// else allowed.
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// Runs an async action function to its end, from a tool's blocking thread
+/// (tools run off the async runtime, on Tokio's blocking pool).
+fn block_on<F: Future>(future: F) -> Result<F::Output, AppError> {
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|err| AppError::Io(format!("no async runtime to run the action on: {err}")))?;
+    Ok(runtime.block_on(future))
+}
+
+/// The argument `name`, one of `allowed` (any case), read as `T` — an enum
+/// like `Runtime`, or the text itself. Anything else lists the choices.
+fn choice<T: DeserializeOwned>(
+    call: &Call<'_>,
+    name: &str,
+    allowed: &[&str],
+) -> Result<T, AppError> {
+    let given = string_arg(call, name)?.to_lowercase();
+    if !allowed.contains(&given.as_str()) {
+        return Err(AppError::InvalidChoice {
+            what: name.to_string(),
+            value: given,
+            available: allowed.iter().map(|choice| choice.to_string()).collect(),
+        });
+    }
+    serde_json::from_value(Value::String(given)).map_err(|err| AppError::InvalidArgument {
+        name: name.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+/// The `port` argument: a whole number from 1 to 65535.
+fn port_arg(call: &Call<'_>) -> Result<u16, AppError> {
+    optional_u64(call, "port")?
+        .filter(|port| (1..=u64::from(u16::MAX)).contains(port))
+        .map(|port| port as u16)
+        .ok_or_else(|| AppError::InvalidArgument {
+            name: "port".to_string(),
+            reason: "required, a port number from 1 to 65535".to_string(),
+        })
+}
+
+/// The true/false argument `name`, if given. Any other type is refused.
+fn optional_bool(call: &Call<'_>, name: &str) -> Result<Option<bool>, AppError> {
+    match call.args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(AppError::InvalidArgument {
+            name: name.to_string(),
+            reason: "must be true or false".to_string(),
+        }),
+    }
 }
 
 /// The string argument `name`, which must be there.

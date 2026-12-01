@@ -359,3 +359,444 @@ fn compact_releases_drops_downloads_and_checksums() {
         json!([{ "version": "8.4.1", "latest": true, "installed": false }])
     );
 }
+
+// ------------------------------------------------------------ TahapMCP-10
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::services::activity::{Domain, Entry};
+use crate::services::mcp::approval::ApprovalSummary;
+use crate::services::{Service, ServiceHandle, ServiceInfo, ServiceStatus};
+
+/// A service that does what it's told, instantly.
+struct FakeService {
+    id: &'static str,
+    category: &'static str,
+    running: AtomicBool,
+}
+
+impl Service for FakeService {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn info(&self) -> ServiceInfo {
+        ServiceInfo {
+            id: self.id.to_string(),
+            name: self.id.to_string(),
+            category: self.category.to_string(),
+            status: if self.running.load(Ordering::SeqCst) {
+                ServiceStatus::Running
+            } else {
+                ServiceStatus::Stopped
+            },
+            version: "1.0".to_string(),
+            port: 1,
+            cpu_percent: None,
+            cpu_history: Vec::new(),
+            workers: None,
+            ports: vec![1],
+            installed: true,
+            install_id: None,
+            web_url: None,
+            endpoint: None,
+        }
+    }
+    fn start(&self) -> Result<ServiceInfo, AppError> {
+        self.running.store(true, Ordering::SeqCst);
+        Ok(self.info())
+    }
+    fn stop(&self) -> Result<ServiceInfo, AppError> {
+        self.running.store(false, Ordering::SeqCst);
+        Ok(self.info())
+    }
+}
+
+fn rig_with_services() -> Rig {
+    let services: Vec<ServiceHandle> = vec![
+        Arc::new(FakeService {
+            id: "nginx",
+            category: "Web",
+            running: AtomicBool::new(false),
+        }),
+        Arc::new(FakeService {
+            id: "mariadb",
+            category: "Database",
+            running: AtomicBool::new(true),
+        }),
+    ];
+    let hosting = Arc::new(FakeHosting::with(Vec::new()));
+    let (ctx, _) = Ctx::for_test(ServiceManager::new(services));
+    Rig {
+        ctx: ctx.with_hosting(hosting.clone()),
+        hosting,
+        jobs: Jobs::new(),
+    }
+}
+
+fn claude() -> Actor {
+    Actor::Mcp {
+        client: "Claude Code".to_string(),
+    }
+}
+
+fn last_entry(ctx: &Ctx) -> Entry {
+    ctx.activity.after(0).pop().expect("an activity entry")
+}
+
+#[test]
+fn every_new_tool_is_in_the_registry() {
+    for tool in manage::TOOLS
+        .iter()
+        .chain(destructive::TOOLS)
+        .chain(data_out::TOOLS)
+    {
+        assert!(find(tool.name).is_some(), "{} isn't registered", tool.name);
+    }
+    // 4 from TahapMCP-04/06, 14 read tools, and the three groups.
+    assert_eq!(
+        REGISTRY.len(),
+        4 + 14 + manage::TOOLS.len() + destructive::TOOLS.len() + data_out::TOOLS.len()
+    );
+}
+
+/// Each tool's level, approval and hints, as the TahapMCP-10 tables say.
+#[test]
+fn levels_and_hints_follow_the_tables() {
+    use Level::{Full, Manage};
+    // (name, min level, approval below, destructive, idempotent, open world)
+    type Row = (&'static str, Level, Option<Level>, bool, bool, bool);
+    let table: &[Row] = &[
+        ("start_service", Manage, None, false, true, false),
+        ("stop_service", Manage, None, false, true, false),
+        ("restart_service", Manage, None, false, true, false),
+        ("force_stop_service", Manage, None, true, false, false),
+        ("start_dev_server", Manage, None, false, true, false),
+        ("stop_dev_server", Manage, None, false, true, false),
+        ("stop_all_dev_servers", Manage, None, false, true, false),
+        (
+            "install_dev_dependencies",
+            Manage,
+            None,
+            false,
+            false,
+            false,
+        ),
+        ("free_port", Manage, None, true, false, false),
+        ("set_active_version", Manage, None, false, true, false),
+        ("install_version", Manage, None, false, false, true),
+        ("set_project_php_version", Manage, None, false, true, false),
+        ("set_project_node_version", Manage, None, false, true, false),
+        ("set_project_framework", Manage, None, false, true, false),
+        ("create_project", Manage, None, false, false, true),
+        ("link_project", Manage, None, false, false, false),
+        ("unlink_project", Manage, None, false, false, false),
+        ("sync_hosts", Manage, None, false, true, false),
+        ("share_project", Manage, None, false, false, true),
+        ("stop_sharing", Manage, None, false, true, false),
+        ("set_php_extension", Manage, None, false, true, false),
+        ("install_php_extension", Manage, None, false, false, true),
+        ("enable_php_path", Manage, None, false, true, false),
+        ("disable_php_path", Manage, None, false, true, false),
+        ("create_database", Manage, None, false, false, false),
+        ("create_postgres_role", Manage, None, false, false, false),
+        ("switch_db_profile", Manage, None, false, false, false),
+        ("use_local_db_profile", Manage, None, false, true, false),
+        ("add_db_profile", Manage, None, false, false, false),
+        ("use_db_connection", Manage, None, false, true, false),
+        ("add_db_connection", Manage, None, false, false, false),
+        ("test_db_connection", Manage, None, false, true, false),
+        ("cancel_job", Manage, None, false, false, false),
+        ("drop_database", Manage, Some(Full), true, false, false),
+        ("delete_project", Manage, Some(Full), true, false, false),
+        ("drop_postgres_role", Manage, Some(Full), true, false, false),
+        ("remove_version", Manage, Some(Full), true, false, false),
+        ("remove_db_profile", Manage, Some(Full), true, false, false),
+        (
+            "remove_db_connection",
+            Manage,
+            Some(Full),
+            true,
+            false,
+            false,
+        ),
+        (
+            "recreate_localdb_instance",
+            Manage,
+            Some(Full),
+            true,
+            false,
+            false,
+        ),
+        (
+            "switch_localdb_release",
+            Manage,
+            Some(Full),
+            true,
+            false,
+            false,
+        ),
+        ("export_database", Full, None, false, false, false),
+        ("import_sql", Full, None, true, false, false),
+        ("set_db_connection_password", Full, None, true, false, false),
+        ("set_postgres_role_password", Full, None, true, false, false),
+        ("submit_ticket", Full, None, false, false, true),
+        ("update_settings", Full, None, false, false, false),
+    ];
+    for &(name, min, approval, destructive, idempotent, open_world) in table {
+        let tool = find(name).unwrap_or_else(|| panic!("no tool {name}"));
+        let hints = tool.meta.annotations;
+        assert_eq!(tool.meta.min_level, min, "{name}: level");
+        assert_eq!(tool.meta.needs_approval_below, approval, "{name}: approval");
+        assert!(!hints.read_only, "{name}: read-only");
+        assert_eq!(hints.destructive, destructive, "{name}: destructive");
+        assert_eq!(hints.idempotent, idempotent, "{name}: idempotent");
+        assert_eq!(hints.open_world, open_world, "{name}: open world");
+    }
+}
+
+/// Every tool that needs approval below some level says what a call
+/// would do; nothing else has a summary.
+#[test]
+fn exactly_the_destructive_tools_have_a_summary() {
+    for tool in REGISTRY {
+        assert_eq!(
+            tool.summary.is_some(),
+            tool.meta.needs_approval_below.is_some(),
+            "{}",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn the_service_tools_act_as_the_ai_app_and_answer_with_the_state_after() {
+    let r = rig_with_services();
+
+    let started = r
+        .call("start_service", json!({ "service": "nginx" }))
+        .unwrap();
+    assert_eq!(started["service"]["status"], "running");
+    let entry = last_entry(&r.ctx);
+    assert_eq!(entry.actor, claude());
+    assert_eq!(entry.domain, Domain::Services);
+    assert_eq!(
+        (entry.action.as_str(), entry.target.as_str()),
+        ("start", "nginx")
+    );
+
+    let restarted = r
+        .call("restart_service", json!({ "service": "nginx" }))
+        .unwrap();
+    assert_eq!(restarted["service"]["status"], "running");
+    assert_eq!(last_entry(&r.ctx).action, "restart");
+
+    let stopped = r
+        .call("stop_service", json!({ "service": "nginx" }))
+        .unwrap();
+    assert_eq!(stopped["service"]["status"], "stopped");
+    assert_eq!(last_entry(&r.ctx).actor, claude());
+
+    let err = r
+        .call("start_service", json!({ "service": "apache" }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("apache") && err.contains("nginx"), "{err}");
+}
+
+#[test]
+fn force_stopping_a_database_warns_of_crash_recovery() {
+    let r = rig_with_services();
+
+    let answer = r
+        .call("force_stop_service", json!({ "service": "mariadb" }))
+        .unwrap();
+
+    assert!(answer["note"].as_str().unwrap().contains("crash recovery"));
+    assert_eq!(last_entry(&r.ctx).action, "force_stop");
+    let web = r
+        .call("force_stop_service", json!({ "service": "nginx" }))
+        .unwrap();
+    assert!(web.get("note").is_none());
+}
+
+/// A port held by something that isn't Rezure's — this very test process —
+/// is reported, never killed (we'd not be here to check otherwise).
+#[cfg(windows)]
+#[test]
+fn free_port_leaves_a_foreign_holder_running() {
+    let r = rig_with_services();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let answer = r.call("free_port", json!({ "port": port })).unwrap();
+
+    assert!(answer["stopped"].is_null(), "{answer}");
+    assert_eq!(answer["holder"]["kind"], "foreign", "{answer}");
+    assert_eq!(last_entry(&r.ctx).actor, claude());
+    drop(listener);
+}
+
+#[test]
+fn update_settings_never_touches_the_access_level_or_usage_sharing() {
+    let r = rig();
+
+    for locked in [
+        json!({ "mcpAccess": "full" }),
+        json!({ "shareUsageData": false }),
+    ] {
+        let err = r
+            .call("update_settings", json!({ "settings": locked }))
+            .unwrap_err();
+        assert!(matches!(err, AppError::SettingLocked { .. }), "{err:?}");
+    }
+    let err = r
+        .call("update_settings", json!({ "settings": { "volume": 11 } }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("volume"), "{err}");
+    assert!(r.call("update_settings", json!({})).is_err());
+
+    let after = r
+        .call(
+            "update_settings",
+            json!({ "settings": { "notifyOnCrash": false } }),
+        )
+        .unwrap();
+    assert_eq!(after["notifyOnCrash"], false);
+    assert_eq!(last_entry(&r.ctx).actor, claude());
+}
+
+#[test]
+fn remove_version_refuses_anything_but_php_and_says_why() {
+    let r = rig();
+    let err = r
+        .call(
+            "remove_version",
+            json!({ "runtime": "node", "version": "22.1.0" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("only PHP versions can be removed"), "{err}");
+    assert!(err.contains("node"), "{err}");
+
+    let summary = find("remove_version").unwrap().summary.unwrap();
+    let args = json!({ "runtime": "postgres", "version": "17" });
+    let err = summary(&Call {
+        ctx: &r.ctx,
+        actor: claude(),
+        args: args.as_object().unwrap(),
+        session: "s-1",
+        jobs: &r.jobs,
+        roots: &[],
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("only PHP"), "{err}");
+}
+
+fn summarize(r: &Rig, name: &str, args: Value) -> Result<ApprovalSummary, AppError> {
+    let summary = find(name).unwrap().summary.unwrap();
+    summary(&Call {
+        ctx: &r.ctx,
+        actor: claude(),
+        args: args.as_object().unwrap(),
+        session: "s-1",
+        jobs: &r.jobs,
+        roots: &[],
+    })
+}
+
+/// The approval for deleting a project counts what's really in its folder.
+#[test]
+fn delete_project_asks_with_the_folders_real_size() {
+    let dir = std::env::temp_dir().join(format!("rezure-mcp-delete-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("index.php"), vec![b'x'; 2048]).unwrap();
+    std::fs::write(dir.join(".git").join("HEAD"), b"ref").unwrap();
+    let path = dir.display().to_string();
+    let mut linked = project("elsewhere", r"D:\work\elsewhere");
+    linked.kind = ProjectKind::Linked;
+    let hosting = Arc::new(FakeHosting::with(vec![project("shop", &path), linked]));
+    let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+    let r = Rig {
+        ctx: ctx.with_hosting(hosting.clone()),
+        hosting,
+        jobs: Jobs::new(),
+    };
+
+    let summary = summarize(&r, "delete_project", json!({ "project": "shop" })).unwrap();
+
+    assert_eq!(summary.action, format!("Delete project shop ({path})"));
+    let impact = summary.impact.unwrap();
+    assert!(
+        impact.starts_with("2.0 KB in 2 files, including its Git history (.git)"),
+        "{impact}"
+    );
+    // A linked project isn't deleted at all: nothing to ask.
+    let err = summarize(&r, "delete_project", json!({ "project": "elsewhere" }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unlink_project"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_connection_from_the_ai_never_carries_a_password() {
+    let r = rig();
+    let args = json!({
+        "name": "staging",
+        "kind": "mysql",
+        "host": "10.0.0.5",
+        "port": 3306,
+        "user": "app",
+        "password": "hunter2",
+        "sshPassword": "hunter2",
+    });
+    let request = manage::connection_request(&Call {
+        ctx: &r.ctx,
+        actor: claude(),
+        args: args.as_object().unwrap(),
+        session: "s-1",
+        jobs: &r.jobs,
+        roots: &[],
+    })
+    .unwrap();
+
+    assert_eq!(request.password, None);
+    assert_eq!(request.ssh_password, None);
+    assert!(request.ssh.is_none());
+    assert_eq!(request.save_password, Some(false));
+    assert!(!(manage::ADD_DB_CONNECTION.input_schema)()["properties"]
+        .as_object()
+        .unwrap()
+        .contains_key("password"));
+}
+
+#[test]
+fn a_ticket_from_the_ai_takes_no_attachments() {
+    let schema = (data_out::SUBMIT_TICKET.input_schema)();
+    assert!(schema["properties"].get("attachment_paths").is_none());
+    assert!(schema["properties"].get("attachmentPaths").is_none());
+    assert_eq!(schema["additionalProperties"], false);
+}
+
+#[test]
+fn version_tools_take_only_runtimes_they_know() {
+    let r = rig();
+    let err = r
+        .call(
+            "install_version",
+            json!({ "runtime": "ruby", "version": "3" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ruby") && err.contains("mariadb"), "{err}");
+    // MariaDB versions follow the database profile, not set_active_version.
+    let err = r
+        .call(
+            "set_active_version",
+            json!({ "runtime": "mariadb", "version": "11.4" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("composer"), "{err}");
+}

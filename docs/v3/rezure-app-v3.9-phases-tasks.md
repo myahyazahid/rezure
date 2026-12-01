@@ -1142,14 +1142,14 @@ dari TahapMCP-07. `Actor::Mcp` memakai mode `try` untuk lifecycle service (`life
 | `submit_ticket` | `openWorldHint: true` | `support::submit` (aksi sejak TahapMCP-02). Tool **tidak** menerima `attachment_paths`: lampiran adalah path file bebas, jadi jalur keluar data dari disk user |
 | `update_settings` | `destructiveHint: false` | `settings::update`, kecuali `mcp_access` dan pengaturan telemetry (`protected_from`, TahapMCP-03) |
 
-- [ ] Implementasi semua tool di atas dengan metadata `min_level` / `needs_approval_below` dari
+- [x] Implementasi semua tool di atas dengan metadata `min_level` / `needs_approval_below` dari
       TahapMCP-03.
-- [ ] Fungsi `summary` untuk setiap tool destruktif (kontrak dari TahapMCP-09), dihitung dari
+- [x] Fungsi `summary` untuk setiap tool destruktif (kontrak dari TahapMCP-09), dihitung dari
       kondisi nyata lewat fungsi baca.
-- [ ] Tool yang ternyata belum punya fungsi aksi di `services/` (terlewat di v3.8 dan TahapMCP-02)
+- [x] Tool yang ternyata belum punya fungsi aksi di `services/` (terlewat di v3.8 dan TahapMCP-02)
       tidak boleh ditulis dulu. Fungsi aksinya dibuat dengan aturan v3.8, baru tool-nya. Tool tidak
       boleh berisi logika aksi.
-- [ ] Unit test: setiap tool memanggil fungsi aksinya dengan `Actor::Mcp` (lewat
+- [x] Unit test: setiap tool memanggil fungsi aksinya dengan `Actor::Mcp` (lewat
       `Ctx::for_test`), annotations dan `min_level` sesuai tabel, `free_port` tidak mematikan
       pemegang `Foreign`, `remove_version` menolak runtime selain PHP dengan pesan yang jelas,
       `update_settings` tidak bisa mengubah `mcp_access`, dan ringkasan persetujuan berisi angka
@@ -1157,6 +1157,98 @@ dari TahapMCP-07. `Actor::Mcp` memakai mode `try` untuk lifecycle service (`life
 
 **Selesai bila:** test lolos, dan di app `restart_service` dari Claude Code di level Manage
 membuat UI Rezure ikut ter-update dan tercatat di riwayat.
+
+### Hasil TahapMCP-10 (2026-12-01)
+
+`cargo test --lib`: 1.001 lolos (15 test baru). `cargo clippy --all-targets -D warnings` dan
+`cargo fmt --all` bersih. **Tes manual di app belum dijalankan**: `restart_service` dari Claude
+Code di Manage (UI ikut ter-update, tercatat di riwayat), dan dialog persetujuan TahapMCP-09 dengan
+tool destruktif sungguhan (misalnya `drop_database` di Manage).
+
+**Struktur:** 46 tool baru, dalam tiga modul. `tools/manage.rs` berisi 32 tool kelola,
+`tools/destructive.rs` berisi 8 tool destruktif beserta fungsi `summary`-nya, dan
+`tools/data_out.rs` berisi 6 tool Level 3. Setiap tool adalah `pub const ToolDef`, dan `REGISTRY`
+mendaftarnya satu per satu (tetap `static` slice, jadi test yang mengambil tool job per indeks tidak
+berubah). Setiap modul juga punya `TOOLS` untuk test. Helper baru di `tools.rs`: `object` (schema),
+`block_on` (menjalankan aksi async dari thread blocking tool), `choice` (enum dari daftar yang
+diizinkan, dengan pilihan di pesan error), `port_arg`, dan `optional_bool`. Bersama tool dari
+TahapMCP-04/06/08, totalnya sekarang 64 tool.
+
+**Level dan hint:** semua tool di tabel diuji satu per satu (`min_level`, `needs_approval_below`,
+`destructiveHint`, `idempotentHint`, `openWorldHint`). Hanya 8 tool destruktif yang punya `summary`,
+dan semuanya punya (diuji). `JobKind`: install versi dan export bisa dibatalkan (`Cancellable`). Aksi
+yang bisa lama memakai `Long`, misalnya start/stop/restart service (database menunggu siap),
+switch versi/profil, `create_project`, install dependensi, `sync_hosts` (menunggu UAC), share,
+LocalDB, import, dan tiket. Aksi config murni memakai `Quick`.
+
+**Ringkasan persetujuan (dari kondisi nyata):**
+
+| Tool | Dibaca dari | Isi |
+|---|---|---|
+| `drop_database` | `database::list_databases` | Ukuran, jumlah tabel, project pemiliknya. Nama tidak dikenal → error dengan daftar database, tanpa bertanya |
+| `delete_project` | `projects::footprint` (**baru**) | Path, ukuran, jumlah file, ada `.git` atau tidak, dan "dipindah ke Recycle Bin". Project link → error yang mengarahkan ke `unlink_project`, tanpa bertanya |
+| `drop_postgres_role` | `postgres_roles::list` | Database yang dimilikinya (PostgreSQL akan menolak), atau bahwa login dengan role itu berhenti bekerja |
+| `remove_version` | `Runtime::Php.resolve_installed`, `projects::list`, `php::active_id` | Versi lengkap, apakah versi aktif, project yang di-pin ke versi itu |
+| `remove_db_profile` | `db_profiles::{resolve, active}` | Engine, versi, datadir yang **tetap ada**, apakah profil aktif |
+| `remove_db_connection` | `connections::resolve` | user@host:port, password tersimpan ikut dilupakan, server tidak berubah |
+| `recreate_localdb_instance`, `switch_localdb_release` | `database::localdb_databases` (**baru**) | Database yang akan di-detach beserta ukurannya. Kalau LocalDB mati, ringkasan tetap dibuat dan menyebut bahwa daftarnya tidak bisa dibaca |
+
+**Fungsi baru di `services/`** (aturan "tool tidak boleh berisi logika aksi/baca sendiri"):
+- `projects::footprint(ctx, query) -> Footprint` (`services/projects/footprint.rs`): fungsi baca
+  ukuran folder. Link/junction tidak diikuti, dan berhenti di 200.000 entri (hasilnya "at least …",
+  supaya `node_modules` besar tidak membuat persetujuan lambat). Juga `projects::human_bytes`.
+- `database::localdb_databases()`: daftar database di instance LocalDB milik Rezure lewat koneksi
+  `managed`, apa pun target halaman Databases saat itu.
+- `database::import_sql` sekarang mengecek ekstensi file (`check_import_file`) terhadap
+  `ServerInfo::import_extensions` (`.sql`, atau `.bak` untuk LocalDB), sebelum mengecek file ada.
+  Sebelumnya hanya dialog file di UI yang membatasinya. Perilaku UI tidak berubah.
+
+**Keputusan:**
+- **Path dari AI:** selain `import_sql` dan `inspect_db_dir` (aturan target nomor 6), `link_project`
+  (`path`) dan `add_db_profile` (`datadir_path`) memang menerima path, karena itu isi aksinya. Keduanya
+  divalidasi fungsi aksinya sendiri (`projects::link`, `db_profiles::add_profile` dengan
+  `NotADatadir`), tidak di tool.
+- **LocalDB tidak bisa di-install dari AI:** `install_version` dengan `runtime: localdb` memanggil
+  `installs::install_binary` dengan `accept_license = false`, sehingga installer Microsoft menolak
+  dengan `LicenseNotAccepted`. Lisensi hanya boleh diterima user di Rezure. Deskripsi tool
+  menyebutkannya. Versi LocalDB dicocokkan dengan id, tahun rilis, atau versi dari
+  `msi::localdb_releases`.
+- **Tanpa password di Level 2:** `add_db_connection` dan `test_db_connection` membangun
+  `ConnectionRequest` hanya dari field yang diizinkan, dengan `password`, `ssh`, dan `sshPassword`
+  selalu kosong (diuji, termasuk saat AI mengirimnya). `create_postgres_role` juga tanpa password.
+  Password hanya lewat `set_db_connection_password` dan `set_postgres_role_password` (Level 3), dan
+  argumennya disensor di riwayat oleh `redact`. Akibatnya `test_db_connection` hanya membuktikan host
+  dan port menjawab, atau login yang tidak butuh password. Ini tertulis di deskripsinya.
+- **`set_active_version`** hanya untuk PHP/Node/PostgreSQL/Composer (enum `Runtime`). MariaDB
+  mengikuti profil database (`switch_db_profile`).
+- **`remove_version`** menolak runtime selain PHP dengan "only PHP versions can be removed - Rezure
+  has no way to remove a node version, not even from its own window", baik di tool maupun di
+  ringkasannya.
+- **`create_database`** tanpa `collation` memakai collation pertama yang ditawarkan server
+  (`database::list_collations`, urutannya sama dengan dialog di UI).
+- **`update_settings`** menerima objek `settings` (key camelCase). `mcpAccess` dan `shareUsageData`
+  ditolak oleh `settings::update` (`SettingLocked`). Key yang tidak dikenal ditolak dengan namanya,
+  bukan diabaikan diam-diam.
+- **`submit_ticket`** tidak punya parameter lampiran (diuji dari schema). Device id dari
+  `config::device::load()`, dan versi app dari `CARGO_PKG_VERSION`.
+- **`delete_project`** dan tool destruktif lain mewajibkan `project` disebut. `project` tidak diambil
+  dari roots, supaya "project yang sedang dibuka" tidak terhapus tanpa disebut namanya.
+- **`force_stop_service`** untuk service dengan kategori `Database` menambahkan catatan bahwa datadir
+  akan menjalani crash recovery saat start berikutnya.
+
+**Test:** semua tool baru terdaftar; tabel level/hint lengkap; hanya tool destruktif yang punya
+`summary`. Tool service start/restart/stop/force_stop memakai `Service` palsu, dan dicek bahwa aktor
+di aktivitas adalah `Actor::Mcp`, hasilnya status setelah aksi, service tidak dikenal mendapat
+daftar pilihan, dan ada catatan crash recovery untuk database. `free_port` diuji dengan port yang
+dipegang proses test itu sendiri: dilaporkan sebagai `foreign` dan tidak dimatikan.
+`update_settings` menolak `mcpAccess`, `shareUsageData`, dan key tidak dikenal, lalu menerima
+`notifyOnCrash` sebagai `Actor::Mcp`. `remove_version` menolak selain PHP. Ringkasan
+`delete_project` berisi ukuran nyata folder sementara ("2.0 KB in 2 files, including its Git
+history"), dan project link ditolak. Koneksi dari AI tidak pernah membawa password.
+`submit_ticket` tanpa lampiran. Runtime tidak dikenal ditolak. Ada juga test `footprint`,
+`human_bytes`, dan `check_import_file`. **Belum diuji otomatis:** tool yang menyentuh mesin
+sungguhan (install, database, PostgreSQL, LocalDB, hosts/UAC, share, PATH, config project di disk).
+Jalurnya sama dengan command UI (fungsi aksi yang sama), dan dicek manual di TahapMCP-13.
 
 ## TahapMCP-11 — Prompts (slash command)
 
@@ -1409,7 +1501,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-07 | Selesai | `changes` per sesi (kursor `seq`, maks 20 + hitungan), `status::summary` untuk `rezure://status` (dan nanti `get_status`), langganan lama + `subscriptions/listen` dengan jendela 750 ms, `interrupted_by_user` juga saat disusul aksi user (`OpsLock::waits_on`), `ServiceBusy` dalam kata-kata untuk AI |
 | TahapMCP-08 | Selesai (tes manual di app belum) | 14 tool baca di `tools/read.rs` (plus `get_job`/`list_jobs`/`storage_paths`), `services::mcp::roots` (`pick`, hanya client `initialize` dengan capability roots, 3 detik), `read_log` dengan `level` minimum dan batas 300, argumen bertipe salah ditolak |
 | TahapMCP-09 | Selesai (tes manual di app belum, menunggu tool destruktif di TahapMCP-10) | `approval` 3 jalur (MRTR dengan handle sekali pakai, `elicitation/create`, dialog Rezure + `ask_attention`), form kotak centang `approve`, 2 menit, `ToolDef::summary`, `pending_mcp_approvals`/`respond_mcp_approval`, `McpApprovalDialog.vue` |
-| TahapMCP-10 | Belum | |
+| TahapMCP-10 | Selesai (tes manual di app belum) | 46 tool di `manage.rs`/`destructive.rs`/`data_out.rs`, ringkasan persetujuan dari kondisi nyata, `projects::footprint`, `database::localdb_databases`, cek ekstensi di `import_sql`, LocalDB tidak bisa di-install dari AI (lisensi), tanpa password di Level 2 |
 | TahapMCP-11 | Belum | |
 | TahapMCP-12 | Belum | |
 | TahapMCP-13 | Belum | |

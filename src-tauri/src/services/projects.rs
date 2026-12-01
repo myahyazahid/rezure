@@ -13,9 +13,11 @@
 //! `docs/v3/rezure-app-v3.8-phases-tasks.md`.
 
 mod actions;
+mod footprint;
 mod hosting;
 
 pub use actions::*;
+pub use footprint::{footprint, human_bytes, Footprint};
 #[cfg(test)]
 pub use hosting::FakeHosting;
 pub use hosting::{Hosting, Nginx};

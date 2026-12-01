@@ -825,6 +825,18 @@ pub fn list_databases() -> Result<Vec<DatabaseInfo>, AppError> {
     active_client()?.list_databases()
 }
 
+/// The databases on Rezure's own SQL Server LocalDB instance, whatever the
+/// Databases page points at — what recreating or moving the instance would
+/// detach. Reads only; needs LocalDB running.
+pub fn localdb_databases() -> Result<Vec<DatabaseInfo>, AppError> {
+    let connection = connections::list()
+        .into_iter()
+        .map(|status| status.connection)
+        .find(|connection| connection.kind == ServerKind::Sqlserver && connection.managed)
+        .ok_or_else(|| AppError::BinaryNotInstalled("SQL Server LocalDB".to_string()))?;
+    mssql::Client::for_connection(connection)?.list_databases()
+}
+
 /// The collations offered in the "New database" dialog, newest-friendly
 /// first. Read from the server rather than hard-coded, so switching the
 /// bundled MariaDB version — or pointing at somebody else's server — can't
@@ -879,10 +891,33 @@ pub fn export_database(progress: &Progress, name: &str) -> Result<PathBuf, AppEr
 /// confirmation the UI asks for is a second gate, not this one.
 pub fn import_sql(name: &str, file: &Path) -> Result<(), AppError> {
     validate_identifier(name, "database")?;
+    check_import_file(file, &server_info().import_extensions)?;
+    active_client()?.import(name, file)
+}
+
+/// Whether `file` is a file that exists, of a kind the server takes
+/// (`allowed`: `sql`, or `bak` for SQL Server). The UI's file dialog only
+/// offers those; a path typed elsewhere (an AI app's `import_sql`) is held
+/// to the same.
+fn check_import_file(file: &Path, allowed: &[String]) -> Result<(), AppError> {
+    let extension = file
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_lowercase);
+    if !extension.is_some_and(|ext| allowed.contains(&ext)) {
+        return Err(AppError::InvalidArgument {
+            name: "file".to_string(),
+            reason: format!(
+                "{} isn't a .{} file - only those can be imported here",
+                file.display(),
+                allowed.join(" or .")
+            ),
+        });
+    }
     if !file.is_file() {
         return Err(AppError::Io(format!("no such file: {}", file.display())));
     }
-    active_client()?.import(name, file)
+    Ok(())
 }
 
 // ------------------------------------------------------------------ actions
@@ -1474,6 +1509,27 @@ pub fn open_dumps_dir() -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_of_a_kind_the_server_takes_can_be_imported() {
+        let dir = std::env::temp_dir().join(format!("rezure-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("shop.SQL");
+        std::fs::write(&dump, "select 1;").unwrap();
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, "hi").unwrap();
+        let sql = vec!["sql".to_string()];
+
+        assert!(check_import_file(&dump, &sql).is_ok());
+        let err = check_import_file(&other, &sql).unwrap_err().to_string();
+        assert!(err.contains("isn't a .sql file"), "{err}");
+        assert!(check_import_file(&dir.join("missing.sql"), &sql).is_err());
+        assert!(check_import_file(&dir, &sql).is_err());
+        let bak = vec!["bak".to_string()];
+        assert!(check_import_file(&dump, &bak).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A successful action is recorded as done, and an export reports
     /// through a `Progress` of its own carrying who asked.

@@ -214,12 +214,7 @@ pub fn localdb_health(_call: &Call<'_>) -> Result<Value, AppError> {
 }
 
 pub fn port_holder(call: &Call<'_>) -> Result<Value, AppError> {
-    let port = optional_u64(call, "port")?
-        .filter(|port| (1..=u64::from(u16::MAX)).contains(port))
-        .ok_or_else(|| AppError::InvalidArgument {
-            name: "port".to_string(),
-            reason: "required, a port number from 1 to 65535".to_string(),
-        })? as u16;
+    let port = super::port_arg(call)?;
     Ok(match ports::holder(port) {
         None => json!({ "port": port, "free": true }),
         Some(holder) => {
