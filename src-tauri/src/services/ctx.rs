@@ -53,6 +53,12 @@ pub trait EventSink: Send + Sync {
     /// Queues a telemetry event. Best-effort: a failure is the sink's to
     /// log, since recording an action must never fail the action.
     fn record_telemetry(&self, event_type: &str, event_name: Option<&str>, payload: Payload);
+
+    /// Asks for the user's attention: Rezure's window brought forward (out
+    /// of the tray if need be) and a Windows notification saying why — for
+    /// an MCP approval only Rezure's dialog can ask. Best-effort; nothing
+    /// by default (a test's sink).
+    fn ask_attention(&self, _title: &str, _body: &str) {}
 }
 
 /// The running app's sink: Tauri's events, and the telemetry queue in
@@ -68,6 +74,26 @@ impl EventSink for AppSink {
 
     fn record_telemetry(&self, event_type: &str, event_name: Option<&str>, payload: Payload) {
         telemetry::record(&self.0, event_type, event_name, payload.build());
+    }
+
+    fn ask_attention(&self, title: &str, body: &str) {
+        use tauri::Manager;
+        use tauri_plugin_notification::NotificationExt;
+        if let Some(window) = self.0.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        if let Err(err) = self
+            .0
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+        {
+            log::warn!("could not show a notification: {err}");
+        }
     }
 }
 
@@ -188,6 +214,12 @@ impl Ctx {
             Ok(value) => self.events.emit(event, value),
             Err(err) => log::warn!("could not serialize the {event} event: {err}"),
         }
+    }
+
+    /// Brings Rezure's window forward with a notification — see
+    /// [`EventSink::ask_attention`].
+    pub fn ask_attention(&self, title: &str, body: &str) {
+        self.events.ask_attention(title, body);
     }
 
     /// A new long operation by `actor`, reporting through this context's

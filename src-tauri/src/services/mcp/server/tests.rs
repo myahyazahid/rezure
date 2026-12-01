@@ -5,17 +5,30 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[allow(deprecated)]
+use rmcp::model::ListRootsResult;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, NumberOrString, ProtocolVersion,
     ReadResourceRequestParams, RequestMetaObject, ResourceContents,
+    ResourceUpdatedNotificationParam, RootsCapabilities, ServerNotification,
+    SubscribeRequestParams,
 };
+use rmcp::model::{
+    ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationCapability,
+    FormElicitationCapability, InputResponses,
+};
+use rmcp::service::RequestContext as ClientRequestContext;
 use rmcp::service::{NotificationContext, RunningService};
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde_json::{json, Value};
 
 use super::*;
 use crate::db::mcp_calls;
+use crate::services::activity::{Change, Domain};
+use crate::services::ctx::RecordingSink;
 use crate::services::mcp::access::ToolMeta;
+use crate::services::mcp::approval::{self as approvals, ApprovalSummary};
+use crate::services::ops_lock::actor_label;
 use crate::services::{mcp, ServiceManager};
 
 fn echo(call: &tools::Call<'_>) -> Result<Value, AppError> {
@@ -35,11 +48,32 @@ fn leaks(_call: &tools::Call<'_>) -> Result<Value, AppError> {
     }))
 }
 
+/// Records a change as the calling app, as an action function would.
+fn records(call: &tools::Call<'_>) -> Result<Value, AppError> {
+    call.ctx.record_activity(Change::new(
+        call.actor.clone(),
+        Domain::Services,
+        "restart",
+        "nginx",
+    ));
+    Ok(json!({ "restarted": "nginx" }))
+}
+
+/// Finds MySQL in the middle of the user's Stop.
+fn busy(_call: &tools::Call<'_>) -> Result<Value, AppError> {
+    Err(AppError::ServiceBusy {
+        resource: "MySQL".to_string(),
+        operation: "stop".to_string(),
+        by: actor_label(&Actor::Ui),
+        since: 3,
+    })
+}
+
 fn schema() -> Value {
     json!({ "type": "object" })
 }
 
-/// One tool of each kind, plus two that misbehave.
+/// One tool of each kind, plus some that misbehave or record.
 static TEST_TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "test_read",
@@ -49,6 +83,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: schema,
         run: echo,
+        summary: None,
     },
     ToolDef {
         name: "test_manage",
@@ -58,6 +93,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: schema,
         run: echo,
+        summary: None,
     },
     ToolDef {
         name: "test_destructive",
@@ -67,6 +103,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: schema,
         run: echo,
+        summary: None,
     },
     ToolDef {
         name: "test_fails",
@@ -76,6 +113,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: schema,
         run: fails,
+        summary: None,
     },
     ToolDef {
         name: "test_leaks",
@@ -85,6 +123,27 @@ static TEST_TOOLS: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: schema,
         run: leaks,
+        summary: None,
+    },
+    ToolDef {
+        name: "test_records",
+        title: "records",
+        description: "records a change",
+        meta: ToolMeta::read(),
+        job: JobKind::Quick,
+        input_schema: schema,
+        run: records,
+        summary: None,
+    },
+    ToolDef {
+        name: "test_busy",
+        title: "busy",
+        description: "finds MySQL busy",
+        meta: ToolMeta::read(),
+        job: JobKind::Quick,
+        input_schema: schema,
+        run: busy,
+        summary: None,
     },
 ];
 
@@ -95,6 +154,29 @@ struct Client {
     version: ProtocolVersion,
     list_changes: Arc<AtomicUsize>,
     progress_seen: Arc<AtomicUsize>,
+    resource_updates: Arc<AtomicUsize>,
+    /// The workspace folders it says it has (as `file://` URIs); none means
+    /// it doesn't offer roots at all.
+    roots: &'static [&'static str],
+    /// How it answers an approval form, if it can show one.
+    elicit: Elicit,
+    elicitations: Arc<AtomicUsize>,
+    last_question: Arc<Mutex<Option<String>>>,
+}
+
+/// How a test client answers an approval form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Elicit {
+    /// It can't show one (no elicitation capability).
+    Unsupported,
+    /// The user ticks Allow and accepts.
+    Approve,
+    /// The user declines.
+    Decline,
+    /// The user accepts without ticking Allow.
+    Unticked,
+    /// Says it can, then fails to.
+    Fails,
 }
 
 impl ClientHandler for Client {
@@ -102,7 +184,49 @@ impl ClientHandler for Client {
         let mut info = ClientConfig::default();
         info.client_info = Implementation::new(self.name, "1.0");
         info.protocol_version = self.version.clone();
+        if !self.roots.is_empty() {
+            info.capabilities.roots = Some(RootsCapabilities::default());
+        }
+        if self.elicit != Elicit::Unsupported {
+            let mut elicitation = ElicitationCapability::default();
+            elicitation.form = Some(FormElicitationCapability::default());
+            info.capabilities.elicitation = Some(elicitation);
+        }
         info
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: ClientRequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        self.elicitations.fetch_add(1, Ordering::SeqCst);
+        if let ElicitRequestParams::FormElicitationParams { message, .. } = &request {
+            *lock(&self.last_question) = Some(message.clone());
+        }
+        match self.elicit {
+            Elicit::Approve => Ok(ElicitResult::new(ElicitationAction::Accept)
+                .with_content(json!({ "approve": true }))),
+            Elicit::Unticked => Ok(ElicitResult::new(ElicitationAction::Accept)
+                .with_content(json!({ "approve": false }))),
+            Elicit::Decline => Ok(ElicitResult::new(ElicitationAction::Decline)),
+            Elicit::Fails | Elicit::Unsupported => {
+                Err(ErrorData::internal_error("no form here", None))
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    async fn list_roots(
+        &self,
+        _context: ClientRequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, ErrorData> {
+        Ok(ListRootsResult::new(
+            self.roots
+                .iter()
+                .map(|uri| rmcp::model::Root::new(*uri))
+                .collect(),
+        ))
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
@@ -116,6 +240,15 @@ impl ClientHandler for Client {
     ) {
         self.progress_seen.fetch_add(1, Ordering::SeqCst);
     }
+
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        assert_eq!(params.uri, STATUS_URI);
+        self.resource_updates.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 struct Rig {
@@ -123,6 +256,9 @@ struct Rig {
     client: RunningService<RoleClient, Client>,
     list_changes: Arc<AtomicUsize>,
     progress_seen: Arc<AtomicUsize>,
+    resource_updates: Arc<AtomicUsize>,
+    elicitations: Arc<AtomicUsize>,
+    last_question: Arc<Mutex<Option<String>>>,
     jobs: Jobs,
     server: tokio::task::JoinHandle<()>,
 }
@@ -152,8 +288,68 @@ async fn rig_on(
     if level != Level::Off {
         mcp::set_access(&ctx, level, Actor::Ui).unwrap();
     }
+    connect(ctx, Jobs::new(), tools, "Claude Code", mode, version).await
+}
+
+/// A session of `name` with `tools`, on a server sharing `ctx` and `jobs`:
+/// a second one is another AI app on the same Rezure.
+async fn connect(
+    ctx: Ctx,
+    jobs: Jobs,
+    tools: &'static [ToolDef],
+    name: &'static str,
+    mode: ClientLifecycleMode,
+    version: ProtocolVersion,
+) -> Rig {
+    connect_with_roots(ctx, jobs, tools, name, mode, version, &[]).await
+}
+
+/// [`connect`], for a client with workspace folders.
+async fn connect_with_roots(
+    ctx: Ctx,
+    jobs: Jobs,
+    tools: &'static [ToolDef],
+    name: &'static str,
+    mode: ClientLifecycleMode,
+    version: ProtocolVersion,
+    roots: &'static [&'static str],
+) -> Rig {
+    connect_as(
+        ctx,
+        jobs,
+        tools,
+        Setup {
+            name,
+            mode,
+            version,
+            roots,
+            elicit: Elicit::Unsupported,
+            approval_wait: Duration::from_millis(300),
+        },
+    )
+    .await
+}
+
+/// Who connects, and how the server treats it.
+struct Setup {
+    name: &'static str,
+    mode: ClientLifecycleMode,
+    version: ProtocolVersion,
+    roots: &'static [&'static str],
+    elicit: Elicit,
+    approval_wait: Duration,
+}
+
+async fn connect_as(ctx: Ctx, jobs: Jobs, tools: &'static [ToolDef], setup: Setup) -> Rig {
+    let Setup {
+        name,
+        mode,
+        version,
+        roots,
+        elicit,
+        approval_wait,
+    } = setup;
     let (server_side, client_side) = tokio::io::duplex(64 * 1024);
-    let jobs = Jobs::new();
     let mut server = RezureServer::with_tools(ctx.clone(), jobs.clone(), tools);
     // Short waits, so a test sees a call outlast its wait in well under a
     // second.
@@ -161,14 +357,24 @@ async fn rig_on(
         plain: Duration::from_millis(300),
         with_progress: Duration::from_millis(1500),
     };
+    server.status_window = Duration::from_millis(50);
+    server.approval_wait = approval_wait;
     let server = tokio::spawn(serve_with(server, server_side, CancellationToken::new()));
     let list_changes = Arc::new(AtomicUsize::new(0));
     let progress_seen = Arc::new(AtomicUsize::new(0));
+    let resource_updates = Arc::new(AtomicUsize::new(0));
+    let elicitations = Arc::new(AtomicUsize::new(0));
+    let last_question = Arc::new(Mutex::new(None));
     let client = Client {
-        name: "Claude Code",
+        name,
         version,
         list_changes: list_changes.clone(),
         progress_seen: progress_seen.clone(),
+        resource_updates: resource_updates.clone(),
+        roots,
+        elicit,
+        elicitations: elicitations.clone(),
+        last_question: last_question.clone(),
     }
     .serve_with_lifecycle(client_side, mode)
     .await
@@ -178,6 +384,9 @@ async fn rig_on(
         client,
         list_changes,
         progress_seen,
+        resource_updates,
+        elicitations,
+        last_question,
         jobs,
         server,
     }
@@ -253,18 +462,26 @@ async fn the_tool_list_follows_the_level() {
     let r = rig(Level::ReadOnly).await;
     assert_eq!(
         r.tool_names().await,
-        ["test_fails", "test_leaks", "test_read"]
+        [
+            "test_busy",
+            "test_fails",
+            "test_leaks",
+            "test_read",
+            "test_records"
+        ]
     );
 
     mcp::set_access(&r.ctx, Level::Manage, Actor::Ui).unwrap();
     assert_eq!(
         r.tool_names().await,
         [
+            "test_busy",
             "test_destructive",
             "test_fails",
             "test_leaks",
             "test_manage",
-            "test_read"
+            "test_read",
+            "test_records"
         ]
     );
 }
@@ -298,7 +515,9 @@ async fn a_destructive_tool_at_manage_is_never_let_through_without_approval() {
         "{}",
         text_of(&result)
     );
-    assert_eq!(r.history()[0].approval, "denied");
+    // No form in this client, and no one at Rezure's dialog.
+    assert_eq!(r.history()[0].approval, "timed_out");
+    assert!(r.ctx.mcp.approvals.pending().is_empty());
 }
 
 #[tokio::test]
@@ -412,10 +631,18 @@ async fn the_resources_are_listed_and_unknown_ones_refused() {
     let ResourceContents::TextResourceContents { text, .. } = &status.contents[0] else {
         panic!("status is text");
     };
-    assert_eq!(
-        serde_json::from_str::<Value>(text).unwrap()["accessLevel"],
-        "readOnly"
-    );
+    let status: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(status["accessLevel"], "readOnly");
+    for field in [
+        "services",
+        "activeVersions",
+        "databaseProfile",
+        "runningDevServers",
+        "shares",
+        "jobs",
+    ] {
+        assert!(status.get(field).is_some(), "{field} missing from {status}");
+    }
 
     assert!(r
         .client
@@ -491,6 +718,7 @@ static JOB_TOOLS: &[ToolDef] = &[
         job: JobKind::Long,
         input_schema: schema,
         run: done_at_once,
+        summary: None,
     },
     ToolDef {
         name: "test_install",
@@ -500,6 +728,7 @@ static JOB_TOOLS: &[ToolDef] = &[
         job: JobKind::Cancellable,
         input_schema: schema,
         run: installs,
+        summary: None,
     },
     tools::REGISTRY[1],
     tools::REGISTRY[2],
@@ -614,7 +843,7 @@ async fn cancel_job_stops_the_job() {
 
     let done = r.settled(&job_id).await;
     assert_eq!(done["status"], "cancelled");
-    assert!(done["stoppedBy"].as_str().unwrap().contains("Claude Code"));
+    assert_eq!(done["stoppedBy"], "you, with cancel_job");
 }
 
 /// The install's Cancel button in Rezure pulls the job's own token: the AI
@@ -650,4 +879,651 @@ async fn an_unknown_job_id_lists_the_sessions_jobs() {
         "{}",
         text_of(&missing)
     );
+}
+
+// --------------------------------------------------------------- changes
+
+/// What others changed since the session's last call rides on the next
+/// result, once.
+#[tokio::test]
+async fn a_result_carries_what_others_changed_once() {
+    let r = rig(Level::ReadOnly).await;
+    r.ctx
+        .record_activity(Change::new(Actor::Ui, Domain::Services, "stop", "mysql"));
+
+    let first = r.call("test_read", json!({})).await;
+    let value = first.structured_content.unwrap();
+    let items = value["changes"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["by"], "the user, in Rezure");
+    assert!(items[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("the user, in Rezure: stop mysql"));
+    // The tool's own result is still there.
+    assert_eq!(value["actor"]["client"], "Claude Code");
+
+    let second = r.call("test_read", json!({})).await;
+    assert!(second.structured_content.unwrap().get("changes").is_none());
+}
+
+/// The session set the access level before it connected (the rig does):
+/// that's history, not news.
+#[tokio::test]
+async fn what_happened_before_the_session_is_not_reported() {
+    let r = rig(Level::ReadOnly).await;
+    assert!(!r.ctx.activity.after(0).is_empty());
+
+    let value = r.call("test_read", json!({})).await.structured_content;
+
+    assert!(value.unwrap().get("changes").is_none());
+}
+
+#[tokio::test]
+async fn an_apps_own_changes_are_not_reported_back_to_it() {
+    let r = rig(Level::ReadOnly).await;
+
+    let first = r.call("test_records", json!({})).await;
+    let second = r.call("test_read", json!({})).await;
+
+    assert!(first.structured_content.unwrap().get("changes").is_none());
+    assert!(second.structured_content.unwrap().get("changes").is_none());
+}
+
+/// Claude Code restarts nginx; Cursor, on the same Rezure, hears of it.
+#[tokio::test]
+async fn one_apps_action_shows_in_anothers_changes() {
+    let a = rig(Level::ReadOnly).await;
+    let b = connect(
+        a.ctx.clone(),
+        a.jobs.clone(),
+        TEST_TOOLS,
+        "Cursor",
+        ClientLifecycleMode::Initialize,
+        ProtocolVersion::V_2025_11_25,
+    )
+    .await;
+
+    a.call("test_records", json!({})).await;
+    let value = b
+        .call("test_read", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+
+    let item = &value["changes"]["items"][0];
+    assert_eq!(item["by"], "Claude Code (another AI app, over MCP)");
+    assert_eq!(item["action"], "restart");
+    assert_eq!(item["target"], "nginx");
+}
+
+#[tokio::test]
+async fn a_failed_call_carries_the_changes_as_text() {
+    let r = rig(Level::ReadOnly).await;
+    r.ctx.record_activity(Change::new(
+        Actor::Supervisor,
+        Domain::Services,
+        "restart",
+        "php",
+    ));
+
+    let result = r.call("test_fails", json!({})).await;
+
+    assert_eq!(result.is_error, Some(true));
+    let text = text_of(&result);
+    assert!(
+        text.contains("Changed since your last call, by others:"),
+        "{text}"
+    );
+    assert!(text.contains("Rezure's supervisor"), "{text}");
+}
+
+#[tokio::test]
+async fn more_than_twenty_changes_are_trimmed_and_counted() {
+    let r = rig(Level::ReadOnly).await;
+    for i in 0..25 {
+        r.ctx.record_activity(Change::new(
+            Actor::Ui,
+            Domain::Services,
+            "start",
+            format!("service-{i}"),
+        ));
+    }
+
+    let value = r
+        .call("test_read", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+
+    assert_eq!(value["changes"]["items"].as_array().unwrap().len(), 20);
+    assert_eq!(value["changes"]["items"][0]["target"], "service-5");
+    assert!(value["changes"]["earlier"]
+        .as_str()
+        .unwrap()
+        .starts_with("5 earlier changes not listed"));
+}
+
+#[tokio::test]
+async fn a_busy_service_says_who_has_it_in_words_for_the_ai() {
+    let r = rig(Level::ReadOnly).await;
+
+    let result = r.call("test_busy", json!({})).await;
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        text_of(&result),
+        "MySQL is being stopped by the user, in Rezure (for 3s). Nothing was changed. Wait \
+         for it to finish, or ask the user."
+    );
+}
+
+// ---------------------------------------------------------------- status
+
+#[tokio::test]
+async fn a_subscriber_hears_when_the_status_changes() {
+    let r = rig(Level::ReadOnly).await;
+    let change = || Change::new(Actor::Ui, Domain::Services, "start", "nginx");
+
+    // Not subscribed yet: nothing.
+    r.ctx.record_activity(change());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(r.resource_updates.load(Ordering::SeqCst), 0);
+
+    #[allow(deprecated)]
+    r.client
+        .subscribe(SubscribeRequestParams::new(STATUS_URI))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        r.ctx.record_activity(change());
+    }
+    assert!(eventually(|| r.resource_updates.load(Ordering::SeqCst) == 1).await);
+    // The burst was one update.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(r.resource_updates.load(Ordering::SeqCst), 1);
+
+    // A change the status doesn't show sends nothing.
+    r.ctx.record_activity(Change::new(
+        Actor::Ui,
+        Domain::Connections,
+        "save",
+        "staging",
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(r.resource_updates.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn only_the_status_can_be_subscribed_to() {
+    let r = rig(Level::ReadOnly).await;
+
+    #[allow(deprecated)]
+    let refused = r
+        .client
+        .subscribe(SubscribeRequestParams::new(GUIDE_URI))
+        .await;
+
+    assert!(refused.is_err());
+}
+
+/// A 2026-07-28 client asks through `subscriptions/listen`, and hears it on
+/// that stream.
+#[tokio::test]
+async fn a_listening_client_hears_when_the_status_changes() {
+    let r = rig_with(
+        Level::ReadOnly,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+        ProtocolVersion::V_2026_07_28,
+    )
+    .await;
+    let mut subscription = r
+        .client
+        .listen(
+            SubscriptionFilter::builder()
+                .resource_subscription(STATUS_URI)
+                .resource_subscription(GUIDE_URI)
+                .build(),
+        )
+        .await
+        .unwrap();
+    // Only the status is taken.
+    assert_eq!(
+        subscription.acknowledged().resource_subscriptions,
+        Some(vec![STATUS_URI.to_string()])
+    );
+
+    r.ctx
+        .record_activity(Change::new(Actor::Ui, Domain::Services, "stop", "mysql"));
+
+    let heard = tokio::time::timeout(Duration::from_secs(2), subscription.next())
+        .await
+        .expect("an update in time")
+        .unwrap();
+    let Some(ServerNotification::ResourceUpdatedNotification(updated)) = heard else {
+        panic!("expected resources/updated, got {heard:?}");
+    };
+    assert_eq!(updated.params.uri, STATUS_URI);
+}
+
+// ----------------------------------------------------------------- roots
+
+/// What the server handed the tool as the workspace folders.
+fn shows_roots(call: &tools::Call<'_>) -> Result<Value, AppError> {
+    Ok(json!({ "roots": call.roots }))
+}
+
+fn project_schema() -> Value {
+    json!({ "type": "object", "properties": { "project": { "type": "string" } } })
+}
+
+static ROOT_TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "test_project",
+        title: "project",
+        description: "takes a project",
+        meta: ToolMeta::read(),
+        job: JobKind::Quick,
+        input_schema: project_schema,
+        run: shows_roots,
+        summary: None,
+    },
+    ToolDef {
+        name: "test_read",
+        title: "read",
+        description: "takes no project",
+        meta: ToolMeta::read(),
+        job: JobKind::Quick,
+        input_schema: schema,
+        run: shows_roots,
+        summary: None,
+    },
+];
+
+async fn roots_rig(roots: &'static [&'static str]) -> Rig {
+    let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+    mcp::set_access(&ctx, Level::ReadOnly, Actor::Ui).unwrap();
+    connect_with_roots(
+        ctx,
+        Jobs::new(),
+        ROOT_TOOLS,
+        "VS Code",
+        ClientLifecycleMode::Initialize,
+        ProtocolVersion::V_2025_11_25,
+        roots,
+    )
+    .await
+}
+
+/// A tool that takes a `project`, called without one: the server asks the
+/// app for its roots and hands the tool the folders.
+#[tokio::test]
+async fn a_left_out_project_brings_the_apps_workspace_folders() {
+    let r = roots_rig(&[
+        "file:///C:/Rezure/www/shop",
+        "https://example.com/not-a-folder",
+    ])
+    .await;
+
+    let value = r
+        .call("test_project", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+
+    assert_eq!(value["roots"], json!([r"C:\Rezure\www\shop"]));
+}
+
+#[tokio::test]
+async fn roots_are_only_asked_for_when_they_could_help() {
+    let r = roots_rig(&["file:///C:/Rezure/www/shop"]).await;
+
+    let given = r
+        .call("test_project", json!({ "project": "blog" }))
+        .await
+        .structured_content
+        .unwrap();
+    let no_project = r
+        .call("test_read", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+
+    assert_eq!(given["roots"], json!([]));
+    assert_eq!(no_project["roots"], json!([]));
+}
+
+/// An app that doesn't offer roots isn't asked: the tool gets none and
+/// asks for `project` itself.
+#[tokio::test]
+async fn an_app_without_roots_is_not_asked() {
+    let r = roots_rig(&[]).await;
+
+    let value = r
+        .call("test_project", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+
+    assert_eq!(value["roots"], json!([]));
+}
+
+// -------------------------------------------------------------- approval
+
+fn drop_summary(_call: &tools::Call<'_>) -> Result<ApprovalSummary, AppError> {
+    Ok(ApprovalSummary {
+        action: "Drop database shop_dev".to_string(),
+        impact: Some("124 MB in 38 tables, gone for good".to_string()),
+    })
+}
+
+fn missing_summary(_call: &tools::Call<'_>) -> Result<ApprovalSummary, AppError> {
+    Err(AppError::DatabaseQueryFailed(
+        "there's no database called nope".to_string(),
+    ))
+}
+
+static APPROVAL_TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "test_drop",
+        title: "drop",
+        description: "drops a database",
+        meta: ToolMeta::destructive(),
+        job: JobKind::Quick,
+        input_schema: schema,
+        run: echo,
+        summary: Some(drop_summary),
+    },
+    ToolDef {
+        name: "test_drop_missing",
+        title: "drop missing",
+        description: "drops a database that isn't there",
+        meta: ToolMeta::destructive(),
+        job: JobKind::Quick,
+        input_schema: schema,
+        run: echo,
+        summary: Some(missing_summary),
+    },
+];
+
+/// A server at `level` with [`APPROVAL_TOOLS`] and a client that answers
+/// forms as `elicit` says, on MCP 2025-11-25 (`initialize`) or, with
+/// `latest`, 2026-07-28. The sink shows what the window was sent.
+async fn approval_rig(
+    level: Level,
+    elicit: Elicit,
+    latest: bool,
+    approval_wait: Duration,
+) -> (Rig, Arc<RecordingSink>) {
+    let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+    mcp::set_access(&ctx, level, Actor::Ui).unwrap();
+    let (mode, version) = if latest {
+        (
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+            ProtocolVersion::V_2026_07_28,
+        )
+    } else {
+        (
+            ClientLifecycleMode::Initialize,
+            ProtocolVersion::V_2025_11_25,
+        )
+    };
+    let rig = connect_as(
+        ctx,
+        Jobs::new(),
+        APPROVAL_TOOLS,
+        Setup {
+            name: "Claude Code",
+            mode,
+            version,
+            roots: &[],
+            elicit,
+            approval_wait,
+        },
+    )
+    .await;
+    (rig, sink)
+}
+
+const LONG: Duration = Duration::from_secs(5);
+
+/// Answers the first question Rezure's dialog shows, as the user would.
+fn answer_dialog(ctx: &Ctx, allow: bool) -> tokio::task::JoinHandle<approvals::Request> {
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        for _ in 0..500 {
+            if let Some(request) = ctx.mcp.approvals.pending().into_iter().next() {
+                approvals::respond(&ctx, &request.id, allow, Actor::Ui).unwrap();
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no question reached Rezure's dialog");
+    })
+}
+
+fn events_named(sink: &RecordingSink, name: &str) -> Vec<Value> {
+    sink.emitted()
+        .into_iter()
+        .filter(|(event, _)| event == name)
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_app_with_a_form_asks_the_user_there_and_runs_on_their_yes() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Approve, false, LONG).await;
+
+    let result = r.call("test_drop", json!({ "database": "shop_dev" })).await;
+
+    assert_eq!(result.is_error, Some(false), "{}", text_of(&result));
+    assert_eq!(
+        result.structured_content.unwrap()["args"]["database"],
+        "shop_dev"
+    );
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 1);
+    let question = lock(&r.last_question).clone().unwrap();
+    assert!(
+        question.starts_with(
+            "Claude Code wants to: Drop database shop_dev\n124 MB in 38 tables, gone for good"
+        ),
+        "{question}"
+    );
+    assert_eq!(r.history()[0].approval, "approved");
+}
+
+#[tokio::test]
+async fn a_declined_or_unticked_form_runs_nothing() {
+    for elicit in [Elicit::Decline, Elicit::Unticked] {
+        let (r, _) = approval_rig(Level::Manage, elicit, false, LONG).await;
+
+        let result = r.call("test_drop", json!({})).await;
+
+        assert_eq!(result.is_error, Some(true), "{elicit:?}");
+        let text = text_of(&result);
+        assert!(
+            text.starts_with("The user declined: Drop database shop_dev. Nothing was changed."),
+            "{text}"
+        );
+        assert_eq!(r.history()[0].approval, "denied");
+    }
+}
+
+/// No form in the app: Rezure's own dialog asks, its window brought
+/// forward, and the call runs on the user's Allow.
+#[tokio::test]
+async fn without_a_form_rezures_dialog_asks() {
+    let (r, sink) = approval_rig(Level::Manage, Elicit::Unsupported, false, LONG).await;
+    let user = answer_dialog(&r.ctx, true);
+
+    let result = r.call("test_drop", json!({})).await;
+
+    assert_eq!(result.is_error, Some(false), "{}", text_of(&result));
+    let asked = user.await.unwrap();
+    assert_eq!(asked.client, "Claude Code");
+    assert_eq!(asked.tool, "test_drop");
+    assert_eq!(asked.action, "Drop database shop_dev");
+    assert_eq!(
+        asked.impact.as_deref(),
+        Some("124 MB in 38 tables, gone for good")
+    );
+    assert_eq!(events_named(&sink, approvals::ASK_EVENT).len(), 1);
+    assert_eq!(
+        events_named(&sink, approvals::SETTLED_EVENT),
+        [json!({ "id": asked.id, "outcome": "allowed" })]
+    );
+    assert!(r.ctx.mcp.approvals.pending().is_empty());
+    assert_eq!(r.history()[0].approval, "approved");
+}
+
+#[tokio::test]
+async fn deny_in_rezures_dialog_runs_nothing() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Unsupported, false, LONG).await;
+    let user = answer_dialog(&r.ctx, false);
+
+    let result = r.call("test_drop", json!({})).await;
+
+    user.await.unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_of(&result).starts_with("The user declined"));
+    assert_eq!(r.history()[0].approval, "denied");
+}
+
+/// No answer in time is a no, and the question is taken off the window.
+#[tokio::test]
+async fn an_unanswered_approval_runs_out_and_is_withdrawn() {
+    let (r, sink) = approval_rig(
+        Level::Manage,
+        Elicit::Unsupported,
+        false,
+        Duration::from_millis(200),
+    )
+    .await;
+
+    let result = r.call("test_drop", json!({})).await;
+
+    assert_eq!(result.is_error, Some(true));
+    let text = text_of(&result);
+    assert!(text.starts_with("No one answered the approval"), "{text}");
+    assert!(text.contains("Nothing was changed"), "{text}");
+    assert!(r.ctx.mcp.approvals.pending().is_empty());
+    assert_eq!(
+        events_named(&sink, approvals::SETTLED_EVENT)[0]["outcome"],
+        "timed_out"
+    );
+    assert_eq!(r.history()[0].approval, "timed_out");
+}
+
+/// An app that claims a form and can't show it: Rezure's dialog asks.
+#[tokio::test]
+async fn a_form_that_fails_falls_back_to_rezures_dialog() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Fails, false, LONG).await;
+    let user = answer_dialog(&r.ctx, true);
+
+    let result = r.call("test_drop", json!({})).await;
+
+    user.await.unwrap();
+    assert_eq!(result.is_error, Some(false), "{}", text_of(&result));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 1);
+}
+
+/// MCP 2026-07-28: the form goes back as the call's answer, the app asks
+/// the user and calls again with it (rmcp's client drives both rounds).
+#[tokio::test]
+async fn a_2026_app_is_asked_through_input_required() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Approve, true, LONG).await;
+
+    let result = r.call("test_drop", json!({ "database": "shop_dev" })).await;
+
+    assert_eq!(result.is_error, Some(false), "{}", text_of(&result));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 1);
+    // One call in the history: the round that only asked isn't one.
+    let history = r.history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].approval, "approved");
+
+    let (r, _) = approval_rig(Level::Manage, Elicit::Decline, true, LONG).await;
+    let result = r.call("test_drop", json!({})).await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(r.history()[0].approval, "denied");
+}
+
+/// A `requestState` Rezure never issued approves nothing, whatever answer
+/// comes with it.
+#[tokio::test]
+async fn a_forged_request_state_approves_nothing() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Approve, true, LONG).await;
+    let mut answers = InputResponses::new();
+    answers.insert(
+        "approval".to_string(),
+        json!({ "action": "accept", "content": { "approve": true } }),
+    );
+    let request = CallToolRequestParams::new("test_drop")
+        .with_input_responses(answers)
+        .with_request_state("forged");
+
+    let response = r.client.call_tool_once(request).await.unwrap();
+
+    let CallToolResponse::Complete(result) = response else {
+        panic!("expected a final answer, got {response:?}");
+    };
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_of(&result).contains("unknown"), "{}", text_of(&result));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
+    assert_eq!(r.history()[0].approval, "denied");
+}
+
+/// Read-only refuses a destructive tool outright, approval or not; Full
+/// access runs it without asking.
+#[tokio::test]
+async fn read_only_never_asks_and_full_access_never_needs_to() {
+    let (r, _) = approval_rig(Level::ReadOnly, Elicit::Approve, false, LONG).await;
+    let result = r.call("test_drop", json!({})).await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_of(&result).contains("Manage"), "{}", text_of(&result));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
+    assert!(r.ctx.mcp.approvals.pending().is_empty());
+
+    let (r, _) = approval_rig(Level::Full, Elicit::Approve, false, LONG).await;
+    let result = r.call("test_drop", json!({})).await;
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
+    assert_eq!(r.history()[0].approval, "not_needed");
+}
+
+/// No argument an AI app can send stands in for the user's answer.
+#[tokio::test]
+async fn a_confirm_argument_from_the_ai_is_ignored() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Decline, false, LONG).await;
+
+    let result = r
+        .call(
+            "test_drop",
+            json!({ "confirm": true, "force": true, "approved": true }),
+        )
+        .await;
+
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 1);
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(r.history()[0].approval, "denied");
+}
+
+/// A call that couldn't do anything anyway (the database isn't there) is
+/// told so without bothering the user.
+#[tokio::test]
+async fn nothing_to_approve_asks_no_one() {
+    let (r, _) = approval_rig(Level::Manage, Elicit::Approve, false, LONG).await;
+
+    let result = r
+        .call("test_drop_missing", json!({ "database": "nope" }))
+        .await;
+
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_of(&result).contains("no database called nope"));
+    assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
+    assert_eq!(r.history()[0].approval, "not_needed");
 }

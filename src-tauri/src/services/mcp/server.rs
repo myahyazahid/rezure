@@ -11,26 +11,38 @@
 //!   app's name;
 //! - every result, error and resource goes through [`redact`];
 //! - every call is written to the history ([`audit`]);
+//! - every result carries `changes`: what others changed since the
+//!   session's previous call ([`changes`], TahapMCP-07);
+//! - a destructive tool at the Manage level runs only once the user said
+//!   yes to that call ([`approval`], TahapMCP-09);
 //! - a tool that fails answers with `isError: true` and the error's message,
 //!   never by dropping the connection.
+//!
+//! `rezure://status` can be subscribed to: a client is told it changed
+//! whenever the activity stream records something that changes it.
 //!
 //! Both kinds of client are served: the ones that open with `initialize`
 //! (MCP up to 2025-11-25) and the ones that send their version and name with
 //! each request (2026-07-28). `rmcp` handles the wire; [`client_name`] and
 //! [`listen`](RezureServer::listen) are where the difference shows here.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, RequestParamsMeta,
-    Resource, ResourceContents, ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
-    ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
+    Implementation, InitializeRequestParams, InitializeResult, InputRequest, InputRequiredResult,
+    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, RequestParamsMeta, Resource, ResourceContents,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::{serve_server_with_ct, RequestContext, SubscriptionContext};
+use rmcp::service::{
+    serve_server_with_ct, ElicitationMode, RequestContext, ServiceError, SubscriptionContext,
+};
 use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData, Peer, RoleServer, ServerHandler};
 use serde_json::{json, Map, Value};
@@ -38,9 +50,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::access::{self, Decision, Level};
+use super::approval::{self, Answer, ApprovalSummary, Redeem};
 use super::audit::{self, Approval};
+use super::changes::{self, Changes, Cursor, StatusWatch};
 use super::jobs::{JobKind, Jobs};
 use super::redact;
+use super::roots;
+use super::status;
 use super::tools::{self, ToolDef};
 use crate::services::activity::Actor;
 use crate::services::agent_docs;
@@ -74,6 +90,12 @@ struct Session {
     id: String,
     /// The app's name from `initialize`, for a client that sends it once.
     client: Mutex<Option<String>>,
+    /// Where it is in the activity stream: what its next result's
+    /// `changes` start after.
+    seen: Cursor,
+    /// Whether it subscribed to `rezure://status` with `resources/subscribe`
+    /// (clients that opened with `initialize`).
+    status_subscribed: AtomicBool,
 }
 
 /// The MCP server for one connection. Cheap to clone: `rmcp` clones it per
@@ -87,6 +109,24 @@ pub struct RezureServer {
     /// The server's jobs, shared by every session.
     jobs: Jobs,
     waits: Waits,
+    /// How long a status update gathers changes before it's sent.
+    status_window: Duration,
+    /// How long an approval waits for the user.
+    approval_wait: Duration,
+}
+
+/// The key of the approval form among an MCP 2026-07-28 call's input
+/// requests (and of its answer among the retry's input responses).
+const APPROVAL_INPUT: &str = "approval";
+
+/// What asking for approval came to.
+enum Gate {
+    /// The AI app's form asks, and the app calls again with the answer
+    /// (MCP 2026-07-28).
+    Ask(InputRequiredResult),
+    /// Settled: go ahead, or why not (with how it was settled, for the
+    /// history).
+    Settled(Result<(), (Approval, String)>),
 }
 
 /// How long a call to a tool that runs as a job waits before answering
@@ -114,6 +154,9 @@ impl Default for Waits {
 /// How often a waiting call looks at its job's progress.
 const PROGRESS_POLL: Duration = Duration::from_millis(250);
 
+/// How long a call waits for the AI app's roots before going on without.
+const ROOTS_WAIT: Duration = Duration::from_secs(3);
+
 impl RezureServer {
     pub fn new(ctx: Ctx, jobs: Jobs) -> Self {
         Self::with_tools(ctx, jobs, tools::REGISTRY)
@@ -121,14 +164,18 @@ impl RezureServer {
 
     fn with_tools(ctx: Ctx, jobs: Jobs, tools: &'static [ToolDef]) -> Self {
         Self {
-            ctx,
             session: Arc::new(Session {
                 id: uuid::Uuid::new_v4().to_string(),
                 client: Mutex::new(None),
+                seen: Cursor::at_end(&ctx.activity),
+                status_subscribed: AtomicBool::new(false),
             }),
+            ctx,
             tools,
             jobs,
             waits: Waits::default(),
+            status_window: changes::STATUS_WINDOW,
+            approval_wait: approval::WAIT,
         }
     }
 
@@ -157,7 +204,9 @@ impl RezureServer {
         name: &str,
         args: Map<String, Value>,
         client: &str,
+        roots: Vec<String>,
         progress: Option<Reporter>,
+        gate: Option<Result<(), (Approval, String)>>,
     ) -> (Approval, Result<Value, String>) {
         let level = self.level();
         let Some(tool) = self.find(name) else {
@@ -171,24 +220,226 @@ impl RezureServer {
                 Approval::NotNeeded,
                 Err(access::denied_message(tool.name, needs, level)),
             ),
-            // The approval flow (MCP elicitation, or Rezure's own dialog)
-            // arrives in TahapMCP-09. Until then, nothing that needs one
-            // runs: refused, never let through.
-            Decision::NeedsApproval => (
-                Approval::Denied,
-                Err(format!(
-                    "{} needs your approval in Rezure for each call at the Manage level, and \
-                     this version of Rezure can't ask for it yet. Nothing was changed.",
-                    tool.name
-                )),
+            // Asked in `call_tool` before this; never let through without
+            // the user's yes for this very call.
+            Decision::NeedsApproval => match gate {
+                Some(Ok(())) if tool.job == JobKind::Quick => (
+                    Approval::Approved,
+                    self.execute(tool, args, client, roots).await,
+                ),
+                Some(Ok(())) => (
+                    Approval::Approved,
+                    self.run_job(tool, args, client, roots, progress).await,
+                ),
+                Some(Err((approval, message))) => (approval, Err(message)),
+                None => (
+                    Approval::Denied,
+                    Err(format!(
+                        "{} needs the user's approval for each call at the Manage level. \
+                         Nothing was changed.",
+                        tool.name
+                    )),
+                ),
+            },
+            Decision::Allow if tool.job == JobKind::Quick => (
+                Approval::NotNeeded,
+                self.execute(tool, args, client, roots).await,
             ),
-            Decision::Allow if tool.job == JobKind::Quick => {
-                (Approval::NotNeeded, self.execute(tool, args, client).await)
-            }
             Decision::Allow => (
                 Approval::NotNeeded,
-                self.run_job(tool, args, client, progress).await,
+                self.run_job(tool, args, client, roots, progress).await,
             ),
+        }
+    }
+
+    /// Asks the user to approve this call of `tool` with `args`: through
+    /// the AI app's form where it has one, else Rezure's own dialog (see
+    /// [`approval`]).
+    async fn ask_approval(
+        &self,
+        tool: &'static ToolDef,
+        args: &Map<String, Value>,
+        client: &str,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Gate {
+        let summary = match self.summarize(tool, args, client).await {
+            Ok(summary) => summary,
+            // Nothing to ask about (the database isn't there): told so.
+            Err(message) => return Gate::Settled(Err((Approval::NotNeeded, message))),
+        };
+        let args_value = Value::Object(args.clone());
+        let approvals = &self.ctx.mcp.approvals;
+
+        // An MCP 2026-07-28 app calling again with the user's answer.
+        if let Some(state) = request.request_state.as_deref() {
+            let answer = match approvals.redeem(state, &self.session.id, tool.name, &args_value) {
+                Ok(()) => approval::read_answer_value(
+                    request
+                        .input_responses
+                        .as_ref()
+                        .and_then(|responses| responses.get(APPROVAL_INPUT)),
+                ),
+                Err(Redeem::Expired) => Answer::TimedOut,
+                Err(Redeem::Unknown) => {
+                    return Gate::Settled(Err((
+                        Approval::Denied,
+                        format!(
+                            "That approval for {} is unknown, already used, or for another call. \
+                             Nothing was changed. Call the tool again to ask the user.",
+                            tool.name
+                        ),
+                    )))
+                }
+            };
+            return Gate::Settled(self.settle(answer, &summary));
+        }
+
+        if context.peer.peer_info().is_none() {
+            // MCP 2026-07-28: no requests to the app; the form goes out as
+            // this call's answer instead, if the app can show one.
+            let form = context
+                .client_capabilities()
+                .and_then(|capabilities| capabilities.elicitation)
+                .is_some_and(|elicitation| elicitation.form.is_some() || elicitation.url.is_none());
+            if form {
+                let id =
+                    approvals.hold(&self.session.id, tool.name, &args_value, self.approval_wait);
+                let ask = InputRequest::Elicitation(ElicitRequest::new(approval::elicitation(
+                    &summary, client,
+                )));
+                return Gate::Ask(InputRequiredResult::new(
+                    Some(BTreeMap::from([(APPROVAL_INPUT.to_string(), ask)])),
+                    Some(id),
+                ));
+            }
+        } else if context
+            .peer
+            .supported_elicitation_modes()
+            .contains(&ElicitationMode::Form)
+        {
+            let asked = context
+                .peer
+                .create_elicitation_with_timeout(
+                    approval::elicitation(&summary, client),
+                    Some(self.approval_wait),
+                )
+                .await;
+            match asked {
+                Ok(result) => {
+                    return Gate::Settled(self.settle(approval::read_answer(&result), &summary))
+                }
+                Err(ServiceError::Timeout { .. }) => {
+                    return Gate::Settled(self.settle(Answer::TimedOut, &summary))
+                }
+                Err(err) => log::warn!(
+                    "MCP client {client} couldn't show the approval form ({err}); asking in \
+                     Rezure instead"
+                ),
+            }
+        }
+        let answer = self.ask_in_rezure(tool, &summary, client).await;
+        Gate::Settled(self.settle(answer, &summary))
+    }
+
+    /// Asks in Rezure's own dialog: the window brought forward with a
+    /// notification, the question withdrawn when its time runs out (or the
+    /// AI app hangs up).
+    async fn ask_in_rezure(
+        &self,
+        tool: &'static ToolDef,
+        summary: &ApprovalSummary,
+        client: &str,
+    ) -> Answer {
+        let request = approval::Request {
+            id: uuid::Uuid::new_v4().to_string(),
+            client: client.to_string(),
+            tool: tool.name.to_string(),
+            action: redact::text(&summary.action),
+            impact: summary.impact.as_deref().map(redact::text),
+            expires_at: approval::expires_in(self.approval_wait),
+        };
+        let answered = self.ctx.mcp.approvals.open(request.clone());
+        let pending = Withdraw {
+            ctx: &self.ctx,
+            id: &request.id,
+        };
+        self.ctx.emit(approval::ASK_EVENT, &request);
+        self.ctx.ask_attention(
+            "Rezure needs your approval",
+            &format!("{client} wants to: {}", request.action),
+        );
+        let answer = match tokio::time::timeout(self.approval_wait, answered).await {
+            Ok(Ok(true)) => Answer::Allowed,
+            Ok(Ok(false)) | Ok(Err(_)) => Answer::Denied,
+            Err(_) => Answer::TimedOut,
+        };
+        drop(pending);
+        answer
+    }
+
+    /// What the call reads for an `answer`, and how it's kept in the
+    /// history.
+    fn settle(&self, answer: Answer, summary: &ApprovalSummary) -> Result<(), (Approval, String)> {
+        match answer {
+            Answer::Allowed => Ok(()),
+            Answer::Denied => Err((
+                Approval::Denied,
+                format!(
+                    "The user declined: {}. Nothing was changed. Don't try it again unless they \
+                     ask you to.",
+                    summary.action
+                ),
+            )),
+            Answer::TimedOut => Err((
+                Approval::TimedOut,
+                format!(
+                    "No one answered the approval for \"{}\" within {}, so it wasn't done. \
+                     Nothing was changed. Ask the user before trying again.",
+                    summary.action,
+                    in_words(self.approval_wait)
+                ),
+            )),
+        }
+    }
+
+    /// What `tool` with `args` would do, from its own summary function, or
+    /// its name and arguments for a tool without one.
+    async fn summarize(
+        &self,
+        tool: &'static ToolDef,
+        args: &Map<String, Value>,
+        client: &str,
+    ) -> Result<ApprovalSummary, String> {
+        let Some(summary) = tool.summary else {
+            return Ok(ApprovalSummary {
+                action: format!("{} ({})", tool.title, Value::Object(args.clone())),
+                impact: None,
+            });
+        };
+        let ctx = self.ctx.clone();
+        let jobs = self.jobs.clone();
+        let session = self.session.id.clone();
+        let args = args.clone();
+        let actor = Actor::Mcp {
+            client: client.to_string(),
+        };
+        let me = actor.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            summary(&tools::Call {
+                ctx: &ctx,
+                actor,
+                args: &args,
+                session: &session,
+                jobs: &jobs,
+                roots: &[],
+            })
+        })
+        .await;
+        match read {
+            Ok(Ok(summary)) => Ok(summary),
+            Ok(Err(err)) => Err(changes::error_message(&err, &me)),
+            Err(err) => Err(format!("{} stopped unexpectedly: {err}", tool.name)),
         }
     }
 
@@ -197,6 +448,7 @@ impl RezureServer {
         tool: &'static ToolDef,
         args: Map<String, Value>,
         client: &str,
+        roots: Vec<String>,
     ) -> Result<Value, String> {
         let ctx = self.ctx.clone();
         let jobs = self.jobs.clone();
@@ -204,6 +456,7 @@ impl RezureServer {
         let actor = Actor::Mcp {
             client: client.to_string(),
         };
+        let me = actor.clone();
         let ran = tokio::task::spawn_blocking(move || {
             (tool.run)(&tools::Call {
                 ctx: &ctx,
@@ -211,12 +464,13 @@ impl RezureServer {
                 args: &args,
                 session: &session,
                 jobs: &jobs,
+                roots: &roots,
             })
         })
         .await;
         match ran {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(err.to_string()),
+            Ok(Err(err)) => Err(changes::error_message(&err, &me)),
             Err(err) => Err(format!("{} stopped unexpectedly: {err}", tool.name)),
         }
     }
@@ -229,6 +483,7 @@ impl RezureServer {
         tool: &'static ToolDef,
         args: Map<String, Value>,
         client: &str,
+        roots: Vec<String>,
         mut progress: Option<Reporter>,
     ) -> Result<Value, String> {
         let actor = Actor::Mcp {
@@ -236,7 +491,7 @@ impl RezureServer {
         };
         let job = self
             .jobs
-            .start(&self.ctx, &self.session.id, tool, args, actor);
+            .start_with_roots(&self.ctx, &self.session.id, tool, args, actor, roots);
         let wait = if progress.is_some() {
             self.waits.with_progress
         } else {
@@ -267,6 +522,63 @@ impl RezureServer {
             }
             job.wait(left.min(PROGRESS_POLL)).await;
         }
+    }
+}
+
+/// Withdraws a dialog question when the call asking it is over, however
+/// it ended — answered, out of time, or dropped because the AI app hung up
+/// — so the window never shows a question no one is waiting on.
+struct Withdraw<'a> {
+    ctx: &'a Ctx,
+    id: &'a str,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        // Answered questions are gone already; only an open one is told.
+        if self.ctx.mcp.approvals.close(self.id) {
+            approval::settled(self.ctx, self.id, Answer::TimedOut);
+        }
+    }
+}
+
+/// "2 minutes", "30 seconds".
+fn in_words(wait: Duration) -> String {
+    let seconds = wait.as_secs();
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        let minutes = seconds / 60;
+        format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
+    } else {
+        format!("{} seconds", seconds.max(1))
+    }
+}
+
+/// The AI app's workspace folders, for a call to a tool that takes a
+/// `project` and left it out — asked only of a client that opened with
+/// `initialize` and said it has roots (2026-07-28 clients take no requests
+/// from the server, and roots are deprecated there). Empty when it can't
+/// say, doesn't answer in time, or sends no local folders.
+async fn workspace_folders(context: &RequestContext<RoleServer>) -> Vec<String> {
+    let Some(info) = context.peer.peer_info() else {
+        return Vec::new();
+    };
+    if info.capabilities.roots.is_none() {
+        return Vec::new();
+    }
+    #[allow(deprecated)]
+    let asked = tokio::time::timeout(ROOTS_WAIT, context.peer.list_roots()).await;
+    match asked {
+        #[allow(deprecated)]
+        Ok(Ok(listed)) => listed
+            .roots
+            .iter()
+            .filter_map(|root| roots::folder_of(&root.uri))
+            .collect(),
+        Ok(Err(err)) => {
+            log::warn!("MCP client couldn't list its roots: {err}");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
     }
 }
 
@@ -374,19 +686,32 @@ fn listed(tool: &ToolDef) -> Tool {
         )
 }
 
-/// A tool's answer, redacted, as MCP carries it. A value that isn't an
-/// object is wrapped in one: older clients only take an object as
-/// structured content.
-fn answer(result: &Result<Value, String>) -> CallToolResult {
+/// A tool's answer, redacted, as MCP carries it, with `changes` when there
+/// are any: a field of the structured result, or a second block of text
+/// after an error. A value that isn't an object is wrapped in one: older
+/// clients only take an object as structured content.
+fn answer(result: &Result<Value, String>, changes: Option<&Changes>) -> CallToolResult {
     match result {
         Ok(value) => {
-            let value = match redact::value(value.clone()) {
-                Value::Object(fields) => Value::Object(fields),
-                other => json!({ "result": other }),
+            let mut fields = match value.clone() {
+                Value::Object(fields) => fields,
+                other => Map::from_iter([("result".to_string(), other)]),
             };
-            CallToolResult::structured(value)
+            if let Some(changes) = changes {
+                fields.insert(
+                    "changes".to_string(),
+                    serde_json::to_value(changes).unwrap_or(Value::Null),
+                );
+            }
+            CallToolResult::structured(redact::value(Value::Object(fields)))
         }
-        Err(message) => CallToolResult::error(vec![ContentBlock::text(redact::text(message))]),
+        Err(message) => {
+            let mut blocks = vec![ContentBlock::text(redact::text(message))];
+            if let Some(changes) = changes {
+                blocks.push(ContentBlock::text(redact::text(&changes.as_text())));
+            }
+            CallToolResult::error(blocks)
+        }
     }
 }
 
@@ -397,6 +722,7 @@ impl ServerHandler for RezureServer {
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
+                .enable_resources_subscribe()
                 .enable_prompts()
                 .enable_prompts_list_changed()
                 .build(),
@@ -459,8 +785,34 @@ impl ServerHandler for RezureServer {
             .progress_token()
             .or_else(|| context.meta.get_progress_token())
             .map(|token| Reporter::new(token, context.peer.clone()));
-        let (approval, result) = self.run_tool(&request.name, args, &client, progress).await;
-        let response = answer(&result);
+        let roots = match self.find(&request.name) {
+            Some(tool) if tool.takes_project() && !args.contains_key("project") => {
+                workspace_folders(&context).await
+            }
+            _ => Vec::new(),
+        };
+        let gate = match self.find(&request.name) {
+            Some(tool) if access::check(&tool.meta, self.level()) == Decision::NeedsApproval => {
+                match self
+                    .ask_approval(tool, &args, &client, &request, &context)
+                    .await
+                {
+                    // Not an answer yet: nothing ran, nothing to record.
+                    Gate::Ask(input) => return Ok(CallToolResponse::InputRequired(input)),
+                    Gate::Settled(settled) => Some(settled),
+                }
+            }
+            _ => None,
+        };
+        let (approval, result) = self
+            .run_tool(&request.name, args, &client, roots, progress, gate)
+            .await;
+        // After the call: what others did while it ran is news too.
+        let me = Actor::Mcp {
+            client: client.clone(),
+        };
+        let changes = self.session.seen.take(&self.ctx.activity, &me);
+        let response = answer(&result, changes.as_ref());
 
         let message = result.as_ref().err().map(|message| redact::text(message));
         log::info!(
@@ -507,7 +859,11 @@ impl ServerHandler for RezureServer {
                 )
                 .with_mime_type("text/markdown"),
             Resource::new(STATUS_URI, "Status")
-                .with_description("Rezure's services and whether each is running.")
+                .with_description(
+                    "What's going on right now: services and who's at each, active PHP/Node/\
+                     Composer/PostgreSQL versions, the database profile, running dev servers, \
+                     shares and MCP jobs. Can be subscribed to: updated whenever it changes.",
+                )
                 .with_mime_type("application/json"),
         ]))
     }
@@ -519,8 +875,9 @@ impl ServerHandler for RezureServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.clone();
         let ctx = self.ctx.clone();
+        let jobs = self.jobs.clone();
         let level = self.level();
-        let read = tokio::task::spawn_blocking(move || resource_text(&ctx, &uri, level))
+        let read = tokio::task::spawn_blocking(move || resource_text(&ctx, &jobs, &uri, level))
             .await
             .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
         match read {
@@ -553,21 +910,80 @@ impl ServerHandler for RezureServer {
         Ok(ListPromptsResult::default())
     }
 
+    /// A client that opened with `initialize` subscribing to a resource:
+    /// only `rezure://status` changes on its own (the guide is fixed, and
+    /// the machine resource is re-read on demand).
+    #[allow(deprecated)]
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        if request.uri != STATUS_URI {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "Only {STATUS_URI} can be subscribed to, not {}",
+                    request.uri
+                ),
+                None,
+            ));
+        }
+        self.session.status_subscribed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        if request.uri == STATUS_URI {
+            self.session
+                .status_subscribed
+                .store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     fn accepted_subscription_filter(
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        Some(requested.supported_by(&self.get_info().capabilities))
+        let mut accepted = requested.supported_by(&self.get_info().capabilities);
+        accepted.resource_subscriptions = accepted
+            .resource_subscriptions
+            .map(|uris| {
+                uris.into_iter()
+                    .filter(|uri| uri == STATUS_URI)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|uris| !uris.is_empty());
+        Some(accepted)
     }
 
     /// A 2026-07-28 client's subscription: told its tool and prompt lists
-    /// changed whenever the access level does, until it stops listening.
-    /// (Clients that opened with `initialize` hear it from [`follow_level`].)
+    /// changed whenever the access level does, and `rezure://status`
+    /// changed whenever it does if it asked for that, until it stops
+    /// listening. (Clients that opened with `initialize` hear it from
+    /// [`follow_level`] and [`follow_status`].)
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         let mut levels = self.ctx.mcp.subscribe();
+        let wants_status = context
+            .accepted()
+            .resource_subscriptions
+            .as_ref()
+            .is_some_and(|uris| uris.iter().any(|uri| uri == STATUS_URI));
+        let mut status = StatusWatch::with_window(&self.ctx.activity, self.status_window);
         loop {
             tokio::select! {
                 _ = context.cancelled() => return Ok(()),
+                updated = status.changed(), if wants_status => {
+                    if !updated {
+                        return Ok(());
+                    }
+                    let _ = context.sink().notify_resource_updated(STATUS_URI).await;
+                }
                 changed = levels.changed() => {
                     if changed.is_err() {
                         return Ok(());
@@ -587,34 +1003,22 @@ impl ServerHandler for RezureServer {
 
 /// A resource's text, or `None` for a URI that isn't one. Blocks: the
 /// machine resource scans the projects.
-fn resource_text(ctx: &Ctx, uri: &str, level: Level) -> Option<Result<String, AppError>> {
+fn resource_text(
+    ctx: &Ctx,
+    jobs: &Jobs,
+    uri: &str,
+    level: Level,
+) -> Option<Result<String, AppError>> {
     let version = env!("CARGO_PKG_VERSION");
     match uri {
         GUIDE_URI => Some(agent_docs::guide(version)),
         MACHINE_URI => Some(agent_docs::agents_md(ctx, version)),
-        STATUS_URI => Some(Ok(status_json(ctx, level).to_string())),
+        STATUS_URI => Some(
+            serde_json::to_string(&status::summary(ctx, jobs, level))
+                .map_err(|err| AppError::Io(format!("could not encode the status: {err}"))),
+        ),
         _ => None,
     }
-}
-
-/// What `rezure://status` holds. The full summary (versions, dev servers,
-/// shares, jobs) and its subscription arrive in TahapMCP-07.
-fn status_json(ctx: &Ctx, level: Level) -> Value {
-    let services: Vec<Value> = ctx
-        .services
-        .list()
-        .into_iter()
-        .filter(|service| service.installed)
-        .map(|service| {
-            json!({
-                "id": service.id,
-                "name": service.name,
-                "status": service.status,
-                "port": service.port,
-            })
-        })
-        .collect();
-    json!({ "accessLevel": level, "services": services })
 }
 
 /// Serves one connection over `transport` until it closes, the level goes
@@ -638,18 +1042,38 @@ where
     if *levels.borrow() == Level::Off {
         return;
     }
-    let session = server.session.id.clone();
+    let session = Arc::clone(&server.session);
+    let status = StatusWatch::with_window(&server.ctx.activity, server.status_window);
     let running = match serve_server_with_ct(server, transport, stop.clone()).await {
         Ok(running) => running,
         Err(err) => {
-            log::warn!("MCP session {session} didn't start: {err}");
+            log::warn!("MCP session {} didn't start: {err}", session.id);
             return;
         }
     };
     let follower = tokio::spawn(follow_level(levels, running.peer().clone(), stop));
+    let status_follower = tokio::spawn(follow_status(
+        status,
+        Arc::clone(&session),
+        running.peer().clone(),
+    ));
     let _ = running.waiting().await;
     follower.abort();
-    log::info!("MCP session {session} closed");
+    status_follower.abort();
+    log::info!("MCP session {} closed", session.id);
+}
+
+/// Tells a client that opened with `initialize` and subscribed to
+/// `rezure://status` each time it changes (2026-07-28 clients hear it
+/// through their subscription, see [`RezureServer::listen`]).
+async fn follow_status(mut status: StatusWatch, session: Arc<Session>, peer: Peer<RoleServer>) {
+    while status.changed().await {
+        if session.status_subscribed.load(Ordering::SeqCst) && peer.peer_info().is_some() {
+            let _ = peer
+                .notify_resource_updated(ResourceUpdatedNotificationParam::new(STATUS_URI))
+                .await;
+        }
+    }
 }
 
 /// Follows the access level for one connection: closes it at `Off`, and on

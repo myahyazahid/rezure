@@ -9,11 +9,15 @@
 //! one the UI calls; nothing in this module re-implements an action.
 
 pub mod access;
+pub mod approval;
 pub mod audit;
+pub mod changes;
 pub mod jobs;
 pub mod pipe;
 pub mod redact;
+pub mod roots;
 pub mod server;
+pub mod status;
 pub mod tools;
 
 use std::sync::Arc;
@@ -35,25 +39,34 @@ pub use access::Level;
 /// `Off`) when it changes. Set only by [`set_access`], alongside the saved
 /// setting; read by everything in `pipe` and `server`.
 ///
+/// It also carries the approvals waiting for the user (TahapMCP-09), which
+/// the server asks and Rezure's window answers.
+///
 /// A cheap handle like the rest of [`Ctx`]: every clone is the same
 /// channel. Tauri manages one, made from the saved level at startup.
 #[derive(Clone)]
-pub struct Signal(Arc<watch::Sender<Level>>);
+pub struct Signal {
+    level: Arc<watch::Sender<Level>>,
+    pub approvals: approval::Approvals,
+}
 
 impl Signal {
     pub fn new(level: Level) -> Self {
-        Self(Arc::new(watch::Sender::new(level)))
+        Self {
+            level: Arc::new(watch::Sender::new(level)),
+            approvals: approval::Approvals::new(),
+        }
     }
 
     /// The level right now.
     pub fn current(&self) -> Level {
-        *self.0.borrow()
+        *self.level.borrow()
     }
 
     /// Tells everything following the level that it's now `level`. A level
     /// that didn't change wakes no one.
     fn set(&self, level: Level) {
-        self.0.send_if_modified(|current| {
+        self.level.send_if_modified(|current| {
             let changed = *current != level;
             *current = level;
             changed
@@ -62,7 +75,7 @@ impl Signal {
 
     /// A receiver that wakes on each change.
     pub fn subscribe(&self) -> watch::Receiver<Level> {
-        self.0.subscribe()
+        self.level.subscribe()
     }
 }
 

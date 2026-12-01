@@ -4,6 +4,7 @@ import { onMounted } from 'vue'
 import AppTitleBar from '@/components/common/AppTitleBar.vue'
 import AppSidebar from '@/components/common/AppSidebar.vue'
 import StickerOverlay from '@/components/common/StickerOverlay.vue'
+import McpApprovalDialog from '@/components/common/McpApprovalDialog.vue'
 import { useServicesStore } from '@/stores/services'
 import { useProjectsStore } from '@/stores/projects'
 import { usePhpStore } from '@/stores/php'
@@ -68,5 +69,7 @@ onMounted(() => {
     </div>
 
     <StickerOverlay />
+    <!-- Above everything: an AI app is waiting on the user's answer. -->
+    <McpApprovalDialog />
   </div>
 </template>

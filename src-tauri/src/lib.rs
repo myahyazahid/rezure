@@ -150,6 +150,8 @@ pub fn run() {
                 commands::settings::storage_paths,
                 commands::mcp::mcp_status,
                 commands::mcp::set_mcp_access,
+                commands::mcp::pending_mcp_approvals,
+                commands::mcp::respond_mcp_approval,
                 commands::operations::cancel_operation,
                 commands::db_profiles::list_db_profiles,
                 commands::db_profiles::active_db_profile,

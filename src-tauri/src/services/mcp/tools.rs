@@ -8,17 +8,22 @@
 //! Every tool is one [`ToolDef`] in [`REGISTRY`], with its place in the
 //! access levels ([`ToolMeta`]). `server` lists and checks them from that
 //! one table. A tool that may outlast a call is marked with a [`JobKind`]
-//! and runs as a job (`jobs`). The read tools arrive in TahapMCP-08 and the
-//! rest in TahapMCP-10.
+//! and runs as a job (`jobs`). The read tools are in [`read`]
+//! (TahapMCP-08); the rest arrive in TahapMCP-10.
 
 use serde_json::{json, Map, Value};
 
 use super::access::ToolMeta;
+use super::approval::ApprovalSummary;
 use super::jobs::{JobKind, Jobs};
+use super::roots;
+use crate::db::projects::ProjectInfo;
 use crate::services::activity::Actor;
 use crate::services::ctx::Ctx;
-use crate::services::settings;
+use crate::services::{projects, settings};
 use crate::utils::error::AppError;
+
+pub mod read;
 
 /// What a tool's [`ToolDef::run`] is handed.
 pub struct Call<'a> {
@@ -30,7 +35,15 @@ pub struct Call<'a> {
     pub session: &'a str,
     /// The server's jobs.
     pub jobs: &'a Jobs,
+    /// The AI app's workspace folders, when the tool takes a `project`, the
+    /// call left it out, and the app could say ([`roots`]). Empty
+    /// otherwise.
+    pub roots: &'a [String],
 }
+
+/// What a tool needing approval gives to say what a call would do (see
+/// [`ToolDef::summary`]).
+pub type SummaryFn = fn(&Call<'_>) -> Result<ApprovalSummary, AppError>;
 
 /// One tool.
 #[derive(Clone, Copy)]
@@ -45,14 +58,30 @@ pub struct ToolDef {
     /// Whether it may outlast a call (then it runs as a job), and whether
     /// it can be stopped part-way.
     pub job: JobKind,
-    /// The JSON Schema of its arguments.
+    /// The JSON Schema of its arguments. A `project` property here is what
+    /// makes the server ask the AI app for its roots when it's left out.
     pub input_schema: fn() -> Value,
     /// Runs it, off the async runtime (actions block). The value becomes
     /// the tool's structured result, after `redact`.
     pub run: fn(&Call<'_>) -> Result<Value, AppError>,
+    /// For a tool that needs the user's approval below some level: what
+    /// the call would do and what it costs, read from the state it would
+    /// change (`approval`). Runs off the async runtime, before asking; an
+    /// error (the database doesn't exist) answers the call without asking.
+    /// `None` for every other tool.
+    pub summary: Option<SummaryFn>,
+}
+
+impl ToolDef {
+    /// Whether it takes a `project` argument.
+    pub fn takes_project(&self) -> bool {
+        (self.input_schema)()["properties"].get("project").is_some()
+    }
 }
 
 /// Every tool Rezure offers.
+///
+/// The first four stay where they are: tests take the job tools by index.
 pub static REGISTRY: &[ToolDef] = &[
     ToolDef {
         name: "storage_paths",
@@ -65,18 +94,21 @@ pub static REGISTRY: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: no_arguments,
         run: storage_paths,
+        summary: None,
     },
     ToolDef {
         name: "get_job",
         title: "Job status",
         description: "Where a long task you started is: running (with its progress), succeeded \
                       (with its result), failed, cancelled, or interrupted_by_user (the user \
-                      stopped it in Rezure - ask them before starting it again). A tool that \
+                      stopped it in Rezure, or did something else with what it was working on - \
+                      userAction says what; ask them before starting it again). A tool that \
                       takes long answers with a jobId instead of its result; pass it here.",
         meta: ToolMeta::read(),
         job: JobKind::Quick,
         input_schema: job_id_argument,
         run: get_job,
+        summary: None,
     },
     ToolDef {
         name: "list_jobs",
@@ -87,6 +119,7 @@ pub static REGISTRY: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: no_arguments,
         run: list_jobs,
+        summary: None,
     },
     ToolDef {
         name: "cancel_job",
@@ -98,6 +131,188 @@ pub static REGISTRY: &[ToolDef] = &[
         job: JobKind::Quick,
         input_schema: job_id_argument,
         run: cancel_job,
+        summary: None,
+    },
+    ToolDef {
+        name: "get_status",
+        title: "Rezure status",
+        description: "Start here before troubleshooting. What's going on in Rezure right now: \
+                      each service (nginx, php, mariadb/mysql, postgres, sqlserver, mailpit...) \
+                      with its status, version, port and who is operating it at the moment; the \
+                      active PHP, Node, Composer and PostgreSQL versions; the active database \
+                      profile; running dev servers; shared projects; and running MCP jobs. The \
+                      same as the rezure://status resource.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::get_status,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_projects",
+        title: "Projects",
+        description: "Every project Rezure serves: id, URL and domain, folder, docroot, \
+                      framework, how it's served (php or a dev server proxy), its pinned PHP/Node \
+                      versions, and its stack - the PHP and Node versions its composer.json and \
+                      package.json ask for, against the version that serves it. Use the id or \
+                      name as `project` in other tools.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::list_projects,
+        summary: None,
+    },
+    ToolDef {
+        name: "diagnose_project",
+        title: "Diagnose a project",
+        description: "What one project needs that isn't there: PHP extensions its composer.json \
+                      requires that the active PHP lacks, and whether its .env's mail, SQL \
+                      Server and PostgreSQL settings point at a Rezure service that's installed \
+                      and running - with the steps to fix each. `project` can be left out when \
+                      your workspace folder is the project's.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: project_argument,
+        run: read::diagnose_project,
+        summary: None,
+    },
+    ToolDef {
+        name: "run_doctor",
+        title: "Check this machine",
+        description: "A whole-machine check: each service and who holds its ports, whether PHP \
+                      can verify HTTPS, SQL Server LocalDB's health, Rezure's PHP on PATH, and \
+                      the database profile - with findings in plain words. Use it when \
+                      something doesn't start or a port is taken.",
+        meta: ToolMeta::read().idempotent().open_world(),
+        job: JobKind::Long,
+        input_schema: no_arguments,
+        run: read::run_doctor,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_php_versions",
+        title: "PHP versions",
+        description: "The installed PHP versions, which is active, the bundled extensions on \
+                      and off for each, whether Rezure's PHP is on PATH (and what it shadows), \
+                      and the CA bundle PHP verifies HTTPS against.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::list_php_versions,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_available_versions",
+        title: "Versions to install",
+        description: "The versions Rezure can install, each marked installed or not and latest \
+                      or not: PHP, MariaDB, Node.js, PostgreSQL, Composer and SQL Server LocalDB. \
+                      Pass `runtime` for one; without it, all (slower: fetched from the \
+                      projects' sites on first use, then cached).",
+        meta: ToolMeta::read().idempotent().open_world(),
+        job: JobKind::Long,
+        input_schema: runtime_argument,
+        run: read::list_available_versions,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_db_profiles",
+        title: "Database profiles",
+        description: "The MySQL/MariaDB data folders Rezure can run its database server \
+                      against (profiles), which one is active, and Laragon's or XAMPP's data \
+                      folders found in their usual places. For a folder elsewhere, use \
+                      inspect_db_dir.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::list_db_profiles,
+        summary: None,
+    },
+    ToolDef {
+        name: "inspect_db_dir",
+        title: "Inspect a MySQL folder",
+        description: "For a MySQL/MariaDB installation folder the user names (for example \
+                      D:\\laragon\\bin\\mysql\\mysql-8.0.30): the datadir and port its my.ini \
+                      sets, the server version, and whether the datadir exists. Reads only \
+                      my.ini/my.cnf in that folder or its bin, nothing else.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: path_argument,
+        run: read::inspect_db_dir,
+        summary: None,
+    },
+    ToolDef {
+        name: "database_info",
+        title: "Database server",
+        description: "The database server Rezure's Databases page points at (host, port, user, \
+                      a DSN without the password, whether it's remote or read-only) and its \
+                      databases with size, table count, collation and the project each seems \
+                      to belong to.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::database_info,
+        summary: None,
+    },
+    ToolDef {
+        name: "localdb_health",
+        title: "SQL Server LocalDB health",
+        description: "Whether SQL Server LocalDB can run on this disk (NVMe sector size) and \
+                      whether the fix is in place.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::localdb_health,
+        summary: None,
+    },
+    ToolDef {
+        name: "port_holder",
+        title: "Who holds a port",
+        description: "Which process holds a port: its name, path and kind (rezure: a leftover \
+                      of Rezure's own; foreign: another program; service: a Windows service; \
+                      system: Windows itself, IIS for example), and whether Rezure may free it \
+                      for you (only its own leftovers).",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: port_argument,
+        run: read::port_holder,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_db_connections",
+        title: "Database connections",
+        description: "The database connections saved in Rezure (MySQL/MariaDB, PostgreSQL, SQL \
+                      Server): host, port, user, which is active, and whether a password is \
+                      known. Passwords are never returned.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::list_db_connections,
+        summary: None,
+    },
+    ToolDef {
+        name: "list_project_templates",
+        title: "Project templates",
+        description: "The templates a new project can be created from, and the frameworks a \
+                      project can be served as.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: no_arguments,
+        run: read::list_project_templates,
+        summary: None,
+    },
+    ToolDef {
+        name: "read_log",
+        title: "Read a log",
+        description: "The last lines of a log Rezure keeps: a service's output (nginx, php, \
+                      mariadb/mysql, postgres, mailpit...), nginx/error.log, \
+                      sqlserver/error.log, or a project's dev server (pass `project`). Each line \
+                      has a level; pass `level` (warn or error) to see only those. Read logs \
+                      here, not from disk.",
+        meta: ToolMeta::read().idempotent(),
+        job: JobKind::Quick,
+        input_schema: log_arguments,
+        run: read::read_log,
+        summary: None,
     },
 ];
 
@@ -123,17 +338,123 @@ fn job_id_argument() -> Value {
     })
 }
 
+const PROJECT_DESCRIPTION: &str = "The project's id, name, domain or folder (see \
+     list_projects). Can be left out when your workspace folder is the project's.";
+
+fn project_argument() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "project": { "type": "string", "description": PROJECT_DESCRIPTION }
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn runtime_argument() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "runtime": { "type": "string", "enum": read::RUNTIMES }
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn path_argument() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "The absolute path of a MySQL/MariaDB installation folder."
+            }
+        },
+        "required": ["path"],
+        "additionalProperties": false,
+    })
+}
+
+fn port_argument() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        },
+        "required": ["port"],
+        "additionalProperties": false,
+    })
+}
+
+fn log_arguments() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "source": {
+                "type": "string",
+                "description": "A service's id or name (nginx, php, mariadb...), or a log file \
+                                (nginx/error.log, sqlserver/error.log). Leave out to read a \
+                                project's dev server."
+            },
+            "project": { "type": "string", "description": PROJECT_DESCRIPTION },
+            "lines": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": read::MAX_LOG_LINES,
+                "default": read::DEFAULT_LOG_LINES
+            },
+            "level": { "type": "string", "enum": ["info", "warn", "error"] }
+        },
+        "additionalProperties": false,
+    })
+}
+
 /// The string argument `name`, which must be there.
 fn string_arg<'a>(call: &'a Call<'_>, name: &str) -> Result<&'a str, AppError> {
-    call.args
-        .get(name)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::InvalidArgument {
+    optional_string(call, name)?.ok_or_else(|| AppError::InvalidArgument {
+        name: name.to_string(),
+        reason: "required, as text".to_string(),
+    })
+}
+
+/// The string argument `name`, if given. Blank counts as not given; any
+/// other type is refused.
+fn optional_string<'a>(call: &'a Call<'_>, name: &str) -> Result<Option<&'a str>, AppError> {
+    match call.args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|text| !text.is_empty())),
+        Some(_) => Err(AppError::InvalidArgument {
             name: name.to_string(),
-            reason: "required, as text".to_string(),
-        })
+            reason: "must be text".to_string(),
+        }),
+    }
+}
+
+/// The whole-number argument `name`, if given. Any other type is refused.
+fn optional_u64(call: &Call<'_>, name: &str) -> Result<Option<u64>, AppError> {
+    match call.args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| AppError::InvalidArgument {
+                name: name.to_string(),
+                reason: "must be a whole number".to_string(),
+            }),
+    }
+}
+
+/// The project the call is about: the `project` argument resolved (id,
+/// name, domain or folder), or, left out, the one the AI app's workspace
+/// folders point at ([`roots::pick`]). Never a guess.
+fn project_arg(call: &Call<'_>) -> Result<ProjectInfo, AppError> {
+    match optional_string(call, "project")? {
+        Some(query) => projects::resolve(call.ctx, query),
+        None => {
+            let all = call.ctx.hosting.scan()?;
+            roots::pick(&all, call.roots).cloned()
+        }
+    }
 }
 
 fn storage_paths(_call: &Call<'_>) -> Result<Value, AppError> {
@@ -167,18 +488,4 @@ fn to_value<T: serde::Serialize>(value: T) -> Result<Value, AppError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::*;
-
-    #[test]
-    fn every_tool_has_a_unique_name_a_description_and_an_object_schema() {
-        let mut names = HashSet::new();
-        for tool in REGISTRY {
-            assert!(names.insert(tool.name), "{} listed twice", tool.name);
-            assert!(!tool.description.is_empty(), "{}", tool.name);
-            assert_eq!((tool.input_schema)()["type"], "object", "{}", tool.name);
-        }
-    }
-}
+mod tests;

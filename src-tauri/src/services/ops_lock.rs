@@ -21,8 +21,13 @@
 //! - **Who and what are recorded.** Each held key remembers the operation,
 //!   the [`Actor`] and since when, so a caller that finds it busy can say
 //!   who has it ([`AppError::ServiceBusy`], [`OpsLock::holder`]).
+//! - **Who waited for whom.** A caller that waits for a key someone else
+//!   holds, to do something else with it (the user's Stop pressed while an
+//!   AI app is starting the service), is noted ([`OpsLock::waits_on`]), so
+//!   the holder's caller can learn its work was overtaken: an MCP job reads
+//!   `interrupted_by_user`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,7 +92,7 @@ impl Holder {
 }
 
 /// "being started", "being restarted"…, for an operation's verb.
-fn being(operation: &str) -> String {
+pub fn being(operation: &str) -> String {
     match operation {
         "stop" => "being stopped".to_string(),
         "force_stop" => "being force-stopped".to_string(),
@@ -126,6 +131,27 @@ pub struct OpsLock {
 struct Shared {
     held: Mutex<HashMap<String, Holder>>,
     released: Condvar,
+    /// The last [`WAITS_KEPT`] waits for someone else's key.
+    waits: Mutex<VecDeque<Wait>>,
+}
+
+/// How many [`Wait`]s are kept. The oldest is dropped past that.
+const WAITS_KEPT: usize = 100;
+
+/// A caller that had to wait for a key someone else held, to do something
+/// else with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    /// The key: `service:mysql`.
+    pub resource: String,
+    /// Who held it, doing what, since when.
+    pub holder: Holder,
+    /// Who waited.
+    pub waiter: Actor,
+    /// What the waiter came to do: `stop`.
+    pub operation: String,
+    /// When it started waiting, in milliseconds since the Unix epoch.
+    pub at: u64,
 }
 
 impl OpsLock {
@@ -151,6 +177,7 @@ impl OpsLock {
         };
 
         let mut held = lock(&self.inner.held);
+        let mut noted = false;
         loop {
             let taken = keys
                 .iter()
@@ -164,6 +191,10 @@ impl OpsLock {
             let now = Instant::now();
             if now >= deadline {
                 return Err(holder.busy(key));
+            }
+            if !noted {
+                noted = true;
+                self.note_wait(key, holder, &actor, operation);
             }
             held = self.wait(held, deadline - now);
         }
@@ -181,6 +212,37 @@ impl OpsLock {
     /// Who holds `key` right now, if anyone.
     pub fn holder(&self, key: &str) -> Option<Holder> {
         lock(&self.inner.held).get(key).cloned()
+    }
+
+    /// The waits for a key `holder` took at or after `from` (milliseconds
+    /// since the Unix epoch), oldest first: who came to do something else
+    /// with what `holder` was holding.
+    pub fn waits_on(&self, holder: &Actor, from: u64) -> Vec<Wait> {
+        lock(&self.inner.waits)
+            .iter()
+            .filter(|wait| wait.holder.actor == *holder && wait.holder.since >= from)
+            .cloned()
+            .collect()
+    }
+
+    /// Notes that `waiter` is waiting for `key`, held by `holder`, to do
+    /// `operation` — unless it came to do the same thing the holder is
+    /// doing (a second Start while one runs overtakes nothing).
+    fn note_wait(&self, key: &str, holder: &Holder, waiter: &Actor, operation: &str) {
+        if holder.operation == operation || holder.actor == *waiter {
+            return;
+        }
+        let mut waits = lock(&self.inner.waits);
+        if waits.len() == WAITS_KEPT {
+            waits.pop_front();
+        }
+        waits.push_back(Wait {
+            resource: key.to_string(),
+            holder: holder.clone(),
+            waiter: waiter.clone(),
+            operation: operation.to_string(),
+            at: now_ms(),
+        });
     }
 
     /// Waits for any key to be released, or for `timeout`. A waiter woken
@@ -369,6 +431,74 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(done.load(Ordering::SeqCst), 400);
+    }
+
+    fn claude() -> Actor {
+        Actor::Mcp {
+            client: "Claude Code".to_string(),
+        }
+    }
+
+    /// Waits until a thread is blocked waiting for a key, as `waits_on` or
+    /// the holder see it, up to a second.
+    fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The user's Stop pressed while an AI app starts the service: noted,
+    /// with both sides, for the AI app's job to find.
+    #[test]
+    fn a_wait_to_do_something_else_is_noted_against_the_holder() {
+        let ops = OpsLock::new();
+        let before = now_ms();
+        let guard = ops
+            .acquire(&["service:mysql"], claude(), "start", Mode::Try)
+            .unwrap();
+        let waiter = {
+            let ops = ops.clone();
+            std::thread::spawn(move || {
+                ops.acquire(&["service:mysql"], Actor::Ui, "stop", WAIT)
+                    .map(|_| ())
+            })
+        };
+        until(|| !ops.waits_on(&claude(), before).is_empty());
+        drop(guard);
+        assert!(waiter.join().unwrap().is_ok());
+
+        let waits = ops.waits_on(&claude(), before);
+        assert_eq!(waits.len(), 1, "noted once, however often it woke");
+        assert_eq!(waits[0].resource, "service:mysql");
+        assert_eq!(waits[0].holder.operation, "start");
+        assert_eq!(waits[0].waiter, Actor::Ui);
+        assert_eq!(waits[0].operation, "stop");
+        assert!(ops.waits_on(&Actor::Ui, before).is_empty());
+        assert!(ops.waits_on(&claude(), now_ms() + 1_000).is_empty());
+    }
+
+    /// A second Start while one runs overtakes nothing.
+    #[test]
+    fn a_wait_to_do_the_same_thing_is_not_noted() {
+        let ops = OpsLock::new();
+        let guard = ops
+            .acquire(&["service:mysql"], claude(), "start", Mode::Try)
+            .unwrap();
+        let waiter = {
+            let ops = ops.clone();
+            std::thread::spawn(move || {
+                ops.acquire(&["service:mysql"], Actor::Ui, "start", WAIT)
+                    .map(|_| ())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        drop(guard);
+        assert!(waiter.join().unwrap().is_ok());
+
+        assert!(ops.waits_on(&claude(), 0).is_empty());
     }
 
     #[test]

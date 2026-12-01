@@ -14,6 +14,12 @@
 //!   pull the same token, and the job can tell which: the user's is
 //!   `interrupted_by_user`.
 //!
+//! The user can also overtake a job without stopping it: press Stop while
+//! the AI app is starting a service, and the stop waits for the start, then
+//! undoes it. `ops_lock` notes that wait (`OpsLock::waits_on`), and the job
+//! reads `interrupted_by_user` too (TahapMCP-07). Either way the job says
+//! what the user did (`userAction`).
+//!
 //! Jobs live in memory only. A finished one is kept for [`KEPT_FOR`], then
 //! forgotten.
 
@@ -25,10 +31,11 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
+use super::changes;
 use super::tools::{self, ToolDef};
 use crate::services::activity::Actor;
 use crate::services::ctx::Ctx;
-use crate::services::ops_lock::actor_label;
+use crate::services::ops_lock::{OpsLock, Wait};
 use crate::services::progress::{Claim, Operations, Status};
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
@@ -56,7 +63,9 @@ pub enum JobStatus {
     Failed,
     /// Stopped through `cancel_job` (or by Rezure itself).
     Cancelled,
-    /// Stopped by the user, from Rezure's own window.
+    /// Stopped by the user, from Rezure's own window — or overtaken: the
+    /// user did something else with what it was working on while it ran
+    /// (`userAction` says what).
     InterruptedByUser,
 }
 
@@ -79,6 +88,9 @@ pub struct JobView {
     pub error: Option<String>,
     /// Who stopped it, in words, when it was stopped.
     pub stopped_by: Option<String>,
+    /// What the user did to it from Rezure, when they stopped or overtook
+    /// it. Ask them before doing it again.
+    pub user_action: Option<String>,
 }
 
 /// How a finished job ended.
@@ -88,6 +100,8 @@ struct Finished {
     error: Option<String>,
     stopped_by: Option<Actor>,
     at: Instant,
+    /// When, in milliseconds since the Unix epoch.
+    at_ms: u64,
 }
 
 /// One job.
@@ -95,10 +109,13 @@ pub struct Job {
     id: String,
     session: String,
     tool: &'static str,
+    /// Who it runs for: the AI app.
+    actor: Actor,
     cancellable: bool,
     started_at: u64,
     claim: Claim,
     operations: Operations,
+    ops: OpsLock,
     finished: Mutex<Option<Finished>>,
     done: watch::Sender<bool>,
 }
@@ -110,6 +127,46 @@ impl Job {
 
     pub fn is_finished(&self) -> bool {
         lock(&self.finished).is_some()
+    }
+
+    /// Who it runs for.
+    pub fn actor(&self) -> &Actor {
+        &self.actor
+    }
+
+    /// The user's first move on what this job held while it held it: a
+    /// Stop pressed during its start, say. Only what the user waited for
+    /// counts — the supervisor or another app waiting is no interruption.
+    fn overtaken(&self, finished_at: Option<u64>) -> Option<Wait> {
+        self.ops
+            .waits_on(&self.actor, self.started_at)
+            .into_iter()
+            .find(|wait| {
+                wait.waiter == Actor::Ui && finished_at.is_none_or(|end| wait.holder.since <= end)
+            })
+    }
+
+    /// Its status and what the user did to it, given how it ended.
+    fn standing(&self, finished: Option<&Finished>) -> (JobStatus, Option<String>) {
+        let Some(done) = finished else {
+            // Still running: it may already be overtaken, and says so.
+            return (
+                JobStatus::Running,
+                self.overtaken(None).map(|wait| overtaken_words(&wait)),
+            );
+        };
+        if done.status == JobStatus::InterruptedByUser {
+            return (
+                done.status,
+                Some("pressed Cancel on it in Rezure's window.".to_string()),
+            );
+        }
+        match self.overtaken(Some(done.at_ms)) {
+            Some(wait) if done.status != JobStatus::Cancelled => {
+                (JobStatus::InterruptedByUser, Some(overtaken_words(&wait)))
+            }
+            _ => (done.status, None),
+        }
     }
 
     /// Waits until it's finished, or `timeout`. Whether it finished.
@@ -128,12 +185,11 @@ impl Job {
 
     pub fn view(&self) -> JobView {
         let finished = lock(&self.finished);
+        let (status, user_action) = self.standing(finished.as_ref());
         JobView {
             job_id: self.id.clone(),
             tool: self.tool.to_string(),
-            status: finished
-                .as_ref()
-                .map_or(JobStatus::Running, |done| done.status),
+            status,
             cancellable: self.cancellable,
             started_at: self.started_at,
             progress: if finished.is_none() {
@@ -146,7 +202,14 @@ impl Job {
             stopped_by: finished
                 .as_ref()
                 .and_then(|done| done.stopped_by.as_ref())
-                .map(actor_label),
+                .map(|by| {
+                    if *by == self.actor {
+                        "you, with cancel_job".to_string()
+                    } else {
+                        changes::who(by)
+                    }
+                }),
+            user_action,
         }
     }
 
@@ -155,11 +218,29 @@ impl Job {
     pub fn outcome(&self) -> Option<Result<Value, String>> {
         let finished = lock(&self.finished);
         let done = finished.as_ref()?;
-        Some(match (&done.result, done.status) {
+        let (status, user_action) = self.standing(Some(done));
+        Some(match (&done.result, status) {
+            // It did what it was asked, and then the user undid it: the
+            // result stands, with what the user did beside it.
+            (Some(result), JobStatus::InterruptedByUser) => {
+                let mut result = match result.clone() {
+                    Value::Object(fields) => fields,
+                    other => Map::from_iter([("result".to_string(), other)]),
+                };
+                result.insert(
+                    "interruptedByUser".to_string(),
+                    Value::String(format!(
+                        "The user {} Don't do it again without asking them.",
+                        user_action.as_deref().unwrap_or("stepped in from Rezure.")
+                    )),
+                );
+                Ok(Value::Object(result))
+            }
             (Some(result), _) => Ok(result.clone()),
             (None, JobStatus::InterruptedByUser) => Err(format!(
-                "{} - stopped by the user from Rezure. Don't start it again without asking them.",
-                done.error.as_deref().unwrap_or("stopped")
+                "{} - the user {} Don't start it again without asking them.",
+                done.error.as_deref().unwrap_or("stopped"),
+                user_action.as_deref().unwrap_or("stopped it from Rezure.")
             )),
             (None, _) => Err(done
                 .error
@@ -210,9 +291,42 @@ impl Job {
             error,
             stopped_by,
             at: Instant::now(),
+            at_ms: now_ms(),
         });
         self.done.send_replace(true);
     }
+}
+
+/// What the user did to a job's resource while it held it, in words:
+/// "asked to stop mysql from Rezure while this job was starting it; …".
+fn overtaken_words(wait: &Wait) -> String {
+    let what = match wait.resource.split_once(':') {
+        Some(("service", id)) => id.to_string(),
+        Some((_, rest)) => rest.replacen('@', " ", 1),
+        None => wait.resource.clone(),
+    };
+    format!(
+        "asked to {} {what} from Rezure while this job was {} it; Rezure did that as soon as \
+         the job let go.",
+        wait.operation.replace('_', " "),
+        gerund(&wait.holder.operation)
+    )
+}
+
+/// "starting", "stopping", "installing"…, for an operation's verb.
+fn gerund(operation: &str) -> String {
+    match operation {
+        "stop" => "stopping".to_string(),
+        "force_stop" => "force-stopping".to_string(),
+        other => format!("{}ing", other.trim_end_matches('e')),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Every job, across sessions. A cheap handle: one per running server,
@@ -237,6 +351,20 @@ impl Jobs {
         args: Map<String, Value>,
         actor: Actor,
     ) -> Arc<Job> {
+        self.start_with_roots(ctx, session, tool, args, actor, Vec::new())
+    }
+
+    /// [`Jobs::start`], with the AI app's workspace folders for a tool that
+    /// takes a `project` (see `roots`).
+    pub fn start_with_roots(
+        &self,
+        ctx: &Ctx,
+        session: &str,
+        tool: &'static ToolDef,
+        args: Map<String, Value>,
+        actor: Actor,
+        roots: Vec<String>,
+    ) -> Arc<Job> {
         self.prune_at(Instant::now());
         let id = uuid::Uuid::new_v4().to_string();
         let claim = Claim::new(id.clone());
@@ -244,13 +372,12 @@ impl Jobs {
             id: id.clone(),
             session: session.to_string(),
             tool: tool.name,
+            actor: actor.clone(),
             cancellable: tool.job == JobKind::Cancellable,
-            started_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis() as u64)
-                .unwrap_or(0),
+            started_at: now_ms(),
             claim: claim.clone(),
             operations: ctx.operations.clone(),
+            ops: ctx.ops.clone(),
             finished: Mutex::new(None),
             done: watch::Sender::new(false),
         });
@@ -260,14 +387,16 @@ impl Jobs {
         let jobs = self.clone();
         let session = session.to_string();
         let running = tokio::task::spawn_blocking(move || {
+            let me = actor.clone();
             (tool.run)(&tools::Call {
                 ctx: &run_ctx,
                 actor,
                 args: &args,
                 session: &session,
                 jobs: &jobs,
+                roots: &roots,
             })
-            .map_err(|err| err.to_string())
+            .map_err(|err| changes::error_message(&err, &me))
         });
         let finishing = Arc::clone(&job);
         tokio::spawn(async move {
@@ -369,6 +498,7 @@ mod tests {
         job: JobKind::Long,
         input_schema: schema,
         run: quick,
+        summary: None,
     };
 
     static SLOW: ToolDef = ToolDef {
@@ -379,6 +509,7 @@ mod tests {
         job: JobKind::Cancellable,
         input_schema: schema,
         run: slow,
+        summary: None,
     };
 
     fn ctx() -> Ctx {
@@ -441,7 +572,7 @@ mod tests {
         let view = job.view();
         assert_eq!(view.status, JobStatus::Cancelled);
         assert!(view.error.unwrap().contains("cancelled"));
-        assert!(view.stopped_by.unwrap().contains("Claude Code"));
+        assert_eq!(view.stopped_by.as_deref(), Some("you, with cancel_job"));
         // Finished: nothing left to cancel.
         assert!(job.cancel(mcp()).is_err());
     }
@@ -458,9 +589,128 @@ mod tests {
         assert!(ctx.operations.cancel(job.id(), Actor::Ui));
 
         assert!(job.wait(Duration::from_secs(5)).await);
-        assert_eq!(job.view().status, JobStatus::InterruptedByUser);
+        let view = job.view();
+        assert_eq!(view.status, JobStatus::InterruptedByUser);
+        assert!(view.user_action.unwrap().contains("pressed Cancel"));
+        assert_eq!(view.stopped_by.as_deref(), Some("the user, in Rezure"));
         let message = job.outcome().unwrap().unwrap_err();
-        assert!(message.contains("stopped by the user"), "{message}");
+        assert!(message.contains("the user pressed Cancel"), "{message}");
+        assert!(message.contains("without asking them"), "{message}");
+    }
+
+    /// A start stand-in: holds `service:mysql` like `lifecycle::start` would
+    /// for `rounds` × 10 ms.
+    fn starts(call: &tools::Call<'_>) -> Result<Value, AppError> {
+        let _held = call.ctx.ops.acquire(
+            &["service:mysql"],
+            call.actor.clone(),
+            "start",
+            crate::services::ops_lock::Mode::Try,
+        )?;
+        let rounds = call
+            .args
+            .get("rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(30);
+        std::thread::sleep(Duration::from_millis(10 * rounds));
+        Ok(json!({ "status": "running" }))
+    }
+
+    static STARTS: ToolDef = ToolDef {
+        name: "test_start",
+        title: "start",
+        description: "start",
+        meta: ToolMeta::manage(),
+        job: JobKind::Long,
+        input_schema: schema,
+        run: starts,
+        summary: None,
+    };
+
+    /// The user acting on mysql while the job holds it, from another thread
+    /// as the UI would: waits, then does it.
+    fn user_does(ctx: &Ctx, operation: &'static str) -> std::thread::JoinHandle<()> {
+        let ops = ctx.ops.clone();
+        std::thread::spawn(move || {
+            let _held = ops
+                .acquire(
+                    &["service:mysql"],
+                    Actor::Ui,
+                    operation,
+                    crate::services::ops_lock::Mode::Wait(Duration::from_secs(5)),
+                )
+                .unwrap();
+        })
+    }
+
+    /// The user presses Stop while the AI app is starting MySQL: the start
+    /// goes through, the stop right after it, and the job reads as
+    /// interrupted, saying what the user did.
+    #[tokio::test]
+    async fn a_user_action_waiting_on_the_job_interrupts_it() {
+        let ctx = ctx();
+        let jobs = Jobs::new();
+        let job = jobs.start(&ctx, "s-1", &STARTS, rounds(30), mcp());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let user = user_does(&ctx, "stop");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Still running, and already says so.
+        let view = job.view();
+        assert_eq!(view.status, JobStatus::Running);
+        assert!(view.user_action.is_some());
+
+        assert!(job.wait(Duration::from_secs(5)).await);
+        user.join().unwrap();
+        let view = job.view();
+        assert_eq!(view.status, JobStatus::InterruptedByUser);
+        assert_eq!(
+            view.user_action.as_deref(),
+            Some(
+                "asked to stop mysql from Rezure while this job was starting it; Rezure did \
+                 that as soon as the job let go."
+            )
+        );
+        // What it did still stands in the answer, with the user's move
+        // beside it.
+        let answer = job.outcome().unwrap().unwrap();
+        assert_eq!(answer["status"], "running");
+        assert!(answer["interruptedByUser"]
+            .as_str()
+            .unwrap()
+            .starts_with("The user asked to stop mysql"));
+    }
+
+    /// The user pressing Start too while the AI app starts it changes
+    /// nothing the job did.
+    #[tokio::test]
+    async fn the_user_doing_the_same_thing_is_no_interruption() {
+        let ctx = ctx();
+        let jobs = Jobs::new();
+        let job = jobs.start(&ctx, "s-1", &STARTS, rounds(20), mcp());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let user = user_does(&ctx, "start");
+
+        assert!(job.wait(Duration::from_secs(5)).await);
+        user.join().unwrap();
+        let view = job.view();
+        assert_eq!(view.status, JobStatus::Succeeded);
+        assert!(view.user_action.is_none());
+        assert_eq!(job.outcome(), Some(Ok(json!({ "status": "running" }))));
+    }
+
+    /// The user stopping it after the job is over is just a change (it's
+    /// in `changes`), not an interruption.
+    #[tokio::test]
+    async fn a_user_action_after_the_job_is_no_interruption() {
+        let ctx = ctx();
+        let jobs = Jobs::new();
+        let job = jobs.start(&ctx, "s-1", &STARTS, rounds(1), mcp());
+        assert!(job.wait(Duration::from_secs(5)).await);
+
+        user_does(&ctx, "stop").join().unwrap();
+
+        assert_eq!(job.view().status, JobStatus::Succeeded);
     }
 
     #[tokio::test]

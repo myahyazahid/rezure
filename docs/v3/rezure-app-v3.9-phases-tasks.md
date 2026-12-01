@@ -823,26 +823,57 @@ menemukan lalu menghentikan operasi berdasarkan id sampai operasinya selesai.
 dengan data basi. Antrean operasi, `Actor`, dan aliran aktivitas sudah tersedia dari v3.8. Tahap ini
 meneruskannya ke AI.
 
-- [ ] **Field `changes` di setiap hasil tool** (`services::mcp::changes`). Isinya aktivitas oleh
+- [x] **Field `changes` di setiap hasil tool** (`services::mcp::changes`). Isinya aktivitas oleh
       pelaku *lain* (user, supervisor, atau aplikasi AI lain) sejak panggilan terakhir sesi ini,
       diambil dengan `activity.after(seq)` (setiap sesi menyimpan `seq` terakhir, bukan waktu, lihat
       TahapFND-03). Contoh: "user menghentikan MySQL dari Rezure 12 detik lalu" atau "supervisor
       me-restart php-cgi setelah crash". Ini yang paling bisa diandalkan, karena langsung masuk ke
       konteks model. Maksimal 20 entri, sisanya diringkas. Ditambahkan di satu titik di `server`,
       jadi berlaku untuk semua tool.
-- [ ] **Resource `rezure://status`** (ringkasan yang sama dengan `get_status`) dan langganannya.
+- [x] **Resource `rezure://status`** (ringkasan yang sama dengan `get_status`) dan langganannya.
       Rezure mengirim `notifications/resources/updated` saat aliran aktivitas mencatat perubahan
       status, untuk aplikasi AI yang mendukungnya. Digabung per jendela pendek supaya tidak
       membanjiri client.
-- [ ] **Job yang dihentikan user** (misalnya user menekan Stop saat AI sedang start, atau batal
+- [x] **Job yang dihentikan user** (misalnya user menekan Stop saat AI sedang start, atau batal
       install di UI) berstatus `interrupted_by_user`, lengkap dengan aksi user-nya.
-- [ ] `AppError::ServiceBusy` dari v3.8 diterjemahkan menjadi pesan yang jelas untuk AI, memakai
+- [x] `AppError::ServiceBusy` dari v3.8 diterjemahkan menjadi pesan yang jelas untuk AI, memakai
       `by` dan `since`, misalnya "MySQL sedang di-stop oleh user dari Rezure (3 detik lalu). Tunggu,
       atau tanyakan ke user."
-- [ ] Unit test: `changes` hanya berisi pelaku lain, tidak dobel di dua panggilan berturut-turut,
+- [x] Unit test: `changes` hanya berisi pelaku lain, tidak dobel di dua panggilan berturut-turut,
       dipangkas di 20, aksi client A muncul di `changes` client B, dan `ServiceBusy` → pesan AI.
 
 **Selesai bila:** test lolos.
+
+### Hasil TahapMCP-07 (2026-12-01)
+
+`cargo test --lib`: 945 lolos (26 test baru). `cargo clippy --all-targets -D warnings` dan
+`cargo fmt` bersih. Tidak ada perubahan frontend dan tidak ada tes manual yang dibutuhkan tahap ini.
+
+| Bagian | Isi |
+|---|---|
+| `Activity` | `last_seq()` (kursor "mulai dari sekarang") dan `subscribe()` (`watch` berisi `seq` terbaru, dikirim di bawah lock stream sehingga tidak pernah mundur). Payload `activity://new` tidak berubah |
+| `changes::Cursor` | Satu per sesi, dimulai di ujung stream saat sesi tersambung: aktivitas sebelum sesi (misalnya user menyalakan MCP) bukan berita. `take(activity, me)` membaca `after(seq)`, memajukan kursor melewati **semua** entri (termasuk milik sendiri, jadi tidak ada yang dobel), lalu membuang entri dengan aktor yang sama. Diambil di bawah lock kursor, jadi dua panggilan paralel di satu sesi tidak melaporkan entri yang sama |
+| Field `changes` | Dihitung di `call_tool` **setelah** tool selesai (perubahan pihak lain selama panggilan juga berita), di satu titik untuk semua tool, termasuk tool yang ditolak atau tidak dikenal. Hanya muncul kalau ada isinya. Bentuknya `{ items: [{ text, by, action, target, domain, ok, error?, detail?, secondsAgo }], earlier? }`. `items` maksimal 20 terbaru, sisanya dihitung per pelaku di `earlier` ("5 earlier changes not listed: 3 by …, 2 by …"), begitu juga entri yang sudah terbuang dari stream (lebih dari 500 sejak panggilan terakhir). Hasil yang gagal (`isError`) membawanya sebagai blok teks kedua. Semuanya lewat `redact` |
+| Pelaku dalam kata-kata | `changes::who`: "the user, in Rezure", "Rezure's supervisor (automatic restart after a crash)", "Rezure, while it was starting up", "<client> (another AI app, over MCP)". `ops_lock::actor_label` ("you, from Rezure") ditulis untuk UI dan menyesatkan kalau dibaca AI, jadi tidak dipakai di output MCP. `stoppedBy` di job juga diganti: "you, with cancel_job" atau `who` |
+| `rezure://status` | Isinya `status::summary` (modul baru, fungsi baca): level, service ter-install yang tidak disembunyikan beserta siapa yang sedang mengoperasikannya, versi aktif PHP/Node/Composer/PostgreSQL, profil database aktif, dev server yang jalan, share, dan job MCP yang jalan dari semua sesi. **`get_status` di TahapMCP-08 memakai fungsi yang sama** |
+| Langganan status | Capability `resources.subscribe`. Client lama: `resources/subscribe` (hanya `rezure://status`, URI lain ditolak dengan `invalid_params`) dan `unsubscribe`, lalu `follow_status` per sesi mengirim `notifications/resources/updated` lewat `Peer`. Client 2026-07-28: `accepted_subscription_filter` hanya menerima `rezure://status`, dan `listen` mengirim lewat `SubscriptionSink`. Keduanya memakai `changes::StatusWatch`: menunggu entri baru, lalu jendela 750 ms, lalu satu notifikasi kalau ada entri yang domainnya mengubah status (`affects_status`: bukan `Projects`, `Connections`, `Databases`, `Hosts`, `Support`). Aman dibatalkan di `select!` (tidak ada yang ditandai terbaca sebelum jendela selesai) |
+| `interrupted_by_user` | Dua jalur. (1) Tombol Cancel di UI (sudah ada sejak TahapMCP-06), sekarang dengan `userAction` "pressed Cancel on it in Rezure's window." (2) **Disusul user**: `ops_lock` mencatat setiap pemanggil yang harus menunggu kunci milik aktor lain untuk operasi yang **berbeda** (`OpsLock::waits_on`, 100 terakhir). Contoh: user menekan Stop saat AI sedang start MySQL. Stop menunggu start selesai lalu menjalankannya, dan job AI (yang kini menyimpan aktor dan `OpsLock`) membaca `interrupted_by_user` dengan `userAction` "asked to stop mysql from Rezure while this job was starting it; …". Start yang sama dari user tidak dihitung, begitu juga aksi user setelah job selesai (itu cukup lewat `changes`). Kalau job tetap berhasil, hasilnya tidak dibuang: jawaban tool membawa field `interruptedByUser` di samping hasilnya |
+| `ServiceBusy` untuk AI | `changes::error_message` dipakai di `server::execute` dan `Jobs::start`. Contoh: "MySQL is being stopped by the user, in Rezure (for 3s). Nothing was changed. Wait for it to finish, or ask the user." Pemegang dibaca balik dari `by` (`actor_label`), dengan saran per pelaku: supervisor ("bringing it back after a crash"), startup, AI lain, atau panggilan/job milik sesi itu sendiri (arahkan ke `list_jobs`). Kunci yang bukan service ditulis ulang (`install:php@8.4.1` → "php 8.4.1"). Error lain tidak berubah |
+
+**Batasan yang diterima:** `changes` membedakan pelaku dari `Actor`, yang untuk MCP hanya berisi nama
+client. Dua sesi dari aplikasi yang sama (dua jendela Claude Code) tidak saling melihat perubahannya
+di `changes`. Job yang mulai atau selesai tanpa mencatat aktivitas tidak memicu update
+`rezure://status` (install mencatat aktivitas di akhir, jadi yang penting tetap terkirim).
+
+**Test:** `changes` hanya pelaku lain, tidak dobel, tidak memuat yang sebelum sesi, aksi aplikasi
+sendiri tidak dilaporkan balik, aksi Claude Code muncul di `changes` Cursor, dipangkas di 20 dengan
+hitungan per pelaku, entri yang terbuang tetap dihitung, `changes` sebagai teks di hasil error,
+`ServiceBusy` → pesan AI (via server dan unit), ringkasan status lengkap, langganan lama (belum
+berlangganan tidak dapat apa-apa, burst jadi satu update, domain yang tidak relevan diabaikan, URI
+lain ditolak), langganan 2026-07-28 lewat `subscriptions/listen`, `StatusWatch` menggabungkan burst,
+`ops_lock` mencatat tunggu yang beda operasi dan mengabaikan yang sama, job disusul Stop user menjadi
+`interrupted_by_user` (sudah terlihat saat masih jalan), Start yang sama dan Stop setelah job selesai
+bukan interupsi.
 
 ## TahapMCP-08 — Tool Level 1 (baca)
 
@@ -868,25 +899,25 @@ samping (aturan target v3.8 nomor 4, dan aturan target v3.9 nomor 2).
 | `get_job`, `list_jobs` | Status job | `mcp::jobs` (TahapMCP-06) |
 | `storage_paths` | Lokasi folder Rezure | `utils::paths` |
 
-- [ ] Implementasi setiap tool di `services::mcp::tools`. Output berupa JSON terstruktur yang sudah
+- [x] Implementasi setiap tool di `services::mcp::tools`. Output berupa JSON terstruktur yang sudah
       diolah, bukan dump mentah, supaya AI tidak perlu menebak.
-- [ ] `services::mcp::roots`: parameter `project` di semua tool bersifat opsional kalau aplikasi AI
+- [x] `services::mcp::roots`: parameter `project` di semua tool bersifat opsional kalau aplikasi AI
       mengirim *roots*. Folder workspace dicocokkan dengan path project Rezure (termasuk project
       yang di-link dari luar Rezure home), memakai normalisasi path dari `projects::resolve`. Kalau
       tidak ada yang cocok, atau ada lebih dari satu yang cocok, tool menjawab dengan daftar
       pilihan, bukan menebak.
-- [ ] `read_log`: parameter `source` diambil dari daftar sumber `logs::sources` (bukan path
+- [x] `read_log`: parameter `source` diambil dari daftar sumber `logs::sources` (bukan path
       bebas), `project` (harus project yang terdaftar), `lines` (maksimal 300, default 100), dan
       `level` opsional (misalnya hanya error). Yang dibaca ditentukan Rezure, bukan oleh AI.
-- [ ] `inspect_db_dir`: path harus folder yang ada. Yang dibaca hanya `my.ini`/`my.cnf`, dan isinya
+- [x] `inspect_db_dir`: path harus folder yang ada. Yang dibaca hanya `my.ini`/`my.cnf`, dan isinya
       tidak dikembalikan utuh, hanya nilai yang relevan. Tetap lewat `redact` (`my.ini` bisa memuat
       `password=`).
-- [ ] Password dari `services::secrets` tidak pernah keluar lewat tool baca. Tool Level 3 yang
+- [x] Password dari `services::secrets` tidak pernah keluar lewat tool baca. Tool Level 3 yang
       memang mengurus password (TahapMCP-10) hanya *menyetel* password, tidak *membacanya*.
-- [ ] Semua parameter yang merujuk ke objek Rezure (project, profil, service, versi) melewati
+- [x] Semua parameter yang merujuk ke objek Rezure (project, profil, service, versi) melewati
       resolver dari TahapFND-06. Nilai yang tidak dikenal ditolak dengan pesan yang menyebut
       pilihan yang valid. Pesan ini diteruskan apa adanya ke AI.
-- [ ] Unit test: pencocokan roots (cocok, tidak cocok, ganda, project link), `read_log` menolak
+- [x] Unit test: pencocokan roots (cocok, tidak cocok, ganda, project link), `read_log` menolak
       project dan sumber tidak dikenal, `lines` dibatasi, `list_projects` tidak memicu reload nginx
       (lewat `Hosting` palsu di `Ctx::for_test`), `list_db_connections` tanpa password, dan semua
       tool di tabel punya `readOnlyHint: true` dan `min_level` L1.
@@ -894,12 +925,78 @@ samping (aturan target v3.8 nomor 4, dan aturan target v3.9 nomor 2).
 **Selesai bila:** test lolos, dan di app (lewat `rezure-mcp.exe` dari Claude Code) `get_status`,
 `list_projects`, dan `read_log` mengembalikan data yang benar di Read-only.
 
+### Hasil TahapMCP-08 (2026-12-01)
+
+`cargo test --lib`: 968 lolos (23 test baru). `cargo clippy --all-targets -D warnings` dan
+`cargo fmt` bersih. **Tes manual di app (Claude Code → `rezure-mcp.exe` → `get_status`,
+`list_projects`, `read_log` di Read-only) belum dijalankan.**
+
+**Struktur:** `tools.rs` tetap berisi `Call`, `ToolDef`, `REGISTRY`, schema, dan helper argumen
+(`string_arg`, `optional_string`, `optional_u64`, `project_arg`). Isi tool Level 1 di
+`tools/read.rs`, dan test di `tools/tests.rs`. Empat tool pertama di `REGISTRY` (`storage_paths`,
+`get_job`, `list_jobs`, `cancel_job`) sengaja tidak dipindah, karena test server mengambilnya per
+indeks (dijaga test `the_job_tools_keep_their_places`).
+
+| Tool | Memanggil | Catatan |
+|---|---|---|
+| `get_status` | `status::summary` (TahapMCP-07) | Sama persis dengan `rezure://status` |
+| `list_projects` | `projects::list` | Bukan `refresh_and_list`: test memastikan `Hosting` palsu hanya menerima `scan`. Output dibentuk ulang (URL, docroot, framework, `serve`, port dev server, linked/missing, pin PHP/Node, `stack` dari `project_stack`), tanpa field khusus UI (`openCount`, dll.) |
+| `diagnose_project` | `doctor::check_project` | `project` opsional lewat roots |
+| `run_doctor` | `doctor::machine` | `JobKind::Long` dan `openWorldHint` (cek TLS memakai jaringan) |
+| `list_php_versions` | `php::list`, `php_ext_toggle::status_for`, `php_path::status`, `ca_bundle::status` | Extension bawaan per versi (`enabled`/`disabled`, hanya yang DLL-nya ada). **Cek TLS tidak di sini** (butuh jaringan dan menjalankan PHP), tapi di `run_doctor`, dan jawaban menyebutnya. Bagian yang gagal dibaca menjadi `{ error }`, bukan menggagalkan semuanya |
+| `list_available_versions` | `php_catalog`, `mariadb_catalog`, `node_catalog`, `composer_catalog` (`list(false)`, async lewat `Handle::block_on` di thread blocking), `postgres_catalog::list`, `msi::localdb_releases` | Parameter `runtime` opsional (enum). Tanpa itu semua runtime, jadi `JobKind::Long` + `openWorldHint`. Baris diringkas (versi, branch/LTS/major, tanggal, `latest`, `installed`, `active`), tanpa URL download dan checksum. Katalog yang gagal diambil menjadi `{ error }` untuk runtime itu saja. Catatan: `list(false)` boleh menulis cache katalog, sama seperti halaman Switch, tanpa mengubah state Rezure |
+| `list_db_profiles` | `db_profiles::{list, active, detect}` | |
+| `inspect_db_dir` | `db_profiles::inspect_dir` | Path wajib. Validasi folder ada di `inspect_dir` (TahapMCP-02). Hasil lewat `redact` di server |
+| `database_info` | `database::{server_info, list_databases}` | DSN tanpa password (dari `server_info`). Server mati → `databases: { error }`, info server tetap ada |
+| `localdb_health` | `localdb_health::check` | |
+| `port_holder` | `ports::holder` | Port 1–65535 (selain itu ditolak). `rezureMayFreeIt` hanya untuk `HolderKind::Rezure`, sesuai `free_port` terbatas (TahapMCP-02) |
+| `list_db_connections` | `connections::list` | `Connection` memang tidak punya field password (password ada di Credential Manager), hanya `hasPassword`. Test berjalan pada koneksi tersimpan di mesin, jadi pesan gagalnya hanya menyebut path field, tidak mencetak isinya |
+| `list_project_templates` | `scaffold::TEMPLATES`, `frameworks::registry().catalog()` | Bukan `projects::framework_catalog()`, karena fungsi itu memindai project |
+| `read_log` | `logs::{resolve_source, backlog, sources}` | Lihat di bawah |
+
+**`read_log`:** `source` dicocokkan lewat `logs::resolve_source` (id atau nama, tidak dikenal →
+`InvalidChoice` dengan daftar sumber). Tanpa `source`, log project adalah output dev server-nya
+(`dev-<id>`): `project` di-resolve dulu (harus project terdaftar), lalu sumbernya. Tanpa keduanya:
+pakai roots kalau ada, kalau tidak error "say which log" dengan daftar sumber. `lines` default 100,
+maksimal 300 (nilai lebih besar dipangkas, bukan ditolak). `level` (`info`/`warn`/`error`) adalah
+level minimum: buffer dibaca penuh (1.000 baris), disaring, lalu diambil `lines` terakhir.
+
+**Roots (`services::mcp::roots`):** server meminta roots hanya kalau tool punya properti `project`
+di schema-nya (`ToolDef::takes_project`, jadi tidak perlu field baru), argumen `project` tidak
+dikirim, client membuka dengan `initialize`, dan capability-nya menyebut `roots`. Client 2026-07-28
+tidak ditanya (request server→client dilarang, roots deprecated). Batas tunggu 3 detik, gagal atau
+lewat waktu berarti tanpa roots. URI `file://` diubah jadi path Windows (`url::Url::to_file_path`),
+URI lain dibuang. Folder diteruskan ke tool lewat `Call::roots` (juga untuk job,
+`Jobs::start_with_roots`). `roots::pick`: per folder, project yang memuatnya (yang terdalam), atau
+kalau tidak ada, project di dalamnya. Semua folder harus sepakat pada satu project. Perbandingan
+tanpa beda huruf besar/kecil, `/` sama dengan `\`, tanpa separator di akhir, dan memakai batas
+folder (`shop-api` bukan di dalam `shop`). Project link di luar `www` ikut dicocokkan. Tidak cocok
+atau lebih dari satu → `InvalidArgument { name: "project" }` dengan alasan dan daftar pilihan (untuk
+kasus ganda, hanya yang cocok).
+
+**Validasi argumen:** argumen dengan tipe salah ditolak (`"must be text"`, `"must be a whole
+number"`), bukan diabaikan. Teks kosong dihitung tidak ada. Semua objek Rezure lewat resolver yang
+sudah ada (`projects::resolve`, `logs::resolve_source`, daftar runtime), dan pesannya menyebut pilihan
+yang valid.
+
+**Test:** semua tool Level 1 `min_level` Read-only, `readOnlyHint`, tidak destruktif, tanpa
+persetujuan; hanya tool dengan `project` yang meminta roots; `list_projects` hanya `scan`;
+`get_status` berisi ringkasan; project tidak dikenal dan project yang tidak disebut (tanpa roots)
+ditolak dengan pilihan; roots menentukan project; `read_log` menolak sumber/project tidak dikenal,
+project tanpa dev server, dan panggilan tanpa keduanya; `lines` default dan dipangkas di 300;
+`level` menyaring; tipe argumen salah ditolak; `list_db_connections` tanpa field password;
+`port_holder` hanya angka 1–65535; runtime tidak dikenal ditolak; `inspect_db_dir` butuh path
+absolut; katalog diringkas; `roots::pick` (cocok, huruf/separator, folder di dalam project, prefix
+nama bukan folder, project link, root yang memuat satu project, tidak cocok, ganda, dua root satu
+project); URI roots → folder; end-to-end: roots dari client sampai ke tool, tidak ditanya saat
+`project` diberikan atau tool tanpa `project`, dan client tanpa roots tidak ditanya.
+
 ## TahapMCP-09 — Persetujuan aksi destruktif
 
 **Tujuan:** aksi destruktif di Level 2 hanya jalan kalau manusia menyetujuinya, untuk setiap
 panggilan.
 
-- [ ] `services::mcp::approval`:
+- [x] `services::mcp::approval`:
       1. Kalau aplikasi AI mendukung **elicitation MCP** (dari capability saat `initialize`),
          Rezure mengirim `elicitation/create`. Isinya ringkasan aksi dan dampaknya (misalnya "Drop
          database `shop_dev` (124 MB, 38 tabel)"). Pertanyaannya muncul di aplikasi AI.
@@ -908,22 +1005,88 @@ panggilan.
          untuk MCP, dan hanya muncul untuk aksi destruktif di Level 2.
       3. Tidak dijawab dalam 2 menit berarti ditolak. Hasil tool menyatakan "ditolak user" atau
          "waktu habis", supaya AI tidak mencoba ulang terus-menerus.
-- [ ] **Persetujuan tidak bisa diberikan oleh AI sendiri.** Tidak ada parameter seperti
+- [x] **Persetujuan tidak bisa diberikan oleh AI sendiri.** Tidak ada parameter seperti
       `confirm: true` di tool. Persetujuan hanya datang dari elicitation (dijawab manusia) atau dari
       dialog Rezure. Persetujuan berlaku untuk satu panggilan saja, tidak disimpan.
-- [ ] Ringkasan persetujuan dihitung dari kondisi nyata lewat fungsi baca (ukuran database, ukuran
+- [x] Ringkasan persetujuan dihitung dari kondisi nyata lewat fungsi baca (ukuran database, ukuran
       folder, versi yang masih dipakai), bukan teks generik. Kontrak: setiap tool destruktif
       memberi fungsi `summary(ctx, args) -> ApprovalSummary`. Isinya diisi di TahapMCP-10.
-- [ ] Command `respond_mcp_approval(id, allow)` dan dialog di frontend: nama client, aksi, ringkasan
+- [x] Command `respond_mcp_approval(id, allow)` dan dialog di frontend: nama client, aksi, ringkasan
       dampak, tombol Allow/Deny, hitung mundur 2 menit. Kalau Rezure tertutup ke tray, jendelanya
       dibuka.
-- [ ] Hasil persetujuan dicatat di riwayat (TahapMCP-04): tidak perlu / disetujui / ditolak / waktu
+- [x] Hasil persetujuan dicatat di riwayat (TahapMCP-04): tidak perlu / disetujui / ditolak / waktu
       habis.
-- [ ] Unit test (dengan client palsu): elicitation diterima/ditolak, fallback dialog saat client
+- [x] Unit test (dengan client palsu): elicitation diterima/ditolak, fallback dialog saat client
       tidak mendukung, waktu habis setelah 2 menit (jam palsu), L1 tetap `Deny` tanpa menanyakan
       persetujuan, L3 langsung `Allow`, dan argumen `confirm` dari AI diabaikan.
 
 **Selesai bila:** test lolos, dan dialog Rezure muncul dan bekerja untuk tool destruktif contoh.
+
+### Hasil TahapMCP-09 (2026-12-01)
+
+`cargo test --lib`: 986 lolos (18 test baru). `cargo clippy --all-targets -D warnings` (app dan
+jembatan) dan `cargo fmt --all --check` bersih. Frontend: `vue-tsc --build`, `npm run lint`,
+`vite build`, `npm run test:unit`, dan Prettier lolos. **Tes manual di app belum dijalankan.** Belum
+ada tool destruktif sungguhan (dibuat di TahapMCP-10), jadi dialog baru diuji lewat test server
+dengan tool destruktif contoh. Cek di app (dialog muncul, jendela dibawa ke depan dari tray,
+notifikasi Windows, hitung mundur, Allow/Deny) dilakukan bersama TahapMCP-10.
+
+**Tiga jalur, sesuai Hasil TahapMCP-01** (urutannya di `RezureServer::ask_approval`):
+
+| Client | Jalur | Detail |
+|---|---|---|
+| 2026-07-28 (tanpa `initialize`) dengan capability elicitation form (dari `_meta`) | MRTR | Panggilan pertama dijawab `InputRequiredResult` berisi satu elicitation (kunci `approval`) dan `requestState` = id dari `Approvals::hold`. Id itu hanya handle: Rezure menyimpan sesi, nama tool, argumen, dan batas waktu. Saat client memanggil ulang, `redeem` memeriksa semuanya dan menghapus handle (sekali pakai, apa pun hasilnya). Handle yang tidak dikenal, sudah dipakai, atau untuk sesi/tool/argumen lain → ditolak. Lewat waktu → `timed_out`. Ronde yang hanya bertanya **tidak** dicatat di riwayat dan tidak mengambil `changes` |
+| Lama (`initialize`) dengan elicitation form | `elicitation/create` | `create_elicitation_with_timeout(…, 2 menit)`. `ServiceError::Timeout` → `timed_out`. Error lain (client mengaku bisa tapi gagal) → turun ke dialog Rezure |
+| Lainnya | Dialog Rezure | `Approvals::open` + event `mcp://approval` + `ctx.ask_attention` (jendela `show`/`unminimize`/`set_focus`, keluar dari tray, plus notifikasi Windows lewat `tauri-plugin-notification`). Ditunggu sampai 2 menit. Pertanyaan selalu ditarik saat panggilan selesai, termasuk kalau aplikasi AI memutus koneksi di tengah jalan (guard `Withdraw` saat drop), lalu event `mcp://approval-settled` dikirim supaya jendela menutupnya |
+
+**Isi formnya:** satu kotak centang wajib `approve` ("Allow", default tidak dicentang), dengan pesan
+"<client> wants to: <aksi>\n<dampak>\n\nRezure asks for each call like this one because it can't be
+undone…" (lewat `redact`). **Hanya Accept dengan `approve: true` yang berarti setuju.** Decline,
+Cancel, Accept tanpa centang, atau jawaban yang rusak berarti ditolak. Dipilih kotak centang, bukan
+Accept polos, supaya tombol submit default di form aplikasi AI tidak bisa menyetujui tanpa
+disengaja.
+
+**Persetujuan tidak pernah dari AI:** keputusan hanya dibaca dari jawaban form atau dialog. Argumen
+tool tidak pernah dibaca untuk persetujuan (test mengirim `confirm`, `force`, `approved` dan tetap
+ditanya). Persetujuan berlaku untuk satu panggilan dan tidak disimpan. `approval::respond` hanya
+menerima `Actor::Ui`.
+
+**Ringkasan (`ApprovalSummary { action, impact }`):** field baru `ToolDef::summary: Option<SummaryFn>`
+(`fn(&Call) -> Result<ApprovalSummary, AppError>`), dijalankan di thread blocking sebelum bertanya.
+Kalau gagal (misalnya database tidak ada), panggilan langsung dijawab dengan error itu tanpa
+bertanya ke user, dan riwayat mencatat `not_needed`. Tool tanpa `summary` memakai nama dan
+argumennya sebagai cadangan. Isinya untuk tool sungguhan diisi di TahapMCP-10. Semua `ToolDef` yang
+ada diberi `summary: None`.
+
+**Pesan untuk AI:** ditolak → "The user declined: <aksi>. Nothing was changed. Don't try it again
+unless they ask you to." Waktu habis → "No one answered the approval for "<aksi>" within 2 minutes,
+so it wasn't done. Nothing was changed. Ask the user before trying again." Riwayat:
+`approved`/`denied`/`timed_out`/`not_needed` (kolom yang sudah ada sejak TahapMCP-04). Read-only
+tetap `Deny` tanpa bertanya, Full access langsung jalan (`not_needed`).
+
+**State:** `Approvals` (dialog yang menunggu + handle MRTR, memori saja) ada di `ctx.mcp`. `Signal`
+diubah dari tuple menjadi struct `{ level, approvals }`, jadi server dan command memakai objek yang
+sama tanpa state Tauri baru. `EventSink` mendapat method `ask_attention` (default kosong, jadi sink
+test tidak berubah). Instructions MCP ditambah dua baris (persetujuan dan `project` dari workspace).
+
+**Command dan frontend:** `pending_mcp_approvals` (untuk jendela yang dibuka/di-reload setelah
+pertanyaan diajukan) dan `respond_mcp_approval(id, allow)`. Snapshot `commands.txt` 145 → 147.
+Store `mcp` menyimpan antrean (`watchApprovals` mendengarkan kedua event lalu memuat yang sudah
+menunggu, `respondApproval`). Komponen `McpApprovalDialog.vue` dipasang sekali di `App.vue` di atas
+semua yang lain: nama client, aksi, dampak, nama tool, hitung mundur dari `expiresAt`, jumlah
+pertanyaan lain yang menunggu, tombol Deny dan Allow. Tidak ada Escape untuk menutup, supaya tidak
+ada jawaban tidak sengaja. Tidak dijawab sama dengan Deny, dan itu diputuskan backend.
+
+**Test:** form aplikasi AI disetujui (jalan, pertanyaan berisi ringkasan, `approved`), ditolak dan
+tidak dicentang (`denied`), dialog Rezure saat tidak ada form (event ask/settled, pertanyaan
+berisi client/tool/aksi/dampak), Deny di dialog, waktu habis (pertanyaan ditarik, `timed_out`), form
+yang gagal turun ke dialog, MRTR client 2026-07-28 disetujui dan ditolak (riwayat satu baris),
+`requestState` palsu ditolak tanpa bertanya, Read-only tidak bertanya, Full access tidak bertanya,
+argumen `confirm` diabaikan, ringkasan gagal tidak bertanya; unit: dialog dijawab sekali, hanya
+`Actor::Ui` yang bisa menjawab, dialog yang ditarik, handle MRTR sekali pakai untuk panggilan yang
+sama saja, handle kedaluwarsa, arti jawaban form, isi form. Timeout diuji dengan masa tunggu pendek
+yang bisa diatur di server (`approval_wait`), bukan jam palsu, karena `tokio` app tidak memakai
+feature `test-util`.
 
 ## TahapMCP-10 — Tool Level 2 dan Level 3
 
@@ -1243,9 +1406,9 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-04 | Selesai (tes manual di app belum) | `rmcp` 3.12 di atas named pipe per user (DACL user saja), `Signal` level di `Ctx`, redact, riwayat SQLite (1.000 baris), resources guide/machine/status, tool contoh `storage_paths`. MSRV 1.88 |
 | TahapMCP-05 | Selesai (cek jendela console di Claude Desktop/Cursor belum) | Crate workspace `mcp-bridge` (303 KB), overlapped I/O, cek pemilik pipe vs `rezureapp.exe`, fallback "not running"/"turned off", sidecar lewat `tauri.bundle.conf.json` + `npm run tauri:release` |
 | TahapMCP-06 | Selesai (tes manual di app belum) | `Claim` (id job = `operation_id`), `Operations` + `cancel_operation`, `CancelToken` mencatat pembatal (`interrupted_by_user`), `operation://finished`, tool `get_job`/`list_jobs`/`cancel_job`, tunggu 5 detik / 25 detik dengan progres, tombol Cancel + label "by client" di UI install |
-| TahapMCP-07 | Belum | |
-| TahapMCP-08 | Belum | |
-| TahapMCP-09 | Belum | |
+| TahapMCP-07 | Selesai | `changes` per sesi (kursor `seq`, maks 20 + hitungan), `status::summary` untuk `rezure://status` (dan nanti `get_status`), langganan lama + `subscriptions/listen` dengan jendela 750 ms, `interrupted_by_user` juga saat disusul aksi user (`OpsLock::waits_on`), `ServiceBusy` dalam kata-kata untuk AI |
+| TahapMCP-08 | Selesai (tes manual di app belum) | 14 tool baca di `tools/read.rs` (plus `get_job`/`list_jobs`/`storage_paths`), `services::mcp::roots` (`pick`, hanya client `initialize` dengan capability roots, 3 detik), `read_log` dengan `level` minimum dan batas 300, argumen bertipe salah ditolak |
+| TahapMCP-09 | Selesai (tes manual di app belum, menunggu tool destruktif di TahapMCP-10) | `approval` 3 jalur (MRTR dengan handle sekali pakai, `elicitation/create`, dialog Rezure + `ask_attention`), form kotak centang `approve`, 2 menit, `ToolDef::summary`, `pending_mcp_approvals`/`respond_mcp_approval`, `McpApprovalDialog.vue` |
 | TahapMCP-10 | Belum | |
 | TahapMCP-11 | Belum | |
 | TahapMCP-12 | Belum | |

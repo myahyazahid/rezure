@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::utils::sync::lock;
 
@@ -151,6 +152,9 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct Activity {
     inner: Arc<Mutex<Stream>>,
+    /// The last entry's [`Entry::seq`], for whoever waits for the next one
+    /// ([`Activity::subscribe`]): the MCP server's status updates.
+    newest: watch::Sender<u64>,
 }
 
 struct Stream {
@@ -180,6 +184,7 @@ impl Activity {
                 last_seq: 0,
                 last_at: 0,
             })),
+            newest: watch::Sender::new(0),
         }
     }
 
@@ -208,7 +213,21 @@ impl Activity {
             stream.entries.pop_front();
         }
         stream.entries.push_back(entry.clone());
+        // Under the stream's lock, so the numbers sent never go backwards.
+        self.newest.send_replace(entry.seq);
         entry
+    }
+
+    /// The last entry's [`Entry::seq`]: `0` before the first. A cursor
+    /// taken now, for [`Activity::after`] to give only what comes next.
+    pub fn last_seq(&self) -> u64 {
+        lock(&self.inner).last_seq
+    }
+
+    /// Wakes whoever holds it each time an entry is recorded, with the
+    /// newest [`Entry::seq`]. Several entries in a row may wake it once.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.newest.subscribe()
     }
 
     /// Every entry still kept that was recorded after `at` (milliseconds
@@ -305,6 +324,31 @@ mod tests {
         assert_eq!(targets(&activity.after(0)), ["php", "mariadb"]);
         // Numbering carries on past what was dropped.
         assert_eq!(activity.after(0)[1].seq, 3);
+    }
+
+    #[test]
+    fn last_seq_is_a_cursor_for_what_comes_next() {
+        let activity = Activity::new();
+        assert_eq!(activity.last_seq(), 0);
+        activity.record(change("nginx"));
+        let cursor = activity.last_seq();
+        activity.record(change("php"));
+
+        assert_eq!(cursor, 1);
+        assert_eq!(targets(&activity.after(cursor)), ["php"]);
+    }
+
+    #[test]
+    fn a_subscriber_hears_of_each_new_entry() {
+        let activity = Activity::new();
+        let mut newest = activity.subscribe();
+        assert!(!newest.has_changed().unwrap());
+
+        activity.record(change("nginx"));
+        activity.record(change("php"));
+
+        assert!(newest.has_changed().unwrap());
+        assert_eq!(*newest.borrow_and_update(), 2);
     }
 
     #[test]
