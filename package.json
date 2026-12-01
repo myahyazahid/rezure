@@ -16,6 +16,8 @@
     "lint:eslint": "eslint . --fix --cache",
     "format": "prettier --write --experimental-cli src/",
     "stage:binaries": "powershell -ExecutionPolicy Bypass -File scripts/stage-bundled-binaries.ps1",
+    "build:bridge": "powershell -ExecutionPolicy Bypass -File scripts/build-mcp-bridge.ps1",
+    "tauri:release": "npm run build:bridge && tauri build --config src-tauri/tauri.bundle.conf.json",
     "tauri": "tauri"
   },
   "dependencies": {

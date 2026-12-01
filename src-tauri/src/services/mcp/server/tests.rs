@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientConfig, ProtocolVersion,
-    ReadResourceRequestParams, ResourceContents,
+    CallToolRequestParams, CallToolResult, ClientConfig, NumberOrString, ProtocolVersion,
+    ReadResourceRequestParams, RequestMetaObject, ResourceContents,
 };
 use rmcp::service::{NotificationContext, RunningService};
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
@@ -46,6 +46,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         title: "read",
         description: "reads",
         meta: ToolMeta::read(),
+        job: JobKind::Quick,
         input_schema: schema,
         run: echo,
     },
@@ -54,6 +55,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         title: "manage",
         description: "manages",
         meta: ToolMeta::manage(),
+        job: JobKind::Quick,
         input_schema: schema,
         run: echo,
     },
@@ -62,6 +64,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         title: "destructive",
         description: "destroys",
         meta: ToolMeta::destructive(),
+        job: JobKind::Quick,
         input_schema: schema,
         run: echo,
     },
@@ -70,6 +73,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         title: "fails",
         description: "fails",
         meta: ToolMeta::read(),
+        job: JobKind::Quick,
         input_schema: schema,
         run: fails,
     },
@@ -78,6 +82,7 @@ static TEST_TOOLS: &[ToolDef] = &[
         title: "leaks",
         description: "returns secrets",
         meta: ToolMeta::read(),
+        job: JobKind::Quick,
         input_schema: schema,
         run: leaks,
     },
@@ -89,6 +94,7 @@ struct Client {
     name: &'static str,
     version: ProtocolVersion,
     list_changes: Arc<AtomicUsize>,
+    progress_seen: Arc<AtomicUsize>,
 }
 
 impl ClientHandler for Client {
@@ -102,12 +108,22 @@ impl ClientHandler for Client {
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.list_changes.fetch_add(1, Ordering::SeqCst);
     }
+
+    async fn on_progress(
+        &self,
+        _params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.progress_seen.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 struct Rig {
     ctx: Ctx,
     client: RunningService<RoleClient, Client>,
     list_changes: Arc<AtomicUsize>,
+    progress_seen: Arc<AtomicUsize>,
+    jobs: Jobs,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -123,21 +139,36 @@ async fn rig(level: Level) -> Rig {
 }
 
 async fn rig_with(level: Level, mode: ClientLifecycleMode, version: ProtocolVersion) -> Rig {
+    rig_on(TEST_TOOLS, level, mode, version).await
+}
+
+async fn rig_on(
+    tools: &'static [ToolDef],
+    level: Level,
+    mode: ClientLifecycleMode,
+    version: ProtocolVersion,
+) -> Rig {
     let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
     if level != Level::Off {
         mcp::set_access(&ctx, level, Actor::Ui).unwrap();
     }
     let (server_side, client_side) = tokio::io::duplex(64 * 1024);
-    let server = tokio::spawn(serve_with(
-        RezureServer::with_tools(ctx.clone(), TEST_TOOLS),
-        server_side,
-        CancellationToken::new(),
-    ));
+    let jobs = Jobs::new();
+    let mut server = RezureServer::with_tools(ctx.clone(), jobs.clone(), tools);
+    // Short waits, so a test sees a call outlast its wait in well under a
+    // second.
+    server.waits = Waits {
+        plain: Duration::from_millis(300),
+        with_progress: Duration::from_millis(1500),
+    };
+    let server = tokio::spawn(serve_with(server, server_side, CancellationToken::new()));
     let list_changes = Arc::new(AtomicUsize::new(0));
+    let progress_seen = Arc::new(AtomicUsize::new(0));
     let client = Client {
         name: "Claude Code",
         version,
         list_changes: list_changes.clone(),
+        progress_seen: progress_seen.clone(),
     }
     .serve_with_lifecycle(client_side, mode)
     .await
@@ -146,6 +177,8 @@ async fn rig_with(level: Level, mode: ClientLifecycleMode, version: ProtocolVers
         ctx,
         client,
         list_changes,
+        progress_seen,
+        jobs,
         server,
     }
 }
@@ -423,4 +456,198 @@ fn a_client_name_comes_from_the_request_first() {
         "Claude"
     );
     assert_eq!(client_name(None, None), UNNAMED_CLIENT);
+}
+
+// ------------------------------------------------------------------ jobs
+
+fn done_at_once(_call: &tools::Call<'_>) -> Result<Value, AppError> {
+    Ok(json!({ "installed": "8.4.1" }))
+}
+
+/// An install stand-in: reports progress under the job's claimed id, and
+/// runs `rounds` × 10 ms unless it's stopped first.
+fn installs(call: &tools::Call<'_>) -> Result<Value, AppError> {
+    let progress = call.ctx.progress(call.actor.clone());
+    let rounds = call
+        .args
+        .get("rounds")
+        .and_then(Value::as_u64)
+        .unwrap_or(1000);
+    for round in 0..rounds {
+        progress.step("downloading", Some((round * 100 / rounds) as u8), None);
+        progress.check_cancelled("installing PHP 8.4.1")?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(json!({ "installed": "8.4.1" }))
+}
+
+/// Two tools that run as jobs, plus the job tools themselves.
+static JOB_TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "test_quick_install",
+        title: "quick install",
+        description: "done at once",
+        meta: ToolMeta::manage(),
+        job: JobKind::Long,
+        input_schema: schema,
+        run: done_at_once,
+    },
+    ToolDef {
+        name: "test_install",
+        title: "install",
+        description: "takes a while",
+        meta: ToolMeta::manage(),
+        job: JobKind::Cancellable,
+        input_schema: schema,
+        run: installs,
+    },
+    tools::REGISTRY[1],
+    tools::REGISTRY[2],
+    tools::REGISTRY[3],
+];
+
+async fn job_rig() -> Rig {
+    rig_on(
+        JOB_TOOLS,
+        Level::Manage,
+        ClientLifecycleMode::Initialize,
+        ProtocolVersion::V_2025_11_25,
+    )
+    .await
+}
+
+impl Rig {
+    /// Calls `get_job` until `job_id` isn't running, or a few seconds pass.
+    async fn settled(&self, job_id: &str) -> Value {
+        for _ in 0..750 {
+            let view = self
+                .call("get_job", json!({ "job_id": job_id }))
+                .await
+                .structured_content
+                .unwrap();
+            if view["status"] != "running" {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{job_id} never finished");
+    }
+}
+
+#[tokio::test]
+async fn a_job_done_within_the_wait_answers_like_any_tool() {
+    let r = job_rig().await;
+
+    let result = r.call("test_quick_install", json!({})).await;
+
+    assert_eq!(result.is_error, Some(false));
+    let value = result.structured_content.unwrap();
+    assert_eq!(value, json!({ "installed": "8.4.1" }));
+    assert!(value.get("jobId").is_none());
+}
+
+#[tokio::test]
+async fn a_job_that_outlasts_the_wait_answers_with_its_id_and_is_followed_with_get_job() {
+    let r = job_rig().await;
+
+    let started = r
+        // ~3 s of work: longer than either wait (rmcp's client sends a
+        // progress token of its own, so the longer one applies).
+        .call("test_install", json!({ "rounds": 300 }))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started["cancellable"], true);
+    let job_id = started["jobId"].as_str().unwrap().to_string();
+    assert_eq!(started["progress"]["step"], "downloading");
+    // The operation the UI shows is the same one, under the same id.
+    assert!(r.ctx.operations.get(&job_id).is_some());
+
+    let done = r.settled(&job_id).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["result"], json!({ "installed": "8.4.1" }));
+
+    let listed = r
+        .call("list_jobs", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(listed["jobs"][0]["jobId"], job_id.as_str());
+}
+
+/// A client that sent a `progressToken` hears where the job is at while the
+/// call waits — and waits longer before falling back to a job id.
+#[tokio::test]
+async fn a_progress_token_brings_progress_notifications() {
+    let r = job_rig().await;
+    let Value::Object(args) = json!({ "rounds": 50 }) else {
+        unreachable!()
+    };
+    let mut request = CallToolRequestParams::new("test_install").with_arguments(args);
+    request.meta = Some(RequestMetaObject::with_progress_token(ProgressToken(
+        NumberOrString::Number(7),
+    )));
+
+    let result = r.client.call_tool(request).await.unwrap();
+
+    // 500 ms of work fits the longer wait: the result itself comes back.
+    assert_eq!(
+        result.structured_content.unwrap(),
+        json!({ "installed": "8.4.1" })
+    );
+    assert!(eventually(|| r.progress_seen.load(Ordering::SeqCst) > 0).await);
+}
+
+#[tokio::test]
+async fn cancel_job_stops_the_job() {
+    let r = job_rig().await;
+    let started = r
+        .call("test_install", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let job_id = started["jobId"].as_str().unwrap().to_string();
+
+    let cancelled = r.call("cancel_job", json!({ "job_id": job_id })).await;
+    assert_eq!(cancelled.is_error, Some(false));
+
+    let done = r.settled(&job_id).await;
+    assert_eq!(done["status"], "cancelled");
+    assert!(done["stoppedBy"].as_str().unwrap().contains("Claude Code"));
+}
+
+/// The install's Cancel button in Rezure pulls the job's own token: the AI
+/// app reads it as the user's doing.
+#[tokio::test]
+async fn a_job_stopped_from_rezure_reads_interrupted_by_user() {
+    let r = job_rig().await;
+    let started = r
+        .call("test_install", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let job_id = started["jobId"].as_str().unwrap().to_string();
+
+    assert!(r.ctx.operations.cancel(&job_id, Actor::Ui));
+
+    let done = r.settled(&job_id).await;
+    assert_eq!(done["status"], "interrupted_by_user");
+    assert_eq!(r.jobs.running().len(), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_job_id_lists_the_sessions_jobs() {
+    let r = job_rig().await;
+
+    let result = r.call("get_job", json!({ "job_id": "nope" })).await;
+
+    assert_eq!(result.is_error, Some(true));
+    assert!(text_of(&result).contains("nope"), "{}", text_of(&result));
+    let missing = r.call("get_job", json!({})).await;
+    assert!(
+        text_of(&missing).contains("job_id"),
+        "{}",
+        text_of(&missing)
+    );
 }

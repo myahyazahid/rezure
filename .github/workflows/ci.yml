@@ -80,13 +80,28 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # `--all`: the app and the MCP bridge (src-tauri/mcp-bridge).
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (MCP bridge)
+        run: cargo clippy -p rezure-mcp --all-targets -- -D warnings
 
       # Tests that need Node.js, a real PostgreSQL and the like are
       # `#[ignore]`d and don't run here.
       - name: Tests
         run: cargo test --lib
+
+      - name: Tests (MCP bridge)
+        run: cargo test -p rezure-mcp
+
+      # The built bridge against the app's MCP server, over a real pipe.
+      # `#[ignore]`d in a plain `cargo test` because it needs the bridge
+      # binary built first, which the step before does.
+      - name: Bridge end to end
+        run: |
+          cargo build -p rezure-mcp
+          cargo test --lib services::mcp::pipe::tests::the_bridge_reaches_the_server -- --ignored

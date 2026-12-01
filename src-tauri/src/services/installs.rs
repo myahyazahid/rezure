@@ -46,7 +46,11 @@ where
         "install",
         Mode::Try,
     )?;
-    let result = install(ctx.progress(actor.clone())).await;
+    let progress = ctx.progress(actor.clone());
+    let result = install(progress.clone()).await;
+    // So a progress bar for it closes, whoever started it (an install an AI
+    // app started shows in the UI too).
+    progress.finish(result.is_ok());
     drop(held);
     lifecycle::record(
         ctx,

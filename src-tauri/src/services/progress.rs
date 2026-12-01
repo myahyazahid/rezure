@@ -16,21 +16,32 @@
 //!
 //! Make one with [`Ctx::progress`](crate::services::ctx::Ctx::progress).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::services::activity::Actor;
 use crate::services::ctx::EventSink;
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
 
+/// Sent once an operation reported through [`Progress::finish`] is over,
+/// with its `operationId`, `actor` and whether it worked — so a page showing
+/// its progress can stop, whoever started it.
+pub const FINISHED_EVENT: &str = "operation://finished";
+
 /// Asks an operation to stop. Clones share one flag: whoever holds a clone
-/// can cancel, and the operation sees it at its next check.
+/// can cancel, and the operation sees it at its next check. It also keeps
+/// who asked, so the operation's caller can tell "the user stopped it" from
+/// "the AI app did" (`interrupted_by_user` in an MCP job).
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    by: Arc<Mutex<Option<Actor>>>,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -38,11 +49,23 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// [`CancelToken::cancel`], remembering `actor` as who asked. The first
+    /// to ask is the one kept.
+    pub fn cancel_by(&self, actor: Actor) {
+        lock(&self.by).get_or_insert(actor);
+        self.cancel();
+    }
+
+    /// Who cancelled it, when that was said.
+    pub fn cancelled_by(&self) -> Option<Actor> {
+        lock(&self.by).clone()
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.cancelled.load(Ordering::SeqCst)
     }
 
     /// `Err(AppError::Cancelled)` once cancelled, naming `what` ("installing
@@ -85,15 +108,37 @@ struct Inner {
 impl Progress {
     /// A new operation by `actor`, reporting through `events`.
     pub fn new(events: Arc<dyn EventSink>, actor: Actor) -> Self {
+        Self::with_parts(
+            events,
+            actor,
+            uuid::Uuid::new_v4().to_string(),
+            CancelToken::new(),
+        )
+    }
+
+    /// A new operation with a given id and token — what a [`Claim`] hands
+    /// over.
+    pub fn with_parts(
+        events: Arc<dyn EventSink>,
+        actor: Actor,
+        operation_id: String,
+        cancel: CancelToken,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                operation_id: uuid::Uuid::new_v4().to_string(),
+                operation_id,
                 actor,
-                cancel: CancelToken::new(),
+                cancel,
                 events,
                 status: Mutex::new(None),
             }),
         }
+    }
+
+    /// Says the operation is over: [`FINISHED_EVENT`], with whether it
+    /// worked.
+    pub fn finish(&self, ok: bool) {
+        self.emit(FINISHED_EVENT, &json!({ "ok": ok }));
     }
 
     /// Unique to this operation.
@@ -151,6 +196,90 @@ impl Progress {
     /// Where the operation last said it was at, if it has said.
     pub fn status(&self) -> Option<Status> {
         lock(&self.inner.status).clone()
+    }
+}
+
+/// An id and a cancel token reserved for the next operation started through
+/// a context that carries it (`Ctx::claiming`). How an MCP job gets an id
+/// before the action it runs has made its `Progress`: the job and the
+/// operation share one id, so the UI and the AI app follow the same thing,
+/// and cancelling the job works even before the operation has begun.
+///
+/// Taken once: an action that starts two operations (installing Composer,
+/// then creating the project) gives the claimed id to the first.
+#[derive(Clone)]
+pub struct Claim {
+    id: String,
+    cancel: CancelToken,
+    taken: Arc<AtomicBool>,
+}
+
+impl Claim {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            cancel: CancelToken::new(),
+            taken: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    /// The id and token, the first time it's asked; `None` after.
+    pub fn take(&self) -> Option<(String, CancelToken)> {
+        (!self.taken.swap(true, Ordering::SeqCst)).then(|| (self.id.clone(), self.cancel.clone()))
+    }
+}
+
+/// Every operation still running, by id — so the UI can stop one it only
+/// knows from its progress events (the install progress bar's Cancel), and
+/// an MCP job can read where its operation is at.
+///
+/// Holds them weakly: an operation is listed for as long as its `Progress`
+/// lives, and forgotten once it's done. A cheap handle like the rest of
+/// `Ctx`; Tauri manages one.
+#[derive(Clone, Default)]
+pub struct Operations(Arc<Mutex<HashMap<String, Weak<Inner>>>>);
+
+impl Operations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lists `progress` (and drops the entries of finished operations).
+    pub fn register(&self, progress: &Progress) {
+        let mut all = lock(&self.0);
+        all.retain(|_, inner| inner.strong_count() > 0);
+        all.insert(
+            progress.operation_id().to_string(),
+            Arc::downgrade(&progress.inner),
+        );
+    }
+
+    /// The running operation `id`, if it still is.
+    pub fn get(&self, id: &str) -> Option<Progress> {
+        lock(&self.0)
+            .get(id)
+            .and_then(Weak::upgrade)
+            .map(|inner| Progress { inner })
+    }
+
+    /// Asks the running operation `id` to stop, for `actor`. `false` when
+    /// there's no such operation (any more): it may just have finished.
+    pub fn cancel(&self, id: &str, actor: Actor) -> bool {
+        match self.get(id) {
+            Some(progress) => {
+                progress.cancel_token().cancel_by(actor);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -233,6 +362,50 @@ mod tests {
         let err = progress.check_cancelled("installing PHP").unwrap_err();
         assert!(matches!(&err, AppError::Cancelled(what) if what == "installing PHP"));
         assert_eq!(err.to_string(), "installing PHP was cancelled");
+    }
+
+    #[test]
+    fn a_token_keeps_the_first_who_cancelled_it() {
+        let token = CancelToken::new();
+        assert_eq!(token.cancelled_by(), None);
+
+        token.clone().cancel_by(Actor::Ui);
+        token.cancel_by(Actor::Mcp {
+            client: "Claude".to_string(),
+        });
+
+        assert!(token.is_cancelled());
+        assert_eq!(token.cancelled_by(), Some(Actor::Ui));
+    }
+
+    #[test]
+    fn a_claim_is_taken_once() {
+        let claim = Claim::new("job-1");
+        let (id, token) = claim.take().unwrap();
+        assert_eq!(id, "job-1");
+        assert!(claim.take().is_none());
+        // The token handed out is the claim's own.
+        token.cancel();
+        assert!(claim.cancel_token().is_cancelled());
+    }
+
+    #[test]
+    fn a_running_operation_can_be_found_and_stopped_by_id_until_it_ends() {
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let operations = Operations::new();
+        let progress = ctx.progress(Actor::Ui);
+        operations.register(&progress);
+        let id = progress.operation_id().to_string();
+
+        assert!(operations.cancel(&id, Actor::Ui));
+        assert!(progress.check_cancelled("installing").is_err());
+        assert_eq!(progress.cancel_token().cancelled_by(), Some(Actor::Ui));
+
+        progress.finish(false);
+        assert_eq!(sink.emitted().last().unwrap().0, FINISHED_EVENT);
+        drop(progress);
+        assert!(operations.get(&id).is_none());
+        assert!(!operations.cancel(&id, Actor::Ui));
     }
 
     #[test]

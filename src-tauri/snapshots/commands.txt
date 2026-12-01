@@ -1,4 +1,4 @@
-# 144 commands
+# 145 commands
 binaries::pub fn list_binaries() -> Vec<BinaryStatus>
 binaries::pub async fn install_binary(app: AppHandle, id: String, accept_license: Option<bool>) -> Result<BinaryStatus, AppError>
 binaries::pub async fn list_localdb_releases() -> Result<Vec<msi::LocalDbRelease>, AppError>
@@ -65,6 +65,7 @@ odoo::pub async fn open_odoo_conf(dir: String) -> Result<(), AppError>
 odoo::pub async fn control_odoo(dir: String, action: Action, app: AppHandle) -> Result<Vec<OdooInstall>, AppError>
 odoo::pub async fn allow_odoo_control(dir: String) -> Result<Vec<OdooInstall>, AppError>
 odoo::pub async fn repair_odoo_login(dir: String, app: AppHandle) -> Result<Vec<OdooInstall>, AppError>
+operations::pub fn cancel_operation(operation_id: String, app: AppHandle) -> Result<bool, AppError>
 php::pub fn list_php_versions() -> Vec<PhpVersionStatus>
 php::pub async fn set_active_php_version(id: String, app: AppHandle) -> Result<PhpSwitchResult, AppError>
 php::pub async fn list_php_catalog(refresh: bool) -> Result<Vec<PhpRelease>, AppError>

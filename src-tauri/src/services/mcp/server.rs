@@ -20,14 +20,15 @@
 //! [`listen`](RezureServer::listen) are where the difference shows here.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig,
-    SubscriptionFilter, Tool, ToolAnnotations,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, RequestParamsMeta,
+    Resource, ResourceContents, ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{serve_server_with_ct, RequestContext, SubscriptionContext};
 use rmcp::transport::IntoTransport;
@@ -38,11 +39,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::access::{self, Decision, Level};
 use super::audit::{self, Approval};
+use super::jobs::{JobKind, Jobs};
 use super::redact;
 use super::tools::{self, ToolDef};
 use crate::services::activity::Actor;
 use crate::services::agent_docs;
 use crate::services::ctx::Ctx;
+use crate::services::progress::Status;
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
 
@@ -81,14 +84,42 @@ pub struct RezureServer {
     session: Arc<Session>,
     /// What it offers: [`tools::REGISTRY`], or a test's own.
     tools: &'static [ToolDef],
+    /// The server's jobs, shared by every session.
+    jobs: Jobs,
+    waits: Waits,
 }
 
+/// How long a call to a tool that runs as a job waits before answering
+/// with the job's id instead of its result.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    /// For a client that sent no `progressToken`: short, since it may give
+    /// up on a call quickly.
+    plain: Duration,
+    /// For one that did: longer, sending `notifications/progress` all the
+    /// while, but well under the 60 seconds clients commonly allow a call
+    /// (and not every client resets that on progress).
+    with_progress: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            plain: Duration::from_secs(5),
+            with_progress: Duration::from_secs(25),
+        }
+    }
+}
+
+/// How often a waiting call looks at its job's progress.
+const PROGRESS_POLL: Duration = Duration::from_millis(250);
+
 impl RezureServer {
-    pub fn new(ctx: Ctx) -> Self {
-        Self::with_tools(ctx, tools::REGISTRY)
+    pub fn new(ctx: Ctx, jobs: Jobs) -> Self {
+        Self::with_tools(ctx, jobs, tools::REGISTRY)
     }
 
-    fn with_tools(ctx: Ctx, tools: &'static [ToolDef]) -> Self {
+    fn with_tools(ctx: Ctx, jobs: Jobs, tools: &'static [ToolDef]) -> Self {
         Self {
             ctx,
             session: Arc::new(Session {
@@ -96,6 +127,8 @@ impl RezureServer {
                 client: Mutex::new(None),
             }),
             tools,
+            jobs,
+            waits: Waits::default(),
         }
     }
 
@@ -124,6 +157,7 @@ impl RezureServer {
         name: &str,
         args: Map<String, Value>,
         client: &str,
+        progress: Option<Reporter>,
     ) -> (Approval, Result<Value, String>) {
         let level = self.level();
         let Some(tool) = self.find(name) else {
@@ -148,7 +182,13 @@ impl RezureServer {
                     tool.name
                 )),
             ),
-            Decision::Allow => (Approval::NotNeeded, self.execute(tool, args, client).await),
+            Decision::Allow if tool.job == JobKind::Quick => {
+                (Approval::NotNeeded, self.execute(tool, args, client).await)
+            }
+            Decision::Allow => (
+                Approval::NotNeeded,
+                self.run_job(tool, args, client, progress).await,
+            ),
         }
     }
 
@@ -159,6 +199,8 @@ impl RezureServer {
         client: &str,
     ) -> Result<Value, String> {
         let ctx = self.ctx.clone();
+        let jobs = self.jobs.clone();
+        let session = self.session.id.clone();
         let actor = Actor::Mcp {
             client: client.to_string(),
         };
@@ -167,6 +209,8 @@ impl RezureServer {
                 ctx: &ctx,
                 actor,
                 args: &args,
+                session: &session,
+                jobs: &jobs,
             })
         })
         .await;
@@ -175,6 +219,111 @@ impl RezureServer {
             Ok(Err(err)) => Err(err.to_string()),
             Err(err) => Err(format!("{} stopped unexpectedly: {err}", tool.name)),
         }
+    }
+
+    /// Runs `tool` as a job: answers with its result if it finishes within
+    /// the wait, with its id (and where it's at) if it doesn't. Sends
+    /// `notifications/progress` meanwhile when the client asked for them.
+    async fn run_job(
+        &self,
+        tool: &'static ToolDef,
+        args: Map<String, Value>,
+        client: &str,
+        mut progress: Option<Reporter>,
+    ) -> Result<Value, String> {
+        let actor = Actor::Mcp {
+            client: client.to_string(),
+        };
+        let job = self
+            .jobs
+            .start(&self.ctx, &self.session.id, tool, args, actor);
+        let wait = if progress.is_some() {
+            self.waits.with_progress
+        } else {
+            self.waits.plain
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(outcome) = job.outcome() {
+                return outcome;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let view = job.view();
+                return Ok(json!({
+                    "jobId": view.job_id,
+                    "status": view.status,
+                    "progress": view.progress,
+                    "cancellable": view.cancellable,
+                    "note": format!(
+                        "{} is still running. Call get_job with this jobId to follow it{}.",
+                        tool.name,
+                        if view.cancellable { ", or cancel_job to stop it" } else { "" }
+                    ),
+                }));
+            }
+            if let Some(reporter) = progress.as_mut() {
+                reporter.report(job.progress()).await;
+            }
+            job.wait(left.min(PROGRESS_POLL)).await;
+        }
+    }
+}
+
+/// Sends `notifications/progress` for one call, when the client sent a
+/// `progressToken` with it.
+struct Reporter {
+    token: ProgressToken,
+    peer: Peer<RoleServer>,
+    last: Option<Status>,
+    sent: u32,
+    /// The highest progress sent: what's sent next is never lower.
+    high: f64,
+}
+
+impl Reporter {
+    fn new(token: ProgressToken, peer: Peer<RoleServer>) -> Self {
+        Self {
+            token,
+            peer,
+            last: None,
+            sent: 0,
+            high: 0.0,
+        }
+    }
+
+    /// Sends `status` if it's new. Progress never goes down: the percent
+    /// when it's known, the count of updates otherwise, and never less than
+    /// what was sent before (a download at 100% followed by an extraction
+    /// with no percent stays at 100).
+    async fn report(&mut self, status: Option<Status>) {
+        let Some(status) = status else {
+            return;
+        };
+        if self.last.as_ref() == Some(&status) {
+            return;
+        }
+        self.sent += 1;
+        let message = match &status.message {
+            Some(message) => format!("{}: {message}", status.step),
+            None => status.step.clone(),
+        };
+        let value = status
+            .percent
+            .map_or(f64::from(self.sent), f64::from)
+            .max(self.high);
+        self.high = value;
+        let param = ProgressNotificationParam::new(self.token.clone(), value);
+        let param = if status.percent.is_some() {
+            param.with_total(100.0)
+        } else {
+            param
+        };
+        let _ = self
+            .peer
+            .notify_progress(param.with_message(redact::text(&message)))
+            .await;
+        self.last = Some(status);
     }
 }
 
@@ -306,7 +455,11 @@ impl ServerHandler for RezureServer {
         let args = request.arguments.clone().unwrap_or_default();
         let args_value = Value::Object(args.clone());
 
-        let (approval, result) = self.run_tool(&request.name, args, &client).await;
+        let progress = request
+            .progress_token()
+            .or_else(|| context.meta.get_progress_token())
+            .map(|token| Reporter::new(token, context.peer.clone()));
+        let (approval, result) = self.run_tool(&request.name, args, &client, progress).await;
         let response = answer(&result);
 
         let message = result.as_ref().err().map(|message| redact::text(message));
@@ -467,12 +620,12 @@ fn status_json(ctx: &Ctx, level: Level) -> Value {
 /// Serves one connection over `transport` until it closes, the level goes
 /// to `Off`, or `stop` is cancelled. What `pipe` runs per connection, and
 /// what a test runs over an in-memory stream.
-pub async fn serve<T, E, A>(ctx: Ctx, transport: T, stop: CancellationToken)
+pub async fn serve<T, E, A>(ctx: Ctx, jobs: Jobs, transport: T, stop: CancellationToken)
 where
     T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    serve_with(RezureServer::new(ctx), transport, stop).await;
+    serve_with(RezureServer::new(ctx, jobs), transport, stop).await;
 }
 
 /// [`serve`], for a server already built.

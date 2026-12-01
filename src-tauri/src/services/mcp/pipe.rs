@@ -26,6 +26,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
+use super::jobs::Jobs;
 use super::{server, Level};
 use crate::services::ctx::Ctx;
 use crate::utils::private_file::current_user_sid;
@@ -134,6 +135,10 @@ pub async fn run(ctx: Ctx) {
 
 /// [`run`], on the pipe `name`.
 async fn run_on(ctx: Ctx, name: String) {
+    // One job list for as long as Rezure runs: a job outlives the session
+    // that started it (an AI app reconnecting can still `get_job`), and the
+    // pipe closing and reopening.
+    let jobs = Jobs::new();
     let mut levels = ctx.mcp.subscribe();
     loop {
         if *levels.borrow_and_update() == Level::Off {
@@ -143,7 +148,12 @@ async fn run_on(ctx: Ctx, name: String) {
             continue;
         }
         let stop = CancellationToken::new();
-        let listener = tokio::spawn(listen(ctx.clone(), name.clone(), stop.clone()));
+        let listener = tokio::spawn(listen(
+            ctx.clone(),
+            jobs.clone(),
+            name.clone(),
+            stop.clone(),
+        ));
         // Open until the level goes to `Off` (a change between other levels
         // leaves the pipe as it is; each session re-lists its tools).
         let closed = loop {
@@ -165,7 +175,7 @@ async fn run_on(ctx: Ctx, name: String) {
 /// Serves connections on the pipe `name` until `stop` is cancelled, each
 /// in a task of its own. Sessions close themselves when the level goes to
 /// `Off` (see `server::serve`).
-async fn listen(ctx: Ctx, name: String, stop: CancellationToken) {
+async fn listen(ctx: Ctx, jobs: Jobs, name: String, stop: CancellationToken) {
     let security = match UserOnly::new() {
         Ok(security) => security,
         Err(err) => {
@@ -201,7 +211,12 @@ async fn listen(ctx: Ctx, name: String, stop: CancellationToken) {
                 };
                 let connection = std::mem::replace(&mut waiting, next);
                 if connected.is_ok() {
-                    tokio::spawn(server::serve(ctx.clone(), connection, stop.child_token()));
+                    tokio::spawn(server::serve(
+                        ctx.clone(),
+                        jobs.clone(),
+                        connection,
+                        stop.child_token(),
+                    ));
                 }
             }
         }
@@ -297,6 +312,73 @@ mod tests {
             }
         }
         assert!(gone, "still open after off");
+        runtime.abort();
+    }
+
+    /// The real bridge (`rezure-mcp.exe`) against the real server: started
+    /// as an AI app would, it hands an `initialize` through the pipe and
+    /// brings Rezure's answer back. A made-up user name keeps it off the
+    /// pipe of a Rezure running on this machine, and the debug-only
+    /// `REZURE_MCP_APP_EXE` tells the bridge this test process is the
+    /// Rezure to trust. Needs the bridge built first. Run with
+    /// `cargo build -p rezure-mcp; cargo test --lib services::mcp::pipe::tests::the_bridge_reaches_the_server -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn the_bridge_reaches_the_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        use crate::services::activity::Actor;
+        use crate::services::{mcp, ServiceManager};
+
+        let me = std::env::current_exe().unwrap();
+        // target/debug/deps/<test>.exe → target/debug/rezure-mcp.exe
+        let bridge = me
+            .parent()
+            .and_then(|deps| deps.parent())
+            .unwrap()
+            .join("rezure-mcp.exe");
+        assert!(
+            bridge.is_file(),
+            "build it first: cargo build -p rezure-mcp"
+        );
+
+        let user = format!("rezure-test-{}", uuid::Uuid::new_v4().simple());
+        let (ctx, _) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        mcp::set_access(&ctx, Level::ReadOnly, Actor::Ui).unwrap();
+        let runtime = tokio::spawn(run_on(ctx.clone(), pipe_name_for(&user)));
+        assert!(reachable(&pipe_name_for(&user)).await);
+
+        let answer = tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(&bridge)
+                .env("USERNAME", &user)
+                .env("REZURE_MCP_APP_EXE", &me)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"bridge-test","version":"1"}}}}}}"#
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            drop(stdin);
+            let _ = child.wait();
+            line
+        })
+        .await
+        .unwrap();
+
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["result"]["serverInfo"]["name"], "rezure");
+        // Rezure's own instructions, not the bridge's "can't reach it".
+        let instructions = answer["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("not Laragon"), "{instructions}");
         runtime.abort();
     }
 

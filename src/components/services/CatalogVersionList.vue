@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { InstallProgress } from '@/types/binary'
+import { cancelOperation, startedBy } from '@/composables/installProgress'
 
 export interface CatalogEntry {
   version: string
@@ -31,6 +32,34 @@ const props = defineProps<{
 const emit = defineEmits<{ install: [version: string]; retry: [] }>()
 
 const busy = computed(() => props.installingVersion !== null)
+
+/** Whether `release` is being installed right now: from here, or by someone
+ *  else (an AI app over MCP) — their progress events show it just the same. */
+function installing(release: CatalogEntry) {
+  return (
+    !release.installed &&
+    (props.installingVersion === release.version || props.progress(release.version) !== null)
+  )
+}
+
+/** "Claude Code" for an install an AI app started; `null` for the user's. */
+function startedByOther(version: string) {
+  return startedBy(props.progress(version)?.actor)
+}
+
+/** Versions whose Cancel was pressed, until their install stops. */
+const cancelling = ref<Set<string>>(new Set())
+
+async function cancel(version: string) {
+  const operationId = props.progress(version)?.operationId
+  if (!operationId) return
+  cancelling.value.add(version)
+  try {
+    await cancelOperation(operationId)
+  } finally {
+    cancelling.value.delete(version)
+  }
+}
 
 function stageLabel(version: string) {
   switch (props.progress(version)?.stage) {
@@ -89,8 +118,11 @@ function progressPercent(version: string) {
             </span>
           </div>
           <p class="mt-0.5 text-xs text-neutral-500">
-            <template v-if="installingVersion === release.version">
+            <template v-if="installing(release)">
               {{ stageLabel(release.version) }}
+              <template v-if="startedByOther(release.version)">
+                by {{ startedByOther(release.version) }}
+              </template>
             </template>
             <template v-else-if="release.released || release.size || release.npm">
               {{
@@ -107,13 +139,23 @@ function progressPercent(version: string) {
         </div>
 
         <button
-          v-if="!release.installed"
+          v-if="installing(release) && progress(release.version)?.operationId"
+          type="button"
+          class="glass-ghost shrink-0 rounded-full px-4 py-2 text-sm font-semibold transition disabled:opacity-50"
+          :disabled="cancelling.has(release.version)"
+          title="Stop this install - nothing half-downloaded is left behind"
+          @click="cancel(release.version)"
+        >
+          {{ cancelling.has(release.version) ? 'Cancelling…' : 'Cancel' }}
+        </button>
+        <button
+          v-else-if="!release.installed"
           type="button"
           class="glass-accent shrink-0 rounded-full px-4 py-2 text-sm font-semibold transition disabled:opacity-50"
-          :disabled="busy"
+          :disabled="busy || installing(release)"
           @click="emit('install', release.version)"
         >
-          {{ installingVersion === release.version ? 'Installing…' : 'Install' }}
+          {{ installing(release) ? 'Installing…' : 'Install' }}
         </button>
         <span
           v-else
@@ -124,7 +166,7 @@ function progressPercent(version: string) {
       </div>
 
       <div
-        v-if="installingVersion === release.version"
+        v-if="installing(release)"
         class="mt-3 h-1.5 overflow-hidden rounded-full bg-neutral-900/10 dark:bg-white/10"
       >
         <div

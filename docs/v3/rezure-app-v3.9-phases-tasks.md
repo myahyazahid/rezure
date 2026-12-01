@@ -655,21 +655,21 @@ buka/tutup mengikuti level, dan end-to-end lewat pipe.
 
 ## TahapMCP-05 — Jembatan `rezure-mcp.exe`
 
-- [ ] Crate kecil terpisah, misalnya `src-tauri/mcp-bridge/`, sebagai anggota workspace atau crate
+- [x] Crate kecil terpisah, misalnya `src-tauri/mcp-bridge/`, sebagai anggota workspace atau crate
       sendiri. Crate ini **tidak** bergantung pada `rezureapp_lib`, supaya tidak ikut membawa Tauri.
       Dependensinya cukup std dan API named pipe Windows. Subsystem console.
-- [ ] Didaftarkan sebagai Tauri sidecar (`bundle.externalBin`), sehingga ter-install di samping
+- [x] Didaftarkan sebagai Tauri sidecar (`bundle.externalBin`), sehingga ter-install di samping
       `rezure.exe`. Ini binary buatan sendiri berukuran ratusan KB, bukan binary pihak ketiga, jadi
       tidak melanggar aturan "jangan bundle binary besar". Build crate jembatan dijalankan sebelum
       `tauri build` (dan di CI).
-- [ ] Perilakunya **hanya meneruskan byte**: stdin ke pipe, dan pipe ke stdout. Tidak mem-parse
+- [x] Perilakunya **hanya meneruskan byte**: stdin ke pipe, dan pipe ke stdout. Tidak mem-parse
       MCP, sehingga jembatan tidak perlu di-update saat tool berubah.
-- [ ] Sebelum meneruskan, cek bahwa proses pemilik pipe memang Rezure: ambil PID-nya lewat
+- [x] Sebelum meneruskan, cek bahwa proses pemilik pipe memang Rezure: ambil PID-nya lewat
       `GetNamedPipeServerProcessId`, lalu bandingkan path exe-nya dengan `rezure.exe` di folder
       yang sama dengan jembatan. Kalau tidak cocok, tolak. Di `npm run tauri dev`, exe-nya ada di
       `target/debug/`. Tentukan cara jembatan dev menemukannya (misalnya variabel lingkungan yang
       hanya berlaku di build debug jembatan).
-- [ ] Kalau pipe tidak ada, jembatan tetap menjawab `initialize` dengan server minimal yang
+- [x] Kalau pipe tidak ada, jembatan tetap menjawab `initialize` dengan server minimal yang
       mengembalikan error jelas di setiap panggilan. Pesannya dibedakan:
       - Rezure tidak jalan: "Rezure is not running. Open Rezure and try again."
       - MCP mati: "MCP is turned off in Rezure (Settings → MCP)."
@@ -677,13 +677,74 @@ buka/tutup mengikuti level, dan end-to-end lewat pipe.
       `%LOCALAPPDATA%` saat jalan, atau jembatan mencari proses `rezure.exe` milik user yang sama).
       Pengecualian ini satu-satunya bagian jembatan yang mengerti MCP, dan sengaja dibuat sekecil
       mungkin.
-- [ ] Tidak ada jendela console yang muncul saat dijalankan oleh aplikasi AI. Cek di Claude
+- [x] Tidak ada jendela console yang muncul saat dijalankan oleh aplikasi AI. Cek di Claude
       Desktop dan Cursor.
-- [ ] Test: penerusan byte dua arah lewat pipe palsu, pesan "not running" dan "turned off", dan
+- [x] Test: penerusan byte dua arah lewat pipe palsu, pesan "not running" dan "turned off", dan
       penolakan saat pemilik pipe bukan Rezure.
 
 **Selesai bila:** `rezure-mcp.exe` yang dijalankan manual dari terminal bisa melakukan handshake
 dengan Rezure yang level-nya ≠ Off, dan membalas dua pesan error di dua kondisi lainnya.
+
+### Hasil TahapMCP-05 (2026-12-01)
+
+`cargo test -p rezure-mcp`: 10 lolos. `cargo clippy -p rezure-mcp --all-targets -D warnings` dan
+`cargo fmt --all --check` bersih. Hasil build rilis: **303 KB**.
+
+**Dijalankan manual dari terminal:**
+- Mode fallback: dengan build dev Rezure lama (tanpa MCP) sedang jalan di mesin ini,
+  `initialize` + `tools/call` dijawab "MCP is turned off in Rezure (Settings → MCP)."
+- Jalur sukses: test `services::mcp::pipe::tests::the_bridge_reaches_the_server` (`#[ignore]`,
+  dijalankan di CI setelah `cargo build -p rezure-mcp`) menjalankan binary jembatan sungguhan
+  sebagai child process. `initialize` lewat stdin sampai ke server MCP Rezure lewat pipe, dan
+  jawabannya (dengan `instructions` milik Rezure) kembali lewat stdout. Lolos.
+
+**Belum dicek:** apakah jendela console muncul saat jembatan dijalankan Claude Desktop atau Cursor
+(butuh aplikasi AI sungguhan, TahapMCP-12/13). Sudah ada mitigasinya, lihat di bawah.
+
+**Keputusan dan perbedaan dari rencana:**
+- **Nama exe app `rezureapp.exe`, bukan `rezure.exe`.** Nama itu mengikuti `productName` di
+  `tauri.conf.json`, baik di installer maupun di `target/<profile>/`. Konstanta `APP_EXE` di
+  jembatan harus diubah bersama kalau `productName` diganti.
+- **Crate `src-tauri/mcp-bridge/` (paket `rezure-mcp`) jadi anggota workspace Cargo** dengan
+  `src-tauri` sebagai root. `cargo build` di `src-tauri` tetap hanya membangun app. Karena target
+  folder-nya sama, `cargo build -p rezure-mcp` menaruh jembatan di samping `rezureapp.exe`, jadi
+  mode dev langsung jalan. Variabel `REZURE_MCP_APP_EXE` hanya dibaca build debug jembatan (untuk
+  test). Build rilis tidak membacanya, jadi isi environment tidak bisa membuat jembatan
+  mempercayai program lain.
+- **Dependensi:** `windows-sys` dan `serde_json`. `serde_json` hanya untuk server fallback (parsing
+  JSON-RPC). Ini sedikit di luar "cukup std", tapi lebih aman daripada parser JSON buatan sendiri.
+- **Pipe dibuka dengan overlapped I/O.** Di handle sinkron, Windows menjalankan read dan write satu
+  per satu, jadi read yang menunggu akan menahan semua write. Setiap arah punya `OVERLAPPED` dan
+  event sendiri. Pipe juga dibuka dengan `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, supaya
+  server pipe tidak pernah bisa bertindak atas nama user, hanya mengenalinya.
+- **Cek pemilik pipe:** `GetNamedPipeServerProcessId`, lalu path exe-nya dibandingkan dengan
+  `rezureapp.exe` di folder jembatan (setelah `canonicalize`, tanpa beda huruf besar/kecil). Pemilik
+  yang tidak cocok, atau yang tidak bisa diidentifikasi (proses user lain), ditolak dengan pesan
+  yang menyebut siapa pemegangnya.
+- **"Not running" vs "turned off":** kalau pipe tidak ada, jembatan mencari proses yang menjalankan
+  `rezureapp.exe` yang diharapkan (Toolhelp snapshot, lalu path setiap proses yang bisa dibuka,
+  sehingga otomatis hanya proses milik user yang sama). Tidak memakai file penanda, karena penanda
+  bisa tertinggal kalau Rezure crash.
+- **Server fallback:** menjawab `initialize` (versi protokol yang diminta kalau dikenal), `ping`, dan
+  method list. Ada satu tool `rezure_unavailable` yang deskripsinya berisi alasan, dan semua
+  `tools/call` dijawab `isError` dengan alasan itu. `server/discover` (client 2026-07-28) dijawab
+  "method not found", supaya client kembali ke `initialize`. Method lain dijawab error berisi
+  alasan.
+- **Jendela console:** subsystem tetap console. Kalau ternyata console itu dibuat khusus untuk
+  jembatan (hanya satu proses yang terpasang), jembatan melepasnya (`FreeConsole`). Akibatnya
+  jendela tidak bertahan walaupun aplikasi AI tidak memakai `CREATE_NO_WINDOW`, sedangkan terminal
+  yang menjalankannya manual tidak terpengaruh.
+- **Sidecar tidak dideklarasikan di `tauri.conf.json`.** `tauri-build` memeriksa setiap
+  `externalBin` di **setiap** `cargo build`, jadi `cargo check`/`cargo test` akan gagal di mesin
+  yang belum membangun jembatan, termasuk CI. Deklarasinya ada di
+  `src-tauri/tauri.bundle.conf.json` dan hanya digabung saat build rilis: `npm run tauri:release`
+  = `npm run build:bridge` (`scripts/build-mcp-bridge.ps1`: build rilis, lalu salin ke
+  `src-tauri/binaries/rezure-mcp-<triple>.exe`, yang di-ignore Git) + `tauri build --config
+  src-tauri/tauri.bundle.conf.json`. Sudah dicek dengan `TAURI_CONFIG` di target folder terpisah:
+  `tauri-build` menyalin `rezure-mcp.exe` ke samping app. Installer NSIS sungguhan belum dibangun
+  (TahapMCP-16).
+- **CI:** `cargo fmt --all --check`, clippy dan test untuk `-p rezure-mcp`, dan langkah end-to-end
+  jembatan ↔ server.
 
 ## TahapMCP-06 — Job dan progres untuk aksi yang lama
 
@@ -691,27 +752,70 @@ dengan Rezure yang level-nya ≠ Off, dan membalas dua pesan error di dua kondis
 `create_project`, export/import, start database) tetap bisa dipakai dan diikuti. Sisa nomor 10 dari
 `docs/listtaskv3.8.md` ada di sini.
 
-- [ ] `services::mcp::jobs` di atas `Progress` dan `CancelToken` dari v3.8 (TahapFND-05). Id job
+- [x] `services::mcp::jobs` di atas `Progress` dan `CancelToken` dari v3.8 (TahapFND-05). Id job
       sama dengan `operation_id` milik `Progress`, sehingga UI dan AI melihat operasi yang sama.
       Tool yang bisa lama menunggu sampai ±5 detik. Kalau sudah selesai, hasilnya langsung
       dikembalikan. Kalau belum, tool mengembalikan `{ "job_id": …, "status": "running" }`.
-- [ ] Kalau aplikasi AI mengirim `progressToken`, Rezure mengirim `notifications/progress`
+- [x] Kalau aplikasi AI mengirim `progressToken`, Rezure mengirim `notifications/progress`
       (persentase download, langkah `composer create-project`, dan sebagainya) dari
       `Progress::step` selama job berjalan. Kedua mekanisme dipakai bersamaan, karena tidak semua
       aplikasi AI memakai progres untuk memperpanjang batas waktu.
-- [ ] `get_job(job_id)`: status (`running` / `succeeded` / `failed` / `cancelled` /
+- [x] `get_job(job_id)`: status (`running` / `succeeded` / `failed` / `cancelled` /
       `interrupted_by_user`), progres, hasil akhir atau error. `list_jobs`: job milik sesi ini.
       `cancel_job(job_id)`: hanya untuk job yang bisa dibatalkan (download, export).
-- [ ] Job disimpan di memori saja. Hasil job yang sudah selesai disimpan 30 menit, lalu dibuang.
-- [ ] Job tampil di UI Rezure sama seperti progres install yang sudah ada, dengan label "oleh <nama
+- [x] Job disimpan di memori saja. Hasil job yang sudah selesai disimpan 30 menit, lalu dibuang.
+- [x] Job tampil di UI Rezure sama seperti progres install yang sudah ada, dengan label "oleh <nama
       client>" (dari `actor` di payload progres, yang sudah ada sejak TahapFND-05).
-- [ ] **(Sisa 10)** Tombol batal install di UI, memanggil `CancelToken` yang sama. Job yang
+- [x] **(Sisa 10)** Tombol batal install di UI, memanggil `CancelToken` yang sama. Job yang
       dibatalkan dari UI terlihat di `get_job` sebagai `interrupted_by_user` (TahapMCP-07).
-- [ ] Unit test: job selesai cepat (tanpa `job_id`), job lama, progres terkirim, job dibatalkan
+- [x] Unit test: job selesai cepat (tanpa `job_id`), job lama, progres terkirim, job dibatalkan
       lewat `cancel_job`, job dibatalkan dari UI, dan hasil dibuang setelah 30 menit (jam palsu).
 
 **Selesai bila:** test lolos, dan di app tombol batal install PHP/MariaDB menghentikan download
 tanpa sisa file.
+
+### Hasil TahapMCP-06 (2026-12-01)
+
+`cargo test --lib`: 919 lolos (17 test baru). `cargo clippy --all-targets -D warnings` (app dan
+jembatan) dan `cargo fmt --all --check` bersih. Frontend: `vue-tsc`, `npm run lint`, `vite build`,
+dan `npm run test:unit` lolos. **Tes manual di app (tombol batal install PHP/MariaDB, progres
+install yang dimulai AI tampil di UI) belum dijalankan.**
+
+Sekali, saat mesin sedang berat tepat setelah kompilasi, dua test lama `services::lifecycle`
+(`a_stop_during_a_start_waits_for_it_then_stops`,
+`a_restart_holds_the_service_from_its_stop_to_its_start`) gagal. Setelah itu suite penuh lolos tiga
+kali berturut-turut, dan modul `lifecycle` sendiri juga lolos tiga kali. Kedua test itu bergantung
+pada jeda (`let_it_begin`) supaya thread pertama sempat mengambil kunci. Ini flaky yang sudah ada
+dari v3.8 dan tidak terkait tahap ini, tapi perlu dibetulkan (misalnya dengan barrier, bukan
+jeda).
+
+**Rancangan:**
+
+| Bagian | Isi |
+|---|---|
+| `progress::Claim` | Id dan `CancelToken` yang dipesan job **sebelum** aksinya membuat `Progress`. `Ctx::claiming(claim)` memberi job clone `Ctx`-nya sendiri, dan `Progress` pertama yang dibuat lewat `ctx.progress()` di clone itu memakai id dan token tersebut (hanya sekali, jadi aksi yang membuat dua operasi memberikannya ke operasi pertama). Akibatnya **id job = `operation_id`** di event progres yang dibaca UI, dan `cancel_job` tetap berfungsi bahkan sebelum operasinya dimulai |
+| `CancelToken` | Sekarang juga menyimpan siapa yang membatalkan (`cancel_by(actor)`, `cancelled_by()`). `cancel()` lama tetap ada. `database::cancel_export` (yang hanya dipanggil UI) sekarang mencatat `Actor::Ui` |
+| `progress::Operations` | Registry operasi yang sedang jalan, dikelola Tauri dan dibawa `Ctx` (`ctx.operations`). Referensinya lemah, jadi operasi otomatis hilang dari daftar begitu `Progress`-nya selesai. Setiap `ctx.progress()` terdaftar. `cancel(id, actor)` dipakai tombol batal di UI. Job membaca progresnya dari sini |
+| `Progress::finish(ok)` | Event baru `operation://finished` (`operationId`, `actor`, `ok`). Dipanggil `installs::run` di akhir setiap install, supaya progress bar install yang dimulai AI tertutup di UI |
+| `services::mcp::jobs` | `JobKind` per tool (`Quick`/`Long`/`Cancellable`, field baru `ToolDef::job`). `Jobs::start` menjalankan tool lewat `spawn_blocking` dengan `Ctx` yang membawa `Claim`. Status: `running`/`succeeded`/`failed`/`cancelled`/`interrupted_by_user`. Status *interrupted* ditentukan dari token: dibatalkan lalu gagal, dan yang membatalkan `Actor::Ui`. Job yang selesai disimpan 30 menit (`KEPT_FOR`), lalu dibuang saat registry diakses. Job yang masih jalan tidak pernah dibuang. Satu `Jobs` per app (dibuat di `pipe::run`), dipakai bersama semua sesi, jadi job tetap ada walaupun sesi yang memulainya putus. `list_jobs` hanya menampilkan job sesi itu |
+| Server | Tool non-`Quick` dijalankan sebagai job. Panggilan menunggu sampai job selesai atau masa tunggu habis. Kalau selesai, jawabannya seperti tool biasa. Kalau belum, jawabannya `{ jobId, status: "running", progress, cancellable, note }`. **Masa tunggu 5 detik tanpa `progressToken`, dan 25 detik dengan `progressToken`** sambil mengirim `notifications/progress` (dicek setiap 250 ms, hanya kalau berubah, nilainya tidak pernah turun, pesannya lewat `redact`). 25 detik dipilih supaya tetap di bawah batas 60 detik yang umum dipakai client, karena tidak semua client memperpanjang batas waktu saat menerima progres |
+| Tool | `get_job` dan `list_jobs` (L1, baca), `cancel_job` (L2). Ketiganya dari tabel TahapMCP-08/10, tapi dibuat sekarang karena semuanya tentang job. `tools::Call` kini membawa `session` dan `jobs`. Argumen wajib divalidasi (`AppError::InvalidArgument`, baru). Id job yang tidak dikenal dijawab dengan daftar job sesi itu |
+| UI (sisa 10) | Command baru `cancel_operation(operation_id)` di `commands/operations.rs`. Di `CatalogVersionList` (install PHP, MariaDB, PostgreSQL, Composer, Node) ada tombol **Cancel** selama install berjalan. Progres install yang dimulai pihak lain (AI lewat MCP) juga tampil, dengan label "by <nama client>". Composable baru `installProgress.ts` (`trackInstallProgress`, `cancelOperation`, `startedBy`) menggantikan listener yang sama persis di lima store, dan membuang entri progres saat `operation://finished` |
+
+**Temuan:** client `rmcp` mengirim `progressToken` di setiap `tools/call` tanpa diminta. Client
+lain kemungkinan juga, jadi masa tunggu 25 detik yang akan lebih sering berlaku.
+
+**Belum dipakai oleh tool sungguhan:** tool install, `create_project`, dan export (yang akan
+memakai `JobKind`) baru dibuat di TahapMCP-10. Jalurnya sudah diuji dengan tool test yang memakai
+`ctx.progress()` dan `check_cancelled` seperti install sungguhan.
+
+**Test:** job yang selesai cepat (tanpa `jobId`), job yang lebih lama dari masa tunggu (dengan
+`jobId`, lalu `get_job` sampai `succeeded`, dan `list_jobs`), progres terkirim dengan
+`progressToken`, `cancel_job` menjadi `cancelled` dengan `stoppedBy`, batal dari UI menjadi
+`interrupted_by_user`, job yang tidak bisa dibatalkan, job hanya terlihat di sesinya sendiri, id
+tidak dikenal, dibuang setelah 30 menit (jam dimajukan lewat `prune_at`), job yang masih jalan tidak
+dibuang, `CancelToken` mencatat pembatal pertama, `Claim` hanya diambil sekali, dan `Operations`
+menemukan lalu menghentikan operasi berdasarkan id sampai operasinya selesai.
 
 ## TahapMCP-07 — Laporan perubahan ke AI
 
@@ -1001,7 +1105,7 @@ banyak panggilan yang dibutuhkan.
       hapus event `service://changed` dan penjadwalnya di `useActivity`. Teks "sedang di-restart
       oleh Claude Code" di halaman Services harus tetap muncul selama aksinya berjalan.
 - [ ] Daftar command dibandingkan dengan snapshot `commands.txt`: command baru hanya yang di
-      `commands/mcp.rs`, dan tidak ada yang hilang atau berganti nama. Snapshot dibuat ulang.
+      `commands/mcp.rs`, dan tidak ada yang hilang atau berganti nama. Snapshot dibuat ulang. Pengecualian yang disengaja: `cancel_operation` di `commands/operations.rs` (tombol batal install, sisa 10, TahapMCP-06).
 - [ ] Setiap tool dicek manual: satu panggilan ke fungsi aksi atau fungsi baca.
 
 **Selesai bila:** cek otomatis berjalan di `cargo test --lib` dan CI, dan lolos.
@@ -1065,7 +1169,7 @@ banyak panggilan yang dibutuhkan.
         masing-masing, dan aksi satu client muncul di `changes` client lain.
   - [ ] Regresi v3.8: halaman Services masih menampilkan "being restarted by the supervisor"
         setelah `service://changed` dihapus (TahapMCP-14).
-- [ ] `npm run tauri build` dengan kunci signing updater. Pastikan `rezure-mcp.exe` ikut
+- [ ] `npm run tauri:release` (membangun jembatan, lalu `tauri build` dengan `tauri.bundle.conf.json`, lihat Hasil TahapMCP-05) dengan kunci signing updater. Pastikan `rezure-mcp.exe` ikut
       ter-install di samping `rezure.exe`. Lalu publish di dashboard Releases.
 
 ### Catatan rilis (untuk dashboard)
@@ -1137,8 +1241,8 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-02 | Selesai (tes manual di app belum) | Sisa 8, 9, 12 + `doctor::machine`, `ports::free_owned`, `db_profiles::inspect_dir`, `support::submit` (aksi), `share::active`. SQL Server dibatalkan lewat `KILL` |
 | TahapMCP-03 | Selesai (tes manual di app belum) | `McpAccess` di settings (default `Off`, lenient), `services::mcp::access` (`ToolMeta`, `check`), `mcp::set_access` hanya dari UI, pilihan level di Settings |
 | TahapMCP-04 | Selesai (tes manual di app belum) | `rmcp` 3.12 di atas named pipe per user (DACL user saja), `Signal` level di `Ctx`, redact, riwayat SQLite (1.000 baris), resources guide/machine/status, tool contoh `storage_paths`. MSRV 1.88 |
-| TahapMCP-05 | Belum | |
-| TahapMCP-06 | Belum | |
+| TahapMCP-05 | Selesai (cek jendela console di Claude Desktop/Cursor belum) | Crate workspace `mcp-bridge` (303 KB), overlapped I/O, cek pemilik pipe vs `rezureapp.exe`, fallback "not running"/"turned off", sidecar lewat `tauri.bundle.conf.json` + `npm run tauri:release` |
+| TahapMCP-06 | Selesai (tes manual di app belum) | `Claim` (id job = `operation_id`), `Operations` + `cancel_operation`, `CancelToken` mencatat pembatal (`interrupted_by_user`), `operation://finished`, tool `get_job`/`list_jobs`/`cancel_job`, tunggu 5 detik / 25 detik dengan progres, tombol Cancel + label "by client" di UI install |
 | TahapMCP-07 | Belum | |
 | TahapMCP-08 | Belum | |
 | TahapMCP-09 | Belum | |

@@ -34,7 +34,7 @@ use crate::services::activity::{self, Activity, Change, Entry};
 use crate::services::logs::Logs;
 use crate::services::mcp;
 use crate::services::ops_lock::OpsLock;
-use crate::services::progress::Progress;
+use crate::services::progress::{Claim, Operations, Progress};
 use crate::services::projects::{Hosting, Nginx};
 use crate::services::settings::{AppAutostart, Autostart};
 use crate::services::telemetry::{self, Payload};
@@ -94,6 +94,12 @@ pub struct Ctx {
     /// The MCP access level as the running server follows it — see
     /// `services::mcp::Signal`.
     pub mcp: mcp::Signal,
+    /// Every long operation still running — see `services::progress::Operations`.
+    pub operations: Operations,
+    /// An id (and cancel token) reserved for the next operation started
+    /// through this context: set by an MCP job on its own clone, see
+    /// [`Ctx::claiming`]. `None` everywhere else.
+    claim: Option<Claim>,
     /// `None` when the project database couldn't be opened at startup. Read
     /// it through [`Ctx::db`], which says so.
     db: Option<DbState>,
@@ -141,6 +147,11 @@ impl Ctx {
             .ok_or_else(|| AppError::NotReady("the MCP access level".to_string()))?
             .inner()
             .clone();
+        let operations = app
+            .try_state::<Operations>()
+            .ok_or_else(|| AppError::NotReady("the operation list".to_string()))?
+            .inner()
+            .clone();
         let db = app.try_state::<DbState>().map(|db| db.inner().clone());
         Ok(Self {
             services,
@@ -151,6 +162,8 @@ impl Ctx {
             hosting: Arc::new(Nginx),
             autostart: Arc::new(AppAutostart(app.clone())),
             mcp,
+            operations,
+            claim: None,
             db,
             events: Arc::new(AppSink(app.clone())),
         })
@@ -178,9 +191,26 @@ impl Ctx {
     }
 
     /// A new long operation by `actor`, reporting through this context's
-    /// sink — see `services::progress`.
+    /// sink — see `services::progress`. Listed in [`Ctx::operations`] while
+    /// it runs. The first one made through a [`Ctx::claiming`] context takes
+    /// the claim's id and cancel token.
     pub fn progress(&self, actor: activity::Actor) -> Progress {
-        Progress::new(Arc::clone(&self.events), actor)
+        let events = Arc::clone(&self.events);
+        let progress = match self.claim.as_ref().and_then(Claim::take) {
+            Some((id, cancel)) => Progress::with_parts(events, actor, id, cancel),
+            None => Progress::new(events, actor),
+        };
+        self.operations.register(&progress);
+        progress
+    }
+
+    /// The same context, with `claim` reserved for the next operation
+    /// started through it — how an MCP job ties itself to the operation the
+    /// action it runs will start.
+    pub fn claiming(&self, claim: Claim) -> Self {
+        let mut ctx = self.clone();
+        ctx.claim = Some(claim);
+        ctx
     }
 
     /// Records `change` in the activity stream and sends the entry it
@@ -227,6 +257,7 @@ mod testing {
     use crate::services::logs::Logs;
     use crate::services::mcp;
     use crate::services::ops_lock::OpsLock;
+    use crate::services::progress::Operations;
     use crate::services::projects::{FakeHosting, Hosting};
     use crate::services::settings::{Autostart, FakeAutostart};
     use crate::services::telemetry::Payload;
@@ -295,6 +326,8 @@ mod testing {
                 hosting: Arc::new(FakeHosting::default()),
                 autostart: Arc::new(FakeAutostart::default()),
                 mcp: mcp::Signal::new(mcp::Level::Off),
+                operations: Operations::new(),
+                claim: None,
                 db: Some(DbState::new(db::init_migrations_for_test())),
                 events: sink.clone(),
             };

@@ -54,3 +54,6 @@ src-tauri/bundled-bin/**
 !src-tauri/bundled-bin/php/.gitkeep
 !src-tauri/bundled-bin/ca/
 !src-tauri/bundled-bin/ca/.gitkeep
+
+# The MCP bridge sidecar, built by scripts/build-mcp-bridge.ps1 — never committed.
+src-tauri/binaries/

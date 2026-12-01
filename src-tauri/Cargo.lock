@@ -3547,6 +3547,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rezure-mcp"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rezureapp"
 version = "3.8.0"
 dependencies = [

@@ -36,6 +36,11 @@ pub enum AppError {
         matches: Vec<String>,
     },
 
+    /// An argument a caller without a form (an AI app over MCP) left out
+    /// or got the wrong shape of.
+    #[error("{name}: {reason}")]
+    InvalidArgument { name: String, reason: String },
+
     /// A value outside a fixed set of choices (a runtime, a log source).
     #[error("{value} isn't a {what}{}", choices(available))]
     InvalidChoice {
@@ -450,6 +455,7 @@ impl AppError {
             Self::ComposerVersionNotFound { .. } => "ComposerVersionNotFound",
             Self::Ambiguous { .. } => "Ambiguous",
             Self::InvalidChoice { .. } => "InvalidChoice",
+            Self::InvalidArgument { .. } => "InvalidArgument",
             Self::CatalogVersionNotFound { .. } => "CatalogVersionNotFound",
             Self::PhpVersionAlreadyInstalled { .. } => "PhpVersionAlreadyInstalled",
             Self::UnknownBinary { .. } => "UnknownBinary",

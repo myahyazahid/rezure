@@ -13,6 +13,7 @@ pub mod logs;
 pub mod mcp;
 pub mod node;
 pub mod odoo;
+pub mod operations;
 pub mod php;
 pub mod postgres;
 pub mod projects;

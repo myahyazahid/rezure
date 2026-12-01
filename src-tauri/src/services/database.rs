@@ -1228,10 +1228,13 @@ fn exports() -> MutexGuard<'static, HashMap<String, RunningExport>> {
 /// A race with the dump finishing on its own is expected and harmless: if
 /// it has already exited there's nothing left to stop, and this just
 /// reports that rather than treating it as an error.
-pub fn cancel_export(name: &str) -> bool {
+///
+/// `actor` is kept on the export's token as who stopped it, so a caller
+/// following the export (an MCP job) can tell the user stopped it.
+pub fn cancel_export(name: &str, actor: Actor) -> bool {
     match exports().get_mut(name) {
         Some(export) => {
-            export.cancel.cancel();
+            export.cancel.cancel_by(actor);
             if let Some(child) = export.child.as_mut() {
                 let _ = child.kill();
             }
@@ -1938,7 +1941,7 @@ mod tests {
     /// on its own. This must read as "nothing to stop", not as an error.
     #[test]
     fn cancelling_an_export_that_is_not_running_reports_nothing_to_stop() {
-        assert!(!cancel_export("no_such_export_is_running"));
+        assert!(!cancel_export("no_such_export_is_running", Actor::Ui));
     }
 
     #[test]

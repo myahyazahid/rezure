@@ -10,6 +10,12 @@ rust-version = "1.88"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+# The MCP bridge (`rezure-mcp.exe`, TahapMCP-05) builds in the same target
+# folder, so a dev build of it lands beside `rezureapp.exe`. `cargo build`
+# here still builds only the app; the bridge is `-p rezure-mcp`.
+[workspace]
+members = ["mcp-bridge"]
+
 [lib]
 name = "rezureapp_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

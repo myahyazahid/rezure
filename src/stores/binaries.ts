@@ -1,14 +1,11 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 import type { BinaryStatus, InstallProgress, LocalDbRelease } from '@/types/binary'
 import type { InstalledVersion, MariaDbRelease } from '@/types/runtime'
 import { useServicesStore } from '@/stores/services'
 import { useDbConnectionsStore } from '@/stores/dbConnections'
-
-// Keep in sync with `PROGRESS_EVENT` in src-tauri/src/services/binaries.rs
-const PROGRESS_EVENT = 'binary://install-progress'
+import { trackInstallProgress } from '@/composables/installProgress'
 
 function errorMessage(e: unknown): string {
   if (typeof e === 'string') return e
@@ -48,9 +45,7 @@ export const useBinariesStore = defineStore('binaries', () => {
     return id === 'sqllocaldb' || id.startsWith('sqllocaldb-')
   }
 
-  listen<InstallProgress>(PROGRESS_EVENT, (event) => {
-    progress.value[event.payload.id] = event.payload
-  })
+  trackInstallProgress(progress)
 
   async function fetchAll() {
     loading.value = true

@@ -150,6 +150,7 @@ pub fn run() {
                 commands::settings::storage_paths,
                 commands::mcp::mcp_status,
                 commands::mcp::set_mcp_access,
+                commands::operations::cancel_operation,
                 commands::db_profiles::list_db_profiles,
                 commands::db_profiles::active_db_profile,
                 commands::db_profiles::detect_db_profiles,
@@ -315,6 +316,9 @@ pub fn run() {
                 // Same for the resource locks every action takes its keys
                 // from — see `services::ops_lock`.
                 app.manage(services::ops_lock::OpsLock::new());
+                // Every long operation still running, so the UI can cancel
+                // one by id — see `services::progress::Operations`.
+                app.manage(services::progress::Operations::new());
                 // Where every service keeps its output — see
                 // `services::logs`. Shared with the services just below.
                 let logs = services::logs::Logs::new();

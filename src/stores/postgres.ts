@@ -1,14 +1,11 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 import type { PostgresRelease, PostgresVersion } from '@/types/runtime'
 import type { InstallProgress } from '@/types/binary'
 import { useServicesStore } from '@/stores/services'
 import { useDbConnectionsStore } from '@/stores/dbConnections'
-
-// Keep in sync with `PROGRESS_EVENT` in src-tauri/src/services/binaries.rs
-const PROGRESS_EVENT = 'binary://install-progress'
+import { trackInstallProgress } from '@/composables/installProgress'
 
 function errorMessage(e: unknown): string {
   if (typeof e === 'string') return e
@@ -33,9 +30,7 @@ export const usePostgresStore = defineStore('postgres', () => {
   const installingVersion = ref<string | null>(null)
 
   const progress = ref<Record<string, InstallProgress>>({})
-  listen<InstallProgress>(PROGRESS_EVENT, (event) => {
-    progress.value[event.payload.id] = event.payload
-  })
+  trackInstallProgress(progress)
 
   const active = computed(() => versions.value.find((v) => v.active) ?? null)
 

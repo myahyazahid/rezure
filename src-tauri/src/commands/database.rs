@@ -77,7 +77,7 @@ pub async fn export_database(app: AppHandle, name: String) -> Result<String, App
 /// normal, not an error.
 #[tauri::command]
 pub fn cancel_export(name: String) -> bool {
-    database::cancel_export(&name)
+    database::cancel_export(&name, Actor::Ui)
 }
 
 #[tauri::command]

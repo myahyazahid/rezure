@@ -1,13 +1,10 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 import type { ComposerRelease, ComposerVersion } from '@/types/runtime'
 import type { InstallProgress } from '@/types/binary'
 import { usePhpStore } from '@/stores/php'
-
-// Keep in sync with `PROGRESS_EVENT` in src-tauri/src/services/binaries.rs
-const PROGRESS_EVENT = 'binary://install-progress'
+import { trackInstallProgress } from '@/composables/installProgress'
 
 function errorMessage(e: unknown): string {
   if (typeof e === 'string') return e
@@ -35,9 +32,7 @@ export const useComposerStore = defineStore('composer', () => {
   const installingVersion = ref<string | null>(null)
 
   const progress = ref<Record<string, InstallProgress>>({})
-  listen<InstallProgress>(PROGRESS_EVENT, (event) => {
-    progress.value[event.payload.id] = event.payload
-  })
+  trackInstallProgress(progress)
 
   /** An install or switch re-points the global `composer` link when it's
    *  on, so the PATH card's status is stale until refetched. */

@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod audit;
+pub mod jobs;
 pub mod pipe;
 pub mod redact;
 pub mod server;
