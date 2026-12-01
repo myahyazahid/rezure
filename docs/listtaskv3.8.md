@@ -27,7 +27,10 @@ Status per 2026-12-01.
   - [ ] Export database: progres tampil, dan batal masih berfungsi.
   - [ ] Logs: buka halaman Logs beberapa menit setelah service start. Baris awal tetap tampil
         dengan warna level yang benar.
-  - [ ] `AGENTS.md` di Rezure home isinya sama seperti sebelum refactor (bandingkan file).
+  - [x] `AGENTS.md` di Rezure home isinya sama seperti sebelum refactor (bandingkan file).
+        *(2026-12-01: `C:\rezure\AGENTS.md` yang ditulis v3.7 pada 2026-11-25 dibandingkan
+        dengan render kode sekarang dari data mesin yang sama: scan `www` asli dan salinan
+        `rezure.db`. Hasilnya identik byte per byte. Lihat catatan 1a di bawah.)*
   - [ ] *(Tambahan dari FND-14)* Toggle "Use Rezure's PHP everywhere" off lalu on: PATH dan
         junction berubah seperti biasa.
   - [ ] *(Tambahan dari FND-14)* Install Node/Composer versi baru saat toggle aktif: link
@@ -61,6 +64,9 @@ Status per 2026-12-01.
 
 ## C. Dibawa ke v3.9 (sudah tercatat di dokumen v3.8)
 
+Sudah dijadwalkan di `docs/v3/rezure-app-v3.9-phases-tasks.md`: nomor 8, 9, dan 12 di
+TahapMCP-02, nomor 10 di TahapMCP-06, dan nomor 11 di TahapMCP-14.
+
 - [ ] **8.** `set_bundled_php_extension` dijadikan fungsi aksi (`Ctx`, `Actor`, resolver,
       aktivitas `Php`, kunci untuk `conf.d`). Dibutuhkan tool MCP `set_php_extension`.
 - [ ] **9.** `install_composer` dijadikan aksi (kunci `install:composer@<versi>`, `Progress`,
@@ -73,6 +79,20 @@ Status per 2026-12-01.
       panggilan blocking).
 
 ---
+
+## Catatan pengerjaan bagian A
+
+### 1a. Pemeriksaan sebelum tes manual (2026-12-01)
+- Suite dijalankan ulang dengan langkah yang sama persis seperti CI: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` (843 lolos, 67 di-ignore),
+  `oxlint`, `eslint` (tanpa `--fix`), `vue-tsc --build`, `vite build`, dan `npm run test:unit`
+  (9 lolos). Semuanya lolos.
+- `AGENTS.md`: test `#[ignore]` sementara me-render `AGENTS.md` lewat `gather` +
+  `render_agents_md` dengan `Nginx` (scan `www` asli) dan **salinan** `C:\rezure\rezure.db`,
+  lalu menulis hasilnya ke folder sementara. Hasilnya dibandingkan dengan file v3.7: identik.
+  Test dan helper sementaranya sudah dihapus lagi, jadi tidak ada perubahan kode.
+- Temuan kecil: doc comment `db::db_path` menyebut `%LOCALAPPDATA%\Rezure\rezure.db`, padahal
+  `paths::db_file` = `<Rezure home>\rezure.db` (`C:\rezure\rezure.db`). Belum diubah.
 
 ## Catatan pengerjaan bagian B
 
@@ -125,9 +145,11 @@ Status per 2026-12-01.
     dalam).
 - `../../issues`, `../../pulls`, `../../discussions` di `contributing.md` memang link relatif
   GitHub yang jalan, jadi tidak diubah.
-- **Belum, perlu keputusanmu:** `readme.md` menautkan `CODE_OF_CONDUCT.md` dan `LICENSE`
-  ("MIT License"), tapi kedua file itu **tidak ada di repo**. Tambahkan file-nya, atau hapus
-  tautannya.
+- ✅ **`CODE_OF_CONDUCT.md` dan `LICENSE`** (2026-12-01): file-nya ditambahkan, tautannya tidak
+  dihapus. `LICENSE` berisi teks MIT, sesuai `license = "MIT"` di `src-tauri/Cargo.toml` dan
+  readme. `CODE_OF_CONDUCT.md` memakai Contributor Covenant 2.1, dengan kontak pelaporan lewat
+  profil GitHub maintainer (tanpa email). Kalau ingin alamat email khusus, ganti di bagian
+  "Enforcement".
 - Kalau nanti ingin nama file kembali huruf besar (`CONTRIBUTING.md`, `README.md`), lakukan
   `git mv` lalu kembalikan link-nya.
 
