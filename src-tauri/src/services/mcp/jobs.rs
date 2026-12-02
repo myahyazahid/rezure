@@ -522,6 +522,23 @@ mod tests {
         }
     }
 
+    /// Waits until `done`, however long a busy machine takes (up to 30 s),
+    /// rather than sleeping a guessed time.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never happened: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn mysql_held(ctx: &Ctx) -> bool {
+        ctx.ops.holder("service:mysql").is_some()
+    }
+
     fn rounds(n: u64) -> Map<String, Value> {
         let Value::Object(args) = json!({ "rounds": n }) else {
             unreachable!()
@@ -545,7 +562,7 @@ mod tests {
         let jobs = Jobs::new();
         let job = jobs.start(&ctx, "s-1", &SLOW, rounds(30), mcp());
 
-        assert!(!job.wait(Duration::from_millis(50)).await);
+        until("the first step", || job.view().progress.is_some()).await;
         let view = job.view();
         assert_eq!(view.status, JobStatus::Running);
         assert_eq!(view.progress.unwrap().step, "downloading");
@@ -627,6 +644,38 @@ mod tests {
         summary: None,
     };
 
+    /// Kept shut until `a_user_action_waiting_on_the_job_interrupts_it` has
+    /// seen what it checks while the job holds mysql. Only that test uses it.
+    static RELEASE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+    /// [`starts`], holding `service:mysql` until [`RELEASE`] opens rather
+    /// than for a set time, so a busy machine can't let go of it early.
+    fn starts_until_released(call: &tools::Call<'_>) -> Result<Value, AppError> {
+        let _held = call.ctx.ops.acquire(
+            &["service:mysql"],
+            call.actor.clone(),
+            "start",
+            crate::services::ops_lock::Mode::Try,
+        )?;
+        let mut open = RELEASE.lock().unwrap();
+        while !*open {
+            open = RELEASED.wait(open).unwrap();
+        }
+        Ok(json!({ "status": "running" }))
+    }
+
+    static STARTS_UNTIL_RELEASED: ToolDef = ToolDef {
+        name: "test_start_until_released",
+        title: "start",
+        description: "start",
+        meta: ToolMeta::manage(),
+        job: JobKind::Long,
+        input_schema: schema,
+        run: starts_until_released,
+        summary: None,
+    };
+
     /// The user acting on mysql while the job holds it, from another thread
     /// as the UI would: waits, then does it.
     fn user_does(ctx: &Ctx, operation: &'static str) -> std::thread::JoinHandle<()> {
@@ -650,16 +699,21 @@ mod tests {
     async fn a_user_action_waiting_on_the_job_interrupts_it() {
         let ctx = ctx();
         let jobs = Jobs::new();
-        let job = jobs.start(&ctx, "s-1", &STARTS, rounds(30), mcp());
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let job = jobs.start(&ctx, "s-1", &STARTS_UNTIL_RELEASED, Map::new(), mcp());
+        until("the job holds mysql", || mysql_held(&ctx)).await;
         let user = user_does(&ctx, "stop");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        until("the user's stop waits on the job", || {
+            !ctx.ops.waits_on(&mcp(), 0).is_empty()
+        })
+        .await;
 
         // Still running, and already says so.
         let view = job.view();
         assert_eq!(view.status, JobStatus::Running);
         assert!(view.user_action.is_some());
 
+        *RELEASE.lock().unwrap() = true;
+        RELEASED.notify_all();
         assert!(job.wait(Duration::from_secs(5)).await);
         user.join().unwrap();
         let view = job.view();
@@ -688,7 +742,9 @@ mod tests {
         let ctx = ctx();
         let jobs = Jobs::new();
         let job = jobs.start(&ctx, "s-1", &STARTS, rounds(20), mcp());
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Once the job has mysql: the user getting there first would turn
+        // the job away instead, which is another test.
+        until("the job holds mysql", || mysql_held(&ctx)).await;
         let user = user_does(&ctx, "start");
 
         assert!(job.wait(Duration::from_secs(5)).await);

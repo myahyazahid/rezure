@@ -1647,11 +1647,11 @@ butir "Ditunda" di dokumen v3.8 (tombol batal install, penghapusan `service://ch
 
 ## TahapMCP-16 — Regresi dan rilis
 
-- [ ] Versi dinaikkan ke **3.9.0** di kelima file (lihat bagian atas dokumen).
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets`: bersih (crate app dan crate jembatan).
-- [ ] `cargo test --lib`: lolos, termasuk test MCP dan `architecture.rs`.
-- [ ] `npm run lint`, `vue-tsc --build`, `vite build`, `npm run test:unit`: lolos.
-- [ ] CI (`.github/workflows/ci.yml`) ikut membangun dan mengecek crate jembatan.
+- [x] Versi dinaikkan ke **3.9.0** di kelima file (lihat bagian atas dokumen).
+- [x] `cargo fmt --check`, `cargo clippy --all-targets`: bersih (crate app dan crate jembatan).
+- [x] `cargo test --lib`: lolos, termasuk test MCP dan `architecture.rs`.
+- [x] `npm run lint`, `vue-tsc --build`, `vite build`, `npm run test:unit`: lolos.
+- [x] CI (`.github/workflows/ci.yml`) ikut membangun dan mengecek crate jembatan.
 - [ ] TahapMCP-13: kesembilan skenario sudah dites dan hasilnya dicatat.
 - [ ] Tes manual di app (`npm run tauri dev` dan installer hasil `npm run tauri build`):
   - [ ] Default setelah install/upgrade: MCP mati, dan jembatan membalas "MCP is turned off".
@@ -1696,6 +1696,57 @@ butir "Ditunda" di dokumen v3.8 (tombol batal install, penghapusan `service://ch
         (TahapMCP-14).
 - [ ] `npm run tauri:release` (membangun jembatan, lalu `tauri build` dengan `tauri.bundle.conf.json`, lihat Hasil TahapMCP-05) dengan kunci signing updater. Pastikan `rezure-mcp.exe` ikut
       ter-install di samping `rezure.exe`. Lalu publish di dashboard Releases.
+      *(Build percobaan tanpa signing sudah lolos dan `rezure-mcp.exe` terbukti ikut terpasang,
+      lihat Hasil TahapMCP-16. Yang tersisa: build sungguhan dengan kunci signing, lalu publish.)*
+
+### Hasil TahapMCP-16 (2026-12-03): bagian otomatis
+
+**Status:** semua yang bisa dicek otomatis lolos. **Tersisa untuk maintainer:** kesembilan skenario
+uji live TahapMCP-13, tes manual di app (daftar di atas), build rilis dengan kunci signing, dan
+publish.
+
+| Cek | Hasil |
+|---|---|
+| Versi | 3.9.0 di `package.json`, `package-lock.json` (root dan `packages[""]`), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`rezureapp`), dan `src-tauri/tauri.conf.json`. `rezureapp.exe` hasil build membaca `ProductVersion` 3.9.0. Crate jembatan tetap 1.0.0 (versinya sendiri, tidak dibaca di mana pun selain `serverInfo` fallback) |
+| Rust | `cargo fmt --all --check` bersih. `cargo clippy --all-targets -D warnings` bersih untuk app dan jembatan. `cargo test --lib` 1.039 lolos (71 `#[ignore]`). `cargo test -p rezure-mcp` 17 lolos. End-to-end jembatan ↔ server (`the_bridge_reaches_the_server`) lolos |
+| Frontend | `npm run lint`, `vue-tsc --build`, `vite build`, dan `npm run test:unit` (17) lolos |
+| CI | `ci.yml` sudah menjalankan fmt (`--all`), clippy, dan test untuk app dan `rezure-mcp`, plus langkah end-to-end jembatan (sejak TahapMCP-05). Tidak perlu diubah |
+| Build rilis percobaan | `npm run build:bridge`, lalu `tauri build --config src-tauri/tauri.bundle.conf.json` dengan dua tambahan: `--bundles nsis` (MSI butuh WiX dan tidak menguji hal lain) dan `bundle.createUpdaterArtifacts: false` (supaya tidak butuh kunci signing). Lolos dan menghasilkan `rezureapp_3.9.0_x64-setup.exe` (30,2 MB). App 27,9 MB (24,5 MB di 3.8). Jembatan 414 KB |
+| Jembatan di installer | Skrip NSIS yang dihasilkan (`target/release/nsis/x64/installer.nsi`) memasang `rezure-mcp.exe` di `$INSTDIR`, folder yang sama dengan `rezureapp.exe` (bagian "Copy external binaries"), dan menghapusnya saat uninstall. Installer **tidak dijalankan**, supaya tidak memasang Rezure di mesin pengembangan |
+| Smoke test jembatan rilis | `target/release/rezure-mcp.exe` dengan `initialize` + `tools/list` lewat stdin (tanpa `tools/call`, supaya Rezure tidak ikut terbuka): menjawab dengan capability lengkap, instructions "isn't running", dan satu tool `open_rezure`. Tidak ada proses Rezure yang terbuka |
+
+**Flaky test kedua yang ditemukan regresi.** Run pertama gagal di
+`services::mcp::jobs::tests::a_user_action_waiting_on_the_job_interrupts_it` (test TahapMCP-07),
+karena masalah yang sama dengan `lifecycle`: `sleep(80ms)` lalu `sleep(50ms)` dengan anggapan job
+sudah memegang `service:mysql` dan stop dari user sudah tercatat menunggu. Di mesin yang sibuk
+(regresi ini jalan bersamaan dengan build frontend), job bisa sudah melepas kunci sebelum user
+mencoba, jadi tidak ada tunggu yang tercatat. Perbaikannya:
+- Helper `until(what, done)` (maksimal 30 detik) dan `mysql_held(ctx)`, sebagai pengganti tebakan
+  waktu.
+- Test itu sekarang memakai tool `STARTS_UNTIL_RELEASED`, yang menahan `service:mysql` sampai test
+  membuka gerbang (`RELEASE`). Urutannya: job memegang kunci → stop dari user → tunggunya tercatat →
+  cek `user_action` saat job masih berjalan → buka gerbang.
+- `the_user_doing_the_same_thing_is_no_interruption` menunggu job memegang kunci dulu. Kalau user
+  sampai duluan, job yang ditolak, dan itu skenario lain.
+- `a_long_job_reports_progress_under_its_own_id_until_it_succeeds` menunggu langkah pertama
+  dilaporkan, bukan `wait(50ms)`.
+
+Pola `sleep` lain di test MCP sudah diperiksa. Sisanya hanya dipakai untuk memastikan "tidak terjadi
+apa-apa", sehingga mesin lambat tidak bisa membuatnya gagal palsu. Stres-test: modul
+`services::mcp`, `services::lifecycle`, dan `services::ops_lock` dijalankan 60 kali (6 salinan
+paralel, 32 thread masing-masing): 0 gagal. Setelah itu `cargo test --lib` penuh lolos.
+
+**Catatan di luar v3.9:** `npx prettier --check src` memberi peringatan untuk
+`src/stores/appearance.ts`. File itu berasal dari commit v3.8 (`cbd5bea`), tidak diubah di v3.9, dan
+seluruh isinya terdeteksi beda, jadi kemungkinan besar soal line ending. Tidak disentuh. CI tidak
+menjalankan Prettier.
+
+**Langkah rilis untuk maintainer:**
+1. Jalankan skenario TahapMCP-13 (runbook di "Hasil TahapMCP-13") dan isi "Hasil tes skenario".
+2. Jalankan tes manual di atas dengan `npm run tauri dev`, lalu dengan installer.
+3. `npm run tauri:release` dengan `TAURI_SIGNING_PRIVATE_KEY` (dan password-nya). Ini menimpa
+   installer percobaan di `target/release/bundle/nsis/`.
+4. Publish di dashboard Releases dengan catatan rilis di bawah.
 
 ### Catatan rilis (untuk dashboard)
 
@@ -1870,7 +1921,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-13 | Sebagian (tinjauan + perbaikan selesai, uji live belum) | Tinjauan kering 9 skenario: `port_holder` memberi `advice`, `add_db_profile` hanya memakai binary dari datadir yang dideteksi Rezure (celah keamanan dan fungsi), catatan PHP aktif di `diagnose_project`, skenario 4 sudah ditangani vhost (`[::1]` backup), arti verdict `localdb_health`, `match-php-version` memakai `stack.php`. Runbook uji live siap |
 | TahapMCP-14 | Selesai (tes manual teks "being … by …" di app belum) | `architecture.rs`: `mcp_tools_are_doors` (dicoba dengan pelanggaran sungguhan) dan `mcp_registry` (level, annotations, persetujuan, argumen mirip persetujuan). `ops://held` menggantikan `service://changed` (sisa 11). Snapshot command sesuai. Cek 64 tool: `add_db_profile` → `db_profiles::add_datadir_profile`, resolver LocalDB → `msi::resolve_localdb_release` |
 | TahapMCP-15 | Selesai | `docs/v1/mcp.md` (baru), bagian MCP di `how-rezure-works.md`, baris MCP di `AGENTS.md` (snapshot dibuat ulang), §3c di `architecture.md`, checklist MCP di `contributing.md`, satu baris di `readme.md`. Sisa v3.8 item 8–12 dicentang |
-| TahapMCP-16 | Belum | |
+| TahapMCP-16 | Bagian otomatis selesai (2026-12-03). Uji live, tes manual, build bertanda tangan, dan publish belum (maintainer) | Versi 3.9.0 di kelima file. Regresi Rust dan frontend lolos (1.039 + 17 + 17, end-to-end jembatan). Build NSIS percobaan tanpa signing lolos, dan `rezure-mcp.exe` ikut terpasang di samping `rezureapp.exe`. Flaky test `jobs` (sleep → tunggu kunci + gerbang) dibetulkan, stres-test 60× lolos |
 
 ## Hasil tes skenario
 
