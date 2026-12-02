@@ -189,9 +189,7 @@ fn fix_disk_with<T>(
 ) -> Result<T, AppError> {
     let result = apply();
     if let Err(err) = &result {
-        if actor == Actor::Ui {
-            ctx.record_error(err, "localdb.fix_disk", mssql_localdb::SERVICE_ID);
-        }
+        ctx.record_error(&actor, err, "localdb.fix_disk", mssql_localdb::SERVICE_ID);
     }
     let change = Change::new(
         actor,
@@ -476,10 +474,11 @@ fn logged_errors(log: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A failed fix is reported to telemetry only when the user asked for
-    /// it, and recorded in the activity stream whoever did.
+    /// A failed fix is reported to telemetry (marked when an AI app asked,
+    /// see `Ctx::record_telemetry`), and recorded in the activity stream
+    /// whoever did.
     #[test]
-    fn a_failed_fix_is_reported_for_the_user_only_and_always_recorded() {
+    fn a_failed_fix_is_reported_and_recorded_whoever_asked() {
         use crate::services::activity::Outcome;
         use crate::services::ServiceManager;
 
@@ -500,7 +499,16 @@ mod tests {
             client: "test".to_string(),
         };
         assert!(fix_disk_with(&ctx, mcp, cancelled).is_err());
-        assert!(sink.telemetry().is_empty());
+        let reported = sink.telemetry();
+        assert_eq!(reported.len(), 1, "an AI app's failure counts too, marked");
+        assert_eq!(
+            reported[0].payload.clone().build(),
+            Some(serde_json::json!({
+                "action": "localdb.fix_disk",
+                "service": "sqlserver",
+                "source": "mcp"
+            }))
+        );
         let entries = ctx.activity.after(0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].domain, Domain::LocalDb);

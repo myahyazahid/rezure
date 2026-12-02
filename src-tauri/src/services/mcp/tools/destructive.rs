@@ -1,6 +1,6 @@
 //! The destructive tools (TahapMCP-10): drop, delete, remove, recreate.
-//! Callable from Manage with the user's approval for each call (TahapMCP-09),
-//! straight away at Full access.
+//! Callable from Manage ("Auto (safe)" in Settings) with the user's approval
+//! for each call (TahapMCP-09), straight away at Full access.
 //!
 //! Each has a `summary`: what the call would take away, read from the real
 //! state through read functions — the database's size and table count, the
@@ -26,8 +26,8 @@ pub const DROP_DATABASE: ToolDef = ToolDef {
     title: "Drop a database",
     description: "Deletes a database, its tables and data, on the server the Databases page \
                   points at (Rezure's own; a remote server is refused). There's no undo - \
-                  export_database first if it might be needed. At Manage the user approves \
-                  each call.",
+                  export_database first if it might be needed. At the Auto (safe) level the user \
+                  approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Quick,
     input_schema: database_schema,
@@ -81,8 +81,8 @@ pub const DELETE_PROJECT: ToolDef = ToolDef {
     title: "Delete a project",
     description: "Deletes a project in Rezure's www folder: its dev server stopped, its folder \
                   moved to the Recycle Bin, its vhost, history and pins removed. A linked \
-                  project is refused - use unlink_project, which keeps the files. At Manage the \
-                  user approves each call.",
+                  project is refused - use unlink_project, which keeps the files. At the Auto \
+                  (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Long,
     input_schema: project_schema,
@@ -132,7 +132,7 @@ pub const DROP_POSTGRES_ROLE: ToolDef = ToolDef {
     name: "drop_postgres_role",
     title: "Drop a PostgreSQL user",
     description: "Deletes a role from Rezure's PostgreSQL. A role that still owns databases is \
-                  refused by PostgreSQL. At Manage the user approves each call.",
+                  refused by PostgreSQL. At the Auto (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Quick,
     input_schema: role_schema,
@@ -193,7 +193,7 @@ pub const REMOVE_VERSION: ToolDef = ToolDef {
     title: "Remove a version",
     description: "Removes an installed PHP version from disk. Only PHP can be removed (Rezure \
                   can't remove Node.js, PostgreSQL, MariaDB or Composer versions, not even from \
-                  its window). At Manage the user approves each call.",
+                  its window). At the Auto (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Quick,
     input_schema: remove_version_schema,
@@ -259,8 +259,8 @@ fn remove_version_summary(call: &Call<'_>) -> Result<ApprovalSummary, AppError> 
 pub const REMOVE_DB_PROFILE: ToolDef = ToolDef {
     name: "remove_db_profile",
     title: "Remove a database profile",
-    description: "Forgets a database profile. Its data folder is left untouched on disk. At \
-                  Manage the user approves each call.",
+    description: "Forgets a database profile. Its data folder is left untouched on disk. At the \
+                  Auto (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Quick,
     input_schema: super::manage::profile_schema,
@@ -297,7 +297,7 @@ pub const REMOVE_DB_CONNECTION: ToolDef = ToolDef {
     name: "remove_db_connection",
     title: "Remove a database connection",
     description: "Forgets a saved database connection and its saved passwords. Nothing on the \
-                  server changes. At Manage the user approves each call.",
+                  server changes. At the Auto (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Quick,
     input_schema: super::manage::connection_schema,
@@ -329,7 +329,7 @@ pub const RECREATE_LOCALDB_INSTANCE: ToolDef = ToolDef {
     title: "Recreate the LocalDB instance",
     description: "Deletes Rezure's SQL Server LocalDB instance and creates it afresh - for an \
                   instance that won't start. Its databases are detached (their files stay, but \
-                  must be attached again). At Manage the user approves each call.",
+                  must be attached again). At the Auto (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Long,
     input_schema: super::no_arguments,
@@ -342,8 +342,8 @@ pub const SWITCH_LOCALDB_RELEASE: ToolDef = ToolDef {
     title: "Move LocalDB to another release",
     description: "Recreates Rezure's SQL Server LocalDB instance on another installed release \
                   (2022, 2019, 2017 - see list_available_versions). Its databases are detached, \
-                  and ones from a newer release can't be attached to an older one. At Manage the \
-                  user approves each call.",
+                  and ones from a newer release can't be attached to an older one. At the Auto \
+                  (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),
     job: JobKind::Long,
     input_schema: release_schema,

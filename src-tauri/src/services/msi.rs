@@ -170,22 +170,48 @@ pub struct LocalDbRelease {
 /// instance runs on. Spawns `SqlLocalDB info` (cached briefly) to read that.
 pub fn localdb_releases() -> Vec<LocalDbRelease> {
     let active = mssql_localdb::instance_folder();
-    PACKAGES
-        .iter()
-        .filter_map(|pkg| {
-            let folder = pkg.localdb_folder()?;
-            let major = (folder / 10).to_string();
-            Some(LocalDbRelease {
-                id: pkg.id.to_string(),
-                release: mssql_localdb::release_for_major(&major)
-                    .unwrap_or(&major)
-                    .to_string(),
-                version: pkg.version.to_string(),
-                installed: pkg.is_installed(),
-                active: active == Some(folder),
-            })
+    localdb_packages()
+        .map(|(pkg, folder, release)| LocalDbRelease {
+            id: pkg.id.to_string(),
+            release,
+            version: pkg.version.to_string(),
+            installed: pkg.is_installed(),
+            active: active == Some(folder),
         })
         .collect()
+}
+
+/// Each LocalDB package Rezure offers, newest first, with its instance
+/// folder (`150`) and its release year (`2019`).
+fn localdb_packages() -> impl Iterator<Item = (&'static MsiPackage, u32, String)> {
+    PACKAGES.iter().filter_map(|pkg| {
+        let folder = pkg.localdb_folder()?;
+        let major = (folder / 10).to_string();
+        let release = mssql_localdb::release_for_major(&major).map_or(major, str::to_string);
+        Some((pkg, folder, release))
+    })
+}
+
+/// The package id of the LocalDB release `query` names: its id
+/// (`sqllocaldb-2019`), its release year (`2019`) or its installer's version
+/// (`15.0.2000.5`). Anything else lists the releases there are. Reads
+/// nothing on the machine, so it's cheap enough for any caller to resolve
+/// with.
+pub fn resolve_localdb_release(query: &str) -> Result<&'static str, AppError> {
+    let query = query.trim();
+    let offered: Vec<_> = localdb_packages().collect();
+    offered
+        .iter()
+        .find(|(pkg, _, release)| pkg.id == query || release == query || pkg.version == query)
+        .map(|(pkg, _, _)| pkg.id)
+        .ok_or_else(|| AppError::InvalidChoice {
+            what: "LocalDB release".to_string(),
+            value: query.to_string(),
+            available: offered
+                .iter()
+                .map(|(_, _, release)| release.clone())
+                .collect(),
+        })
 }
 
 pub fn find(id: &str) -> Option<&'static MsiPackage> {
@@ -376,6 +402,36 @@ fn run_installer(pkg: &MsiPackage, bytes: &[u8]) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_localdb_release_is_named_by_id_year_or_version() {
+        assert_eq!(
+            resolve_localdb_release("sqllocaldb-2019").unwrap(),
+            "sqllocaldb-2019"
+        );
+        assert_eq!(
+            resolve_localdb_release(" 2019 ").unwrap(),
+            "sqllocaldb-2019"
+        );
+        assert_eq!(resolve_localdb_release("2022").unwrap(), "sqllocaldb");
+        assert_eq!(
+            resolve_localdb_release("14.0.1000.169").unwrap(),
+            "sqllocaldb-2017"
+        );
+    }
+
+    /// The ODBC driver is an MSI too, but not a LocalDB release.
+    #[test]
+    fn anything_else_lists_the_releases() {
+        for query in ["2016", "msodbcsql", ""] {
+            match resolve_localdb_release(query) {
+                Err(AppError::InvalidChoice { available, .. }) => {
+                    assert_eq!(available, ["2022", "2019", "2017"], "{query:?}")
+                }
+                other => panic!("{query:?}: expected InvalidChoice, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn every_pin_is_a_sha256_and_a_versioned_microsoft_url() {

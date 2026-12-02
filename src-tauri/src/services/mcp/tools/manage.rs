@@ -13,10 +13,9 @@ use super::{
     block_on, object, optional_bool, optional_string, project_arg, string_arg, to_value, Call,
     JobKind, ToolDef,
 };
-use crate::config::profiles::ProfileSource;
 use crate::services::connections::{self, ConnectionRequest};
 use crate::services::db_engine::Engine;
-use crate::services::db_profiles::{self, AddProfile};
+use crate::services::db_profiles::{self, AddDatadir};
 use crate::services::mcp::access::ToolMeta;
 use crate::services::postgres_roles::{self, NewRole};
 use crate::services::runtime::{self, Runtime};
@@ -328,24 +327,8 @@ fn install_version(call: &Call<'_>) -> Result<Value, AppError> {
         // accept, in Rezure, so it's never accepted here — the installer
         // refuses, and says so.
         _ => {
-            let releases = msi::localdb_releases();
-            let id = releases
-                .iter()
-                .find(|release| {
-                    release.id == version
-                        || release.release == version
-                        || release.version == version
-                })
-                .map(|release| release.id.clone())
-                .ok_or_else(|| AppError::InvalidChoice {
-                    what: "LocalDB release".to_string(),
-                    value: version.to_string(),
-                    available: releases
-                        .iter()
-                        .map(|release| release.release.clone())
-                        .collect(),
-                })?;
-            to_value(block_on(installs::install_binary(ctx, &id, false, actor))??)?
+            let id = msi::resolve_localdb_release(version)?;
+            to_value(block_on(installs::install_binary(ctx, id, false, actor))??)?
         }
     };
     Ok(json!({ "runtime": runtime, "version": version, "installed": installed }))
@@ -878,38 +861,17 @@ fn add_db_profile(call: &Call<'_>) -> Result<Value, AppError> {
             &["mysql", "mariadb"],
         )?),
     };
-    let datadir_path = string_arg(call, "datadir_path")?.to_string();
-    // The build (and its my.ini) only ever comes from a folder Rezure found
-    // itself in Laragon's or XAMPP's usual place — never from a path the AI
-    // app sent, since switching to the profile runs that binary.
-    let detected = db_profiles::detect()
-        .into_iter()
-        .find(|found| same_folder(&found.datadir_path, &datadir_path));
-    let request = AddProfile {
+    // No build is taken from the AI app: `add_datadir_profile` uses only the
+    // one Rezure detected itself for this datadir, if any.
+    let request = AddDatadir {
         name: string_arg(call, "name")?.to_string(),
+        datadir_path: string_arg(call, "datadir_path")?.to_string(),
         engine,
         version: string_arg(call, "version")?.to_string(),
         port: super::port_arg(call)?,
-        source: detected
-            .as_ref()
-            .map_or(ProfileSource::Custom, |found| found.source),
-        binary_dir: detected.as_ref().and_then(|found| found.binary_dir.clone()),
-        defaults_file: detected.and_then(|found| found.defaults_file),
-        datadir_path,
     };
-    let profiles = db_profiles::add_profile(call.ctx, request, call.actor.clone())?;
+    let profiles = db_profiles::add_datadir_profile(call.ctx, request, call.actor.clone())?;
     Ok(json!({ "profiles": to_value(profiles)? }))
-}
-
-/// Whether `a` and `b` name the same folder, however they're spelled.
-fn same_folder(a: &str, b: &str) -> bool {
-    let spell = |path: &str| {
-        path.trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    spell(a) == spell(b)
 }
 
 // ------------------------------------------------------------ connections
@@ -1058,25 +1020,3 @@ pub const TOOLS: &[ToolDef] = &[
     ADD_DB_CONNECTION,
     TEST_DB_CONNECTION,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// How a detected datadir is matched with the one the AI app sent.
-    #[test]
-    fn a_folder_matches_however_it_is_spelled() {
-        assert!(same_folder(
-            r"C:\laragon\data\mysql-8",
-            "c:/Laragon/data/mysql-8/"
-        ));
-        assert!(!same_folder(
-            r"C:\laragon\data\mysql-8",
-            r"C:\laragon\data\mysql-8.4"
-        ));
-        assert!(!same_folder(
-            r"D:\laragon\data\mysql-8",
-            r"C:\laragon\data\mysql-8"
-        ));
-    }
-}

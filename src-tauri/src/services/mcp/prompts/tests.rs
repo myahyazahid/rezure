@@ -174,7 +174,7 @@ fn rendering_says_what_was_given_and_what_wasnt() {
         "{text}"
     );
     assert!(text.contains("- symptom: the site shows 502\n"), "{text}");
-    assert!(text.contains("access level is Manage"), "{text}");
+    assert!(text.contains("access level is Auto (safe)"), "{text}");
 
     let diagnose = find("diagnose-project").unwrap();
     let text = render(diagnose, Level::ReadOnly, &Map::new()).unwrap();

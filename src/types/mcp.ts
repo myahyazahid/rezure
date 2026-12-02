@@ -17,11 +17,22 @@ export interface McpBridge {
   exists: boolean
 }
 
+/** The pipe AI apps connect through — mirrors `services::mcp::pipe::PipeStatus`. */
+export interface McpPipeStatus {
+  /** AI apps can connect right now. */
+  open: boolean
+  /** Why it isn't open although MCP is on, in words for the user. */
+  error: string | null
+  /** When that happened, in ms since the epoch. */
+  failedAt: number | null
+}
+
 /** What Settings → MCP shows — mirrors `services::mcp::McpStatus`. */
 export interface McpStatus {
   access: McpAccess
   sessions: McpSession[]
   bridge: McpBridge
+  pipe: McpPipeStatus
 }
 
 /** One AI app's config to paste — mirrors `services::mcp::ConfigSnippet`. */
@@ -49,7 +60,7 @@ export interface McpCall {
   durationMs: number
 }
 
-/** A destructive action an AI app asked for at the Manage level, waiting
+/** A destructive action an AI app asked for at the Auto (safe) level, waiting
  *  on the user's answer in Rezure's dialog — mirrors
  *  `services::mcp::approval::Request`. */
 export interface McpApprovalRequest {

@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use super::activity::{Actor, Change};
 use super::ctx::Ctx;
@@ -26,13 +26,6 @@ use super::lifecycle;
 use super::ops_lock::service_key;
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
-
-/// Emitted whenever the supervisor changes a service's state behind the
-/// UI's back — a crash noticed, a restart, a give-up — so the frontend can
-/// refetch instead of showing a stale "Running". Each of those is also
-/// recorded in the activity stream (`services::activity`), which replaces
-/// this event once the frontend listens there (TahapFND-13).
-pub const CHANGED_EVENT: &str = "service://changed";
 
 /// How often services are checked.
 const TICK: Duration = Duration::from_secs(2);
@@ -225,15 +218,11 @@ pub fn spawn(app: AppHandle) {
                 if events.is_empty() {
                     continue;
                 }
+                // Each is recorded in the activity stream, which is what the
+                // window refetches from (`useActivity`, TahapFND-13).
                 for event in &events {
                     report(&app, &ctx, event);
                     record_activity(&ctx, event);
-                }
-                // The frontend already refetches from the entries above
-                // (`useActivity`, TahapFND-13). Still sent through v3.8 for
-                // compatibility; removed once nothing listens (after v3.9).
-                if let Err(err) = app.emit(CHANGED_EVENT, ()) {
-                    log::warn!("failed to emit {CHANGED_EVENT}: {err}");
                 }
             }
         });

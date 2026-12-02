@@ -9,6 +9,7 @@ import type {
   McpBridge,
   McpCall,
   McpConfigSnippet,
+  McpPipeStatus,
   McpSession,
   McpStatus,
 } from '@/types/mcp'
@@ -21,6 +22,8 @@ const APPROVAL_EVENT = 'mcp://approval'
 const APPROVAL_SETTLED_EVENT = 'mcp://approval-settled'
 // Keep in sync with `CHANGED_EVENT` in src-tauri/src/services/mcp/sessions.rs
 const SESSIONS_EVENT = 'mcp://sessions'
+// Keep in sync with `CHANGED_EVENT` in src-tauri/src/services/mcp/pipe.rs
+const PIPE_EVENT = 'mcp://pipe'
 // Keep in sync with `NEW_EVENT` in src-tauri/src/services/activity.rs
 const ACTIVITY_EVENT = 'activity://new'
 
@@ -44,17 +47,26 @@ export const useMcpStore = defineStore('mcp', () => {
 
   const sessions = ref<McpSession[]>([])
   const bridge = ref<McpBridge | null>(null)
+  /** Whether AI apps can connect, or why not (a release build has no log
+   *  file, so this is where a pipe that won't open shows). */
+  const pipe = ref<McpPipeStatus | null>(null)
 
   function apply(status: McpStatus) {
     access.value = status.access
     sessions.value = status.sessions
     bridge.value = status.bridge
+    pipe.value = status.pipe
     loaded.value = true
   }
 
-  /** Keeps the connected apps current while Settings → MCP is open. */
+  /** Keeps the connected apps and the pipe's state current while Settings
+   *  → MCP is open. */
   async function watchSessions(): Promise<UnlistenFn> {
-    return listen(SESSIONS_EVENT, () => fetchStatus())
+    const unlisteners = await Promise.all([
+      listen(SESSIONS_EVENT, () => fetchStatus()),
+      listen(PIPE_EVENT, () => fetchStatus()),
+    ])
+    return () => unlisteners.forEach((unlisten) => unlisten())
   }
 
   // ---- call history
@@ -191,6 +203,7 @@ export const useMcpStore = defineStore('mcp', () => {
     setAccess,
     sessions,
     bridge,
+    pipe,
     watchSessions,
     calls,
     historyError,

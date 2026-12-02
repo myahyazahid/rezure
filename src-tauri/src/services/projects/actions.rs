@@ -359,11 +359,9 @@ pub fn link(
     drop(held);
     record(ctx, actor.clone(), "link", path, &result);
     let outcome = result?;
-    if actor == Actor::Ui {
-        let (name, payload) =
-            telemetry::framework_event(&outcome.detected_framework, outcome.choice.as_ref());
-        ctx.record_telemetry("project.linked", Some(&name), payload);
-    }
+    let (name, payload) =
+        telemetry::framework_event(&outcome.detected_framework, outcome.choice.as_ref());
+    ctx.record_telemetry(&actor, "project.linked", Some(&name), payload);
     Ok(())
 }
 
@@ -471,11 +469,9 @@ pub fn set_framework(
     drop(held);
     record(ctx, actor.clone(), "set_framework", &project.id, &result);
     let change = result?;
-    if actor == Actor::Ui {
-        let (name, payload) =
-            telemetry::framework_event(&change.detected_framework, change.choice.as_ref());
-        ctx.record_telemetry("project.framework_changed", Some(&name), payload);
-    }
+    let (name, payload) =
+        telemetry::framework_event(&change.detected_framework, change.choice.as_ref());
+    ctx.record_telemetry(&actor, "project.framework_changed", Some(&name), payload);
     Ok(())
 }
 

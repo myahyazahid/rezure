@@ -134,17 +134,6 @@ describe('activity refetch scheduler', () => {
     assert.equal(php.calls(), 2)
   })
 
-  it('touch refetches a domain without an entry (service://changed)', () => {
-    const { timers, fire } = manualTimers()
-    const services = counter()
-    const scheduler = createRefetchScheduler({ services: [services.refetch] }, { timers })
-
-    scheduler.touch('services')
-    fire()
-
-    assert.equal(services.calls(), 1)
-  })
-
   it('ignores a domain nothing is listed for', () => {
     const { timers, scheduled } = manualTimers()
     const scheduler = createRefetchScheduler({}, { timers })

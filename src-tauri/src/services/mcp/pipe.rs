@@ -14,10 +14,18 @@
 //! - the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so
 //!   if another process got the name first, Rezure refuses to serve rather
 //!   than share a name someone else owns.
+//!
+//! Whether the pipe is open, and why not when it should be, is kept in
+//! [`PipeHealth`] for Settings → MCP: a release build has no log file, so
+//! that's the one place a user sees "another process holds the name"
+//! (TahapMCP-14, open decision 4).
 
 use std::ffi::c_void;
 use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::LocalFree;
@@ -30,6 +38,87 @@ use super::jobs::Jobs;
 use super::{server, Level};
 use crate::services::ctx::Ctx;
 use crate::utils::private_file::current_user_sid;
+use crate::utils::sync::lock;
+
+/// Sent (without a payload) whenever the pipe opens, closes or fails to.
+pub const CHANGED_EVENT: &str = "mcp://pipe";
+
+/// The pipe as Settings → MCP shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipeStatus {
+    /// AI apps can connect right now.
+    pub open: bool,
+    /// Why it isn't open although the level says it should be, in words
+    /// for the user. Cleared once it opens, or the level goes to `Off`.
+    pub error: Option<String>,
+    /// When that happened, in milliseconds since the Unix epoch.
+    pub failed_at: Option<u64>,
+}
+
+/// Where [`PipeStatus`] is kept. A cheap handle (it travels in `ctx.mcp`).
+#[derive(Clone, Default)]
+pub struct PipeHealth(Arc<Mutex<PipeStatus>>);
+
+impl PipeHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The pipe as it is now.
+    pub fn get(&self) -> PipeStatus {
+        lock(&self.0).clone()
+    }
+
+    /// It opened: any earlier failure is over.
+    fn opened(&self, ctx: &Ctx) {
+        self.change(
+            ctx,
+            PipeStatus {
+                open: true,
+                error: None,
+                failed_at: None,
+            },
+        );
+    }
+
+    /// It closed because the level went to `Off`: nothing is wrong.
+    fn closed(&self, ctx: &Ctx) {
+        self.change(ctx, PipeStatus::default());
+    }
+
+    /// It couldn't open, or stopped taking connections: `error` says why.
+    fn failed(&self, ctx: &Ctx, error: String) {
+        log::warn!("MCP pipe: {error}");
+        self.change(
+            ctx,
+            PipeStatus {
+                open: false,
+                error: Some(error),
+                failed_at: Some(now_ms()),
+            },
+        );
+    }
+
+    fn change(&self, ctx: &Ctx, next: PipeStatus) {
+        let changed = {
+            let mut current = lock(&self.0);
+            let changed = *current != next;
+            *current = next;
+            changed
+        };
+        if changed {
+            ctx.emit(CHANGED_EVENT, &());
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// The pipe's name for the user `username`: `\\.\pipe\rezure-mcp-<user>`,
 /// with anything but letters, digits, `.`, `_` and `-` in the name turned
@@ -169,6 +258,8 @@ async fn run_on(ctx: Ctx, name: String) {
         if closed {
             return;
         }
+        // Off: a failure to open is no longer something to fix.
+        ctx.mcp.pipe.closed(&ctx);
     }
 }
 
@@ -176,22 +267,35 @@ async fn run_on(ctx: Ctx, name: String) {
 /// in a task of its own. Sessions close themselves when the level goes to
 /// `Off` (see `server::serve`).
 async fn listen(ctx: Ctx, jobs: Jobs, name: String, stop: CancellationToken) {
+    let health = &ctx.mcp.pipe;
     let security = match UserOnly::new() {
         Ok(security) => security,
         Err(err) => {
-            log::warn!("MCP pipe not opened - its permissions couldn't be set up: {err}");
+            health.failed(
+                &ctx,
+                format!(
+                    "The pipe AI apps connect through couldn't be opened: its permissions \
+                     couldn't be set up ({err})."
+                ),
+            );
             return;
         }
     };
     let mut waiting = match security.create(&name, true) {
         Ok(pipe) => pipe,
         Err(err) => {
-            log::warn!(
-                "MCP pipe {name} not opened: {err} - another process may already hold the name"
+            health.failed(
+                &ctx,
+                format!(
+                    "The pipe AI apps connect through ({name}) couldn't be opened: {err}. \
+                     Another program may already hold that name - close it (or restart \
+                     Windows), then turn MCP off and on again."
+                ),
             );
             return;
         }
     };
+    health.opened(&ctx);
     log::info!("MCP pipe open: {name}");
     loop {
         tokio::select! {
@@ -205,8 +309,14 @@ async fn listen(ctx: Ctx, jobs: Jobs, name: String, stop: CancellationToken) {
                 let next = match security.create(&name, false) {
                     Ok(next) => next,
                     Err(err) => {
-                        log::warn!("MCP pipe {name} closed: no new instance: {err}");
-                        break;
+                        health.failed(
+                            &ctx,
+                            format!(
+                                "The pipe AI apps connect through ({name}) stopped taking new \
+                                 connections: {err}. Turn MCP off and on again."
+                            ),
+                        );
+                        return;
                     }
                 };
                 let connection = std::mem::replace(&mut waiting, next);
@@ -221,6 +331,7 @@ async fn listen(ctx: Ctx, jobs: Jobs, name: String, stop: CancellationToken) {
             }
         }
     }
+    health.closed(&ctx);
     log::info!("MCP pipe closed: {name}");
 }
 
@@ -299,8 +410,11 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(ClientOptions::new().open(&name).is_err(), "open while off");
 
+        assert_eq!(ctx.mcp.pipe.get(), PipeStatus::default());
+
         mcp::set_access(&ctx, Level::ReadOnly, Actor::Ui).unwrap();
         assert!(reachable(&name).await, "not open at read-only");
+        assert!(ctx.mcp.pipe.get().open, "Settings must say it's open");
 
         mcp::set_access(&ctx, Level::Off, Actor::Ui).unwrap();
         let mut gone = false;
@@ -312,7 +426,57 @@ mod tests {
             }
         }
         assert!(gone, "still open after off");
+        until(|| !ctx.mcp.pipe.get().open).await;
+        assert_eq!(ctx.mcp.pipe.get(), PipeStatus::default());
         runtime.abort();
+    }
+
+    /// A name another process took first is shown in Settings → MCP (a
+    /// release build has no log), told to the window, and cleared at Off.
+    #[tokio::test]
+    async fn a_pipe_that_cant_open_says_why_until_mcp_is_turned_off() {
+        use crate::services::activity::Actor;
+        use crate::services::{mcp, ServiceManager};
+
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+        let name = unique_name("squatted");
+        let _squatter = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let runtime = tokio::spawn(run_on(ctx.clone(), name.clone()));
+
+        mcp::set_access(&ctx, Level::Full, Actor::Ui).unwrap();
+        until(|| ctx.mcp.pipe.get().error.is_some()).await;
+        let status = ctx.mcp.pipe.get();
+        assert!(!status.open);
+        assert!(status.failed_at.is_some());
+        let error = status.error.unwrap_or_default();
+        assert!(error.contains(&name), "{error}");
+        assert!(error.contains("Another program"), "{error}");
+        assert!(
+            mcp::status(&ctx).pipe.error.is_some(),
+            "McpStatus carries it"
+        );
+        assert!(sink
+            .emitted()
+            .iter()
+            .any(|(event, _)| event == CHANGED_EVENT));
+
+        mcp::set_access(&ctx, Level::Off, Actor::Ui).unwrap();
+        until(|| ctx.mcp.pipe.get().error.is_none()).await;
+        assert_eq!(ctx.mcp.pipe.get(), PipeStatus::default());
+        runtime.abort();
+    }
+
+    /// Waits up to a second for `done`.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..50 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// The real bridge (`rezure-mcp.exe`) against the real server: started

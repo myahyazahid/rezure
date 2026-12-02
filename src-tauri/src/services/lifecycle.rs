@@ -25,8 +25,7 @@ use serde::Serialize;
 
 use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
-use crate::services::ops_lock::{self, Holder, Mode};
-use crate::services::supervisor::CHANGED_EVENT;
+use crate::services::ops_lock::{self, Held, Holder, Mode, HELD_EVENT};
 use crate::services::telemetry::Payload;
 use crate::services::{dev_servers, service_visibility, ServiceHandle, ServiceInfo, ServiceStatus};
 use crate::utils::error::AppError;
@@ -65,9 +64,10 @@ pub fn domain_of(id: &str) -> Domain {
 /// `operation`, taken the way [`mode_for`] says for `actor`.
 ///
 /// A change by anyone but the user is announced to the frontend as
-/// `service://changed`, once the key is taken and again once it's
-/// released, so the Services page can say who's at it (see
-/// [`list_visible`]) and then show the result. The user's own actions need
+/// [`HELD_EVENT`], once for each key when it's taken (with its holder) and
+/// again when it's released, so the Services page can say who's at it while
+/// it happens (as [`list_visible`] does on a fresh read). The result comes
+/// with the activity entry the caller records. The user's own actions need
 /// neither: the page is already waiting on them.
 pub fn with_service<T>(
     ctx: &Ctx,
@@ -98,14 +98,27 @@ pub fn with_keys<T>(
         .acquire(&keys, actor, operation, mode)
         .map_err(|err| name_the_service(err, service))?;
     if announce {
-        ctx.emit(CHANGED_EVENT, &());
+        announce_held(ctx, &keys, true);
     }
     let result = action(service);
     drop(guard);
     if announce {
-        ctx.emit(CHANGED_EVENT, &());
+        announce_held(ctx, &keys, false);
     }
     result
+}
+
+/// Tells the window who now holds each of `keys` (as the lock has it), or
+/// that they're free again.
+fn announce_held(ctx: &Ctx, keys: &[String], taken: bool) {
+    for key in keys {
+        let holder = if taken { ctx.ops.holder(key) } else { None };
+        let held = Held {
+            key: key.clone(),
+            holder,
+        };
+        ctx.emit(HELD_EVENT, &held);
+    }
 }
 
 /// A busy error says the service's name rather than its lock key.
@@ -168,21 +181,23 @@ fn act(
 /// connections), and for as long as another action on it does first, so
 /// run it off the async runtime.
 ///
-/// Reported to telemetry only when the user started it from the Services
-/// page, which is all `docs/telemetry-contract.md` promises: a
+/// Reported to telemetry as `docs/telemetry-contract.md` says: a
 /// `service.start` event with the stack it came up in, or an
-/// `error.report`. Never for a project's dev server (its id and name are
-/// the project's), nor for a name that resolves to no service.
+/// `error.report` — when the user started it from the Services page, or
+/// (marked as such) an AI app over MCP; see [`Ctx::record_telemetry`].
+/// Never for a project's dev server (its id and name are the project's),
+/// nor for a name that resolves to no service.
 pub fn start(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceInfo, AppError> {
     let (id, result) = act(ctx, query, &actor, "start", |s| s.start())?;
-    if reported(&actor, &id) {
+    if reported(&id) {
         match &result {
             Ok(info) => ctx.record_telemetry(
+                &actor,
                 "service.start",
                 Some(&info.name),
                 Payload::StackOf(info.clone()),
             ),
-            Err(err) => ctx.record_error(err, "service.start", &id),
+            Err(err) => ctx.record_error(&actor, err, "service.start", &id),
         }
     }
     result
@@ -193,10 +208,12 @@ pub fn start(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceInfo, AppErr
 /// `error.report`.
 pub fn stop(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceInfo, AppError> {
     let (id, result) = act(ctx, query, &actor, "stop", |s| s.stop())?;
-    if reported(&actor, &id) {
+    if reported(&id) {
         match &result {
-            Ok(info) => ctx.record_telemetry("service.stop", Some(&info.name), Payload::None),
-            Err(err) => ctx.record_error(err, "service.stop", &id),
+            Ok(info) => {
+                ctx.record_telemetry(&actor, "service.stop", Some(&info.name), Payload::None)
+            }
+            Err(err) => ctx.record_error(&actor, err, "service.stop", &id),
         }
     }
     result
@@ -206,9 +223,9 @@ pub fn stop(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceInfo, AppErro
 /// so nothing gets in between. Only a failure is reported.
 pub fn restart(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceInfo, AppError> {
     let (id, result) = act(ctx, query, &actor, "restart", |s| s.restart())?;
-    if reported(&actor, &id) {
+    if reported(&id) {
         if let Err(err) = &result {
-            ctx.record_error(err, "service.restart", &id);
+            ctx.record_error(&actor, err, "service.restart", &id);
         }
     }
     result
@@ -234,8 +251,10 @@ pub fn stop_unreported(ctx: &Ctx, query: &str, actor: Actor) -> Result<ServiceIn
     act(ctx, query, &actor, "stop", |s| s.stop())?.1
 }
 
-fn reported(actor: &Actor, id: &str) -> bool {
-    *actor == Actor::Ui && !dev_servers::is_dev_service(id)
+/// Whether a start, stop or restart of `id` goes to telemetry at all: not a
+/// project's dev server. Who did it is [`Ctx::record_telemetry`]'s call.
+fn reported(id: &str) -> bool {
+    !dev_servers::is_dev_service(id)
 }
 
 /// Opens the web UI the service `query` names serves (Mailpit's inbox) in
@@ -458,14 +477,74 @@ mod tests {
         assert!(sink.telemetry().is_empty());
     }
 
-    /// Startup's own starts weren't reported before `Ctx` either.
+    /// Startup's own starts weren't reported before `Ctx` either, nor are the
+    /// supervisor's.
     #[test]
-    fn only_the_users_actions_are_reported() {
+    fn rezures_own_actions_are_not_reported() {
         let (ctx, sink) = ctx_with(vec![fake("nginx", "Nginx")]);
 
         start(&ctx, "nginx", Actor::Startup).unwrap();
         stop(&ctx, "nginx", Actor::Supervisor).unwrap();
 
+        assert!(sink.telemetry().is_empty());
+    }
+
+    /// Since v3.9 an AI app's start, stop and failed restart count like the
+    /// user's, each marked as coming over MCP.
+    #[test]
+    fn an_ai_apps_actions_are_reported_marked_as_mcp() {
+        let (ctx, sink) = ctx_with(vec![fake("nginx", "Nginx"), failing("php", "PHP")]);
+
+        start(&ctx, "nginx", claude()).unwrap();
+        stop(&ctx, "nginx", claude()).unwrap();
+        restart(&ctx, "php", claude()).unwrap_err();
+
+        let recorded = sink.telemetry();
+        let kinds: Vec<(&str, Option<&str>)> = recorded
+            .iter()
+            .map(|r| (r.event_type.as_str(), r.event_name.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("service.start", Some("Nginx")),
+                ("service.stop", Some("Nginx")),
+                ("error.report", Some("PortInUse")),
+            ]
+        );
+        assert!(matches!(
+            &recorded[0].payload,
+            Payload::FromMcp(inner) if matches!(&**inner, Payload::StackOf(s) if s.id == "nginx")
+        ));
+        // A stop has no payload of its own: it gets one just for the mark.
+        assert_eq!(
+            recorded[1].payload.clone().build(),
+            Some(json!({ "source": "mcp" }))
+        );
+        assert_eq!(
+            recorded[2].payload.clone().build(),
+            Some(json!({ "action": "service.restart", "service": "php", "source": "mcp" }))
+        );
+    }
+
+    /// An AI app is turned away at once while someone else holds the
+    /// service: that's it being told to wait, not an error to report.
+    #[test]
+    fn an_ai_app_finding_the_service_busy_is_not_reported() {
+        let (ctx, sink) = ctx_with(vec![fake("php", "PHP")]);
+        let _user = ctx
+            .ops
+            .acquire(
+                &[ops_lock::service_key("php")],
+                Actor::Ui,
+                "stop",
+                Mode::Try,
+            )
+            .unwrap();
+
+        let err = start(&ctx, "php", claude()).unwrap_err();
+
+        assert!(matches!(err, AppError::ServiceBusy { .. }), "{err:?}");
         assert!(sink.telemetry().is_empty());
     }
 
@@ -593,21 +672,99 @@ mod tests {
         assert_eq!(busy.actor, Actor::Supervisor);
         assert_eq!(busy.operation, "restart");
         assert!(list_visible(&ctx)[0].busy.is_none());
-        let changed = sink
-            .emitted()
+
+        // Taken, with the same holder the page lists, then released.
+        let held = held_events(&sink);
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert_eq!(held[0]["key"], "service:php");
+        assert_eq!(held[0]["holder"]["operation"], "restart");
+        assert_eq!(held[0]["holder"]["actor"]["kind"], "supervisor");
+        assert_eq!(
+            held[0]["holder"]["description"],
+            serde_json::to_value(&busy.description).unwrap()
+        );
+        assert_eq!(held[1]["key"], "service:php");
+        assert!(held[1]["holder"].is_null(), "{held:?}");
+    }
+
+    /// Each key an action holds is announced: LocalDB's instance key with
+    /// its service's.
+    #[test]
+    fn every_key_held_is_announced_taken_and_released() {
+        let (ctx, sink) = ctx_with(vec![fake("sqlserver", "SQL Server")]);
+
+        with_keys(
+            &ctx,
+            &ctx.services.find("sqlserver").unwrap(),
+            &["localdb"],
+            claude(),
+            "recreate",
+            |s| s.start(),
+        )
+        .unwrap();
+
+        let held = held_events(&sink);
+        let keys: Vec<(&str, bool)> = held
             .iter()
-            .filter(|(name, _)| name == CHANGED_EVENT)
-            .count();
-        assert_eq!(changed, 2);
+            .map(|event| {
+                (
+                    event["key"].as_str().unwrap_or_default(),
+                    event["holder"].is_null(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("service:sqlserver", false),
+                ("localdb", false),
+                ("service:sqlserver", true),
+                ("localdb", true),
+            ]
+        );
+        assert_eq!(held[0]["holder"]["actor"]["client"], "Claude Code");
     }
 
     #[test]
-    fn the_users_own_actions_send_no_extra_refresh() {
+    fn the_users_own_actions_send_no_held_event() {
         let (ctx, sink) = ctx_with(vec![fake("nginx", "Nginx")]);
 
         start(&ctx, "nginx", Actor::Ui).unwrap();
 
-        assert!(!sink.emitted().iter().any(|(name, _)| name == CHANGED_EVENT));
+        assert!(held_events(&sink).is_empty());
+    }
+
+    /// Turned away before taking anything: nothing to announce.
+    #[test]
+    fn a_caller_turned_away_announces_nothing() {
+        let (ctx, sink) = ctx_with(vec![fake("php", "PHP")]);
+        let _user = ctx
+            .ops
+            .acquire(
+                &[ops_lock::service_key("php")],
+                Actor::Ui,
+                "stop",
+                Mode::Try,
+            )
+            .unwrap();
+
+        assert!(start(&ctx, "php", Actor::Supervisor).is_err());
+
+        assert!(held_events(&sink).is_empty());
+    }
+
+    fn claude() -> Actor {
+        Actor::Mcp {
+            client: "Claude Code".to_string(),
+        }
+    }
+
+    fn held_events(sink: &crate::services::ctx::RecordingSink) -> Vec<serde_json::Value> {
+        sink.emitted()
+            .into_iter()
+            .filter(|(name, _)| name == HELD_EVENT)
+            .map(|(_, payload)| payload)
+            .collect()
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
+use serde_json::json;
 use tokio::sync::watch;
 
 use crate::db::mcp_calls::McpCall;
@@ -33,6 +34,7 @@ use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
 use crate::services::ops_lock;
 use crate::services::settings::MCP_ACCESS_FIELD;
+use crate::services::telemetry::Payload;
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
 
@@ -44,8 +46,9 @@ pub use access::Level;
 /// setting; read by everything in `pipe` and `server`.
 ///
 /// It also carries the approvals waiting for the user (TahapMCP-09), which
-/// the server asks and Rezure's window answers, and the sessions open now
-/// (TahapMCP-12), which Settings → MCP shows.
+/// the server asks and Rezure's window answers, the sessions open now
+/// (TahapMCP-12), and whether the pipe is open (TahapMCP-14), which Settings
+/// → MCP shows.
 ///
 /// A cheap handle like the rest of [`Ctx`]: every clone is the same
 /// channel. Tauri manages one, made from the saved level at startup.
@@ -54,6 +57,7 @@ pub struct Signal {
     level: Arc<watch::Sender<Level>>,
     pub approvals: approval::Approvals,
     pub sessions: sessions::Sessions,
+    pub pipe: pipe::PipeHealth,
 }
 
 impl Signal {
@@ -62,6 +66,7 @@ impl Signal {
             level: Arc::new(watch::Sender::new(level)),
             approvals: approval::Approvals::new(),
             sessions: sessions::Sessions::new(),
+            pipe: pipe::PipeHealth::new(),
         }
     }
 
@@ -86,14 +91,16 @@ impl Signal {
     }
 }
 
-/// What Settings → MCP shows: the level, the AI apps connected now, and
-/// where the bridge AI apps launch is (TahapMCP-12).
+/// What Settings → MCP shows: the level, the AI apps connected now, where
+/// the bridge AI apps launch is (TahapMCP-12), and whether the pipe is open
+/// or why it couldn't (TahapMCP-14).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatus {
     pub access: Level,
     pub sessions: Vec<sessions::SessionInfo>,
     pub bridge: Bridge,
+    pub pipe: pipe::PipeStatus,
 }
 
 /// The bridge AI apps run (`rezure-mcp.exe`, beside Rezure's own exe), and
@@ -223,8 +230,13 @@ pub fn status(ctx: &Ctx) -> McpStatus {
             path: err.to_string(),
             exists: false,
         }),
+        pipe: ctx.mcp.pipe.get(),
     }
 }
+
+/// The telemetry event for the user changing the access level: its name is
+/// the new level (`Level::telemetry_id`), its payload the previous one.
+pub const ACCESS_CHANGED_EVENT: &str = "mcp.access_changed";
 
 /// Sets the MCP access level to `level`, for `actor` — which must be the
 /// user, from Rezure's own window: an AI app (or anything else) asking is
@@ -242,8 +254,9 @@ pub fn set_access(ctx: &Ctx, level: Level, actor: Actor) -> Result<McpStatus, Ap
             by: ops_lock::actor_label(&actor),
         });
     }
-    {
+    let previous = {
         let mut current = lock(&ctx.settings.0);
+        let previous = current.mcp_access;
         let mut next = current.clone();
         next.mcp_access = level;
         ctx.settings.persist(&next)?;
@@ -251,6 +264,18 @@ pub fn set_access(ctx: &Ctx, level: Level, actor: Actor) -> Result<McpStatus, Ap
         // Under the settings lock, so the signal and the saved level can't
         // be set in opposite orders by two calls.
         ctx.mcp.set(level);
+        previous
+    };
+    // Outside the settings lock: recording telemetry takes the database's.
+    // Only a real change counts, so the numbers say how many turned MCP on
+    // and at which level (`docs/telemetry-contract.md`).
+    if previous != level {
+        ctx.record_telemetry(
+            &actor,
+            ACCESS_CHANGED_EVENT,
+            Some(level.telemetry_id()),
+            Payload::Json(json!({ "previous": previous.telemetry_id() })),
+        );
     }
     ctx.record_activity(
         Change::new(actor, Domain::Settings, "mcp_access", "settings").detail(level.label()),
@@ -342,7 +367,39 @@ mod tests {
                 entries[0].action.as_str(),
                 entries[0].detail.as_deref()
             ),
-            (Domain::Settings, "mcp_access", Some("Manage"))
+            (Domain::Settings, "mcp_access", Some("Auto (safe)"))
+        );
+    }
+
+    /// The new level goes to telemetry with the one before it, by its
+    /// stable id rather than its label, and only when it really changed.
+    #[test]
+    fn a_change_of_level_is_reported_once() {
+        let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
+
+        set_access(&ctx, Level::Manage, Actor::Ui).unwrap();
+        set_access(&ctx, Level::Manage, Actor::Ui).unwrap();
+        set_access(&ctx, Level::Full, Actor::Ui).unwrap();
+
+        let reported: Vec<(String, Option<String>, Option<serde_json::Value>)> = sink
+            .telemetry()
+            .into_iter()
+            .map(|event| (event.event_type, event.event_name, event.payload.build()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (
+                    ACCESS_CHANGED_EVENT.to_string(),
+                    Some("manage".to_string()),
+                    Some(json!({ "previous": "off" }))
+                ),
+                (
+                    ACCESS_CHANGED_EVENT.to_string(),
+                    Some("full".to_string()),
+                    Some(json!({ "previous": "manage" }))
+                ),
+            ]
         );
     }
 

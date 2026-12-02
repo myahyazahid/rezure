@@ -53,8 +53,6 @@ export interface SchedulerOptions {
 export interface RefetchScheduler {
   /** An entry from `activity://new`. */
   receive(entry: ActivityEntry): void
-  /** A change in `domain` from outside the UI, known without an entry. */
-  touch(domain: ActivityDomain): void
   /** Runs whatever is waiting now, instead of at the end of the window. */
   flush(): void
   /** Drops whatever is waiting and stops the timer. */
@@ -106,7 +104,6 @@ export function createRefetchScheduler(
     receive(entry) {
       if (isFromElsewhere(entry)) touch(entry.domain)
     },
-    touch,
     flush() {
       stop()
       if (pending.size) run()

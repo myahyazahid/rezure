@@ -11,8 +11,17 @@
 //! - Commands are doors: they never name `ServiceManager`, `SettingsState`
 //!   or `DbState` (an action function gets those through `Ctx`), and record
 //!   no telemetry.
+//! - MCP tools are doors too (v3.9 target rule 1): `services/mcp/tools`
+//!   takes no `ops_lock` key, records no activity, and touches no file or
+//!   process itself.
 //!
 //! A failure lists every offending `file:line`, so it can be fixed in one go.
+//!
+//! The MCP registries are checked here as well, from the tables themselves
+//! rather than the source (TahapMCP-14 in
+//! `docs/v3/rezure-app-v3.9-phases-tasks.md`): every tool and prompt has a
+//! real level, a tool's annotations agree with its level, and no tool or
+//! prompt takes an argument that reads like approval (v3.9 target rule 4).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -485,6 +494,278 @@ fn commands_are_doors() {
     );
 }
 
+/// Whether `path` is part of the MCP tools: `services/mcp/tools.rs` and
+/// everything under `services/mcp/tools/`.
+fn is_mcp_tool_file(path: &str) -> bool {
+    path == "services/mcp/tools.rs" || path.starts_with("services/mcp/tools/")
+}
+
+/// Identifiers an MCP tool never names: the lock, recording activity, the
+/// filesystem and processes. Whole identifiers, so `std::fs`, `tokio::fs`
+/// and a `use std::fs;` then `fs::read` are all caught, and `process` covers
+/// `std::process`, `tokio::process` and Rezure's own `services::process`.
+const TOOL_FORBIDDEN_WORDS: &[&str] = &[
+    "ops_lock",
+    "OpsLock",
+    "acquire",
+    "record_activity",
+    "fs",
+    "process",
+    "Command",
+];
+
+/// The same, as paths: `lifecycle::record` records activity.
+const TOOL_FORBIDDEN_PATHS: &[&str] = &["lifecycle::record("];
+
+/// Every place in `source` that breaks v3.9 target rule 1, as
+/// `file:line  what`.
+fn tool_door_offenders(source: &Source) -> Vec<String> {
+    let mut offenders = Vec::new();
+    for word in TOOL_FORBIDDEN_WORDS {
+        offenders.extend(
+            find_word(&source.code, word)
+                .into_iter()
+                .map(|at| (at, word.to_string())),
+        );
+    }
+    for path in TOOL_FORBIDDEN_PATHS {
+        offenders.extend(
+            find_spaced(&source.code, path)
+                .into_iter()
+                .map(|at| (at, path.to_string())),
+        );
+    }
+    offenders.sort();
+    offenders
+        .into_iter()
+        .map(|(at, what)| format!("{}  {what}", source.at(at)))
+        .collect()
+}
+
+/// v3.9 target rule 1: an MCP tool takes the arguments, resolves them,
+/// calls one action or read function and shapes the result. The lock, the
+/// activity stream, files and processes are that function's business.
+#[test]
+fn mcp_tools_are_doors() {
+    let mut offenders = Vec::new();
+    let mut checked = 0;
+    for source in sources() {
+        if is_mcp_tool_file(&source.path) {
+            checked += 1;
+            offenders.extend(tool_door_offenders(&source));
+        }
+    }
+    assert!(
+        checked >= 5,
+        "the MCP tools moved: only {checked} files matched services/mcp/tools"
+    );
+    assert_none(
+        "an MCP tool calls one function in services/, which takes the lock, records the \
+         activity and touches files and processes — move this there",
+        offenders,
+    );
+}
+
+// ------------------------------------------------------------------ the MCP registries
+
+mod mcp_registry {
+    use serde_json::Value;
+
+    use crate::services::mcp::access::Level;
+    use crate::services::mcp::{prompts, tools};
+
+    /// Words that, as part of an argument's name, would let the AI app
+    /// grant itself an approval or skip one (v3.9 target rule 4). Matched
+    /// against each `_`-separated part, any case: `confirm`, `force_drop`,
+    /// `skip_approval`, `i_am_sure` all hit.
+    const APPROVAL_WORDS: &[&str] = &[
+        "confirm",
+        "confirmed",
+        "confirmation",
+        "approve",
+        "approved",
+        "approval",
+        "force",
+        "forced",
+        "consent",
+        "acknowledge",
+        "acknowledged",
+        "ack",
+        "authorize",
+        "authorized",
+        "yes",
+        "sure",
+        "bypass",
+        "skip",
+        "override",
+        "unsafe",
+        "dangerously",
+    ];
+
+    fn reads_like_approval(name: &str) -> bool {
+        name.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| APPROVAL_WORDS.contains(&part))
+    }
+
+    /// Every property name in a JSON Schema, nested ones included, with
+    /// its path: `settings.notifyOnCrash`.
+    fn property_names(schema: &Value, prefix: &str, out: &mut Vec<String>) {
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (name, inner) in properties {
+                let path = format!("{prefix}{name}");
+                out.push(path.clone());
+                property_names(inner, &format!("{path}."), out);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            property_names(items, prefix, out);
+        }
+    }
+
+    /// v3.9 target rule 3: one table says where each tool sits, and what it
+    /// says hangs together.
+    #[test]
+    fn every_tool_has_a_level_and_annotations_that_agree_with_it() {
+        let mut offenders = Vec::new();
+        for tool in tools::REGISTRY {
+            let meta = &tool.meta;
+            let hints = &meta.annotations;
+            let name = tool.name;
+            if meta.min_level == Level::Off {
+                offenders.push(format!("{name}: min_level is Off - name a real level"));
+            }
+            let level_1 = meta.min_level == Level::ReadOnly;
+            if level_1 != hints.read_only {
+                offenders.push(format!(
+                    "{name}: readOnlyHint is {} at {:?} - Read-only tools, and only they, \
+                     change nothing",
+                    hints.read_only, meta.min_level
+                ));
+            }
+            if hints.read_only && hints.destructive {
+                offenders.push(format!("{name}: read-only and destructive at once"));
+            }
+            if level_1 && meta.needs_approval_below.is_some() {
+                offenders.push(format!(
+                    "{name}: a Read-only tool asks for approval - it can't change anything"
+                ));
+            }
+            if let Some(free_from) = meta.needs_approval_below {
+                if !hints.destructive {
+                    offenders.push(format!(
+                        "{name}: needs approval but isn't marked destructiveHint"
+                    ));
+                }
+                if free_from <= meta.min_level {
+                    offenders.push(format!(
+                        "{name}: approval below {free_from:?} never applies from {:?}",
+                        meta.min_level
+                    ));
+                }
+                if tool.summary.is_none() {
+                    offenders.push(format!(
+                        "{name}: needs approval but has no summary to ask with"
+                    ));
+                }
+            } else if tool.summary.is_some() {
+                offenders.push(format!(
+                    "{name}: has an approval summary but never asks for approval"
+                ));
+            }
+        }
+        for tool in tools::destructive::TOOLS {
+            if !tool.meta.annotations.destructive || tool.meta.needs_approval_below.is_none() {
+                offenders.push(format!(
+                    "{}: in tools/destructive.rs but not destructive with approval",
+                    tool.name
+                ));
+            }
+        }
+        super::assert_none("the MCP tool registry disagrees with itself", offenders);
+    }
+
+    /// v3.9 target rule 4: approval only ever comes from the user, through
+    /// the AI app's form or Rezure's dialog — never from an argument.
+    #[test]
+    fn no_tool_or_prompt_takes_an_approval_argument() {
+        let mut offenders = Vec::new();
+        for tool in tools::REGISTRY {
+            let mut names = Vec::new();
+            property_names(&(tool.input_schema)(), "", &mut names);
+            offenders.extend(
+                names
+                    .into_iter()
+                    .filter(|name| reads_like_approval(name))
+                    .map(|name| format!("tool {}: argument `{name}`", tool.name)),
+            );
+        }
+        for prompt in prompts::REGISTRY {
+            offenders.extend(
+                prompt
+                    .arguments
+                    .iter()
+                    .filter(|arg| reads_like_approval(arg.name))
+                    .map(|arg| format!("prompt {}: argument `{}`", prompt.name, arg.name)),
+            );
+        }
+        super::assert_none(
+            "an argument reads like approval - Rezure asks the user itself, never the AI app",
+            offenders,
+        );
+    }
+
+    #[test]
+    fn every_prompt_has_a_level() {
+        let off: Vec<&str> = prompts::REGISTRY
+            .iter()
+            .filter(|prompt| prompt.meta.min_level == Level::Off)
+            .map(|prompt| prompt.name)
+            .collect();
+        assert!(off.is_empty(), "prompts with min_level Off: {off:?}");
+    }
+
+    #[test]
+    fn approval_words_are_matched_by_part_in_any_case() {
+        for name in ["confirm", "force_drop", "skip_approval", "I_am_SURE", "yes"] {
+            assert!(reads_like_approval(name), "{name}");
+        }
+        for name in [
+            "project",
+            "enforce_ssl",
+            "database",
+            "php_version",
+            "description",
+        ] {
+            assert!(!reads_like_approval(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn nested_properties_are_named_with_their_path() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "settings": {
+                    "type": "object",
+                    "properties": { "force": { "type": "boolean" } }
+                },
+                "list": { "type": "array", "items": {
+                    "type": "object", "properties": { "approve": { "type": "boolean" } }
+                } }
+            }
+        });
+        let mut names = Vec::new();
+        property_names(&schema, "", &mut names);
+        names.sort();
+        assert_eq!(
+            names,
+            ["list", "list.approve", "settings", "settings.force"]
+        );
+        assert!(names.iter().any(|name| reads_like_approval(name)));
+    }
+}
+
 // ------------------------------------------------------------------ the scanner itself
 
 mod scanner {
@@ -558,6 +839,53 @@ mod scanner {
         assert_eq!(child_dir("lib.rs"), "");
         assert_eq!(child_dir("utils/mod.rs"), "utils/");
         assert_eq!(child_dir("services/projects.rs"), "services/projects/");
+    }
+
+    fn fake(path: &str, src: &str) -> Source {
+        Source {
+            path: path.to_string(),
+            code: blank_test_items(&strip(src)).0,
+        }
+    }
+
+    /// The rule names each break by file and line, and lets the words be
+    /// in comments, strings and tests.
+    #[test]
+    fn a_tool_that_does_the_work_itself_is_named_by_line() {
+        let source = fake(
+            "services/mcp/tools/manage.rs",
+            r#"use std::fs;
+fn run(call: &Call) {
+    let _g = call.ctx.ops.acquire(&["vhosts"], a, "x", m);
+    call.ctx.record_activity(change);
+    std::process::Command::new("nginx");
+    lifecycle::record(ctx, a, d, o, t, &r);
+    // fs::write is fine in a comment, and "Command" in a string
+}
+#[cfg(test)]
+mod tests { fn t() { std::fs::read("x"); } }
+"#,
+        );
+        let offenders = tool_door_offenders(&source);
+        assert_eq!(
+            offenders,
+            [
+                "services/mcp/tools/manage.rs:1  fs",
+                "services/mcp/tools/manage.rs:3  acquire",
+                "services/mcp/tools/manage.rs:4  record_activity",
+                "services/mcp/tools/manage.rs:5  process",
+                "services/mcp/tools/manage.rs:5  Command",
+                "services/mcp/tools/manage.rs:6  lifecycle::record(",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tool_rule_covers_the_tools_module_and_its_folder_only() {
+        assert!(is_mcp_tool_file("services/mcp/tools.rs"));
+        assert!(is_mcp_tool_file("services/mcp/tools/read.rs"));
+        assert!(!is_mcp_tool_file("services/mcp/server.rs"));
+        assert!(!is_mcp_tool_file("services/mcp/toolsmith.rs"));
     }
 
     #[test]

@@ -549,7 +549,8 @@ fn resolve_release(package: &str) -> Result<u32, AppError> {
 
 /// [`recreate`] (on `folder`'s release, or the current one), holding both
 /// the instance's and the service's keys, then started — reported as a
-/// start when the user asked, and recorded either way.
+/// start (when the user or an AI app asked, see `Ctx::record_telemetry`),
+/// and recorded whoever did.
 fn replace_instance(
     ctx: &Ctx,
     actor: Actor,
@@ -557,7 +558,6 @@ fn replace_instance(
     folder: Option<u32>,
 ) -> Result<ServiceInfo, AppError> {
     let service = ctx.services.find(SERVICE_ID)?;
-    let reported = actor == Actor::Ui;
     let result = lifecycle::with_keys(
         ctx,
         &service,
@@ -569,15 +569,14 @@ fn replace_instance(
             Ok(s.info())
         },
     );
-    if reported {
-        match &result {
-            Ok(info) => ctx.record_telemetry(
-                "service.start",
-                Some(&info.name),
-                Payload::StackOf(info.clone()),
-            ),
-            Err(err) => ctx.record_error(err, &format!("localdb.{operation}"), SERVICE_ID),
-        }
+    match &result {
+        Ok(info) => ctx.record_telemetry(
+            &actor,
+            "service.start",
+            Some(&info.name),
+            Payload::StackOf(info.clone()),
+        ),
+        Err(err) => ctx.record_error(&actor, err, &format!("localdb.{operation}"), SERVICE_ID),
     }
     lifecycle::record(ctx, actor, Domain::LocalDb, operation, SERVICE_ID, &result);
     result

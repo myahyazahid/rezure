@@ -47,6 +47,15 @@ export interface ServiceBusy {
   description: string
 }
 
+/** The payload of `ops://held` — mirrors `services::ops_lock::Held`. Sent
+ *  when someone other than the user takes a key (with its holder) and when
+ *  they release it (`holder: null`). */
+export interface OpsHeld {
+  /** The key: `service:mysql`, `localdb`, … */
+  key: string
+  holder: ServiceBusy | null
+}
+
 /** One row of the Manage services list — mirrors
  *  `services::service_visibility::ManagedService`. */
 export interface ManagedService {

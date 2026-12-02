@@ -5,7 +5,7 @@ import { useMcpStore } from '@/stores/mcp'
 
 /**
  * Rezure's own approval dialog for MCP (TahapMCP-09): a destructive action
- * an AI app asked for at the Manage level, when the app can't ask the user
+ * an AI app asked for at the Auto (safe) level, when the app can't ask the user
  * itself. The only confirmation Rezure shows for MCP.
  *
  * The backend decides everything — what's asked, for how long, what an

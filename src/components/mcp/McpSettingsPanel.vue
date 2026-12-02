@@ -21,8 +21,8 @@ const LEVELS: { id: McpAccess; label: string; hint: string }[] = [
   },
   {
     id: 'manage',
-    label: 'Manage',
-    hint: 'Also starts and stops services, switches and installs versions, creates projects. Anything destructive (dropping a database, deleting a project) asks you first, every time.',
+    label: 'Auto (safe)',
+    hint: 'The AI app acts on its own: starts and stops services, switches and installs versions, creates projects. Anything that can’t be undone (dropping a database, deleting a project) asks you first, every time.',
   },
   {
     id: 'full',
@@ -130,6 +130,19 @@ onUnmounted(() => unlisten?.())
           :title="mcp.bridge.path"
         >
           {{ mcp.bridge.exists ? mcp.bridge.path : `Not found: ${mcp.bridge.path}` }}
+        </span>
+      </div>
+      <div
+        v-if="mcp.access !== 'off' && mcp.pipe?.error"
+        class="flex items-start justify-between gap-4 p-4"
+        role="alert"
+      >
+        <span class="shrink-0 text-neutral-500">Pipe</span>
+        <span class="text-right text-xs text-red-600 dark:text-red-400">
+          {{ mcp.pipe.error }}
+          <span v-if="mcp.pipe.failedAt" class="block text-neutral-400">
+            {{ when(mcp.pipe.failedAt) }}
+          </span>
         </span>
       </div>
       <div class="flex items-start justify-between gap-4 p-4">

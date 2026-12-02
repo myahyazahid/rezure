@@ -238,7 +238,7 @@ impl RezureServer {
                 None => (
                     Approval::Denied,
                     Err(format!(
-                        "{} needs the user's approval for each call at the Manage level. \
+                        "{} needs the user's approval for each call at the Auto (safe) level. \
                          Nothing was changed.",
                         tool.name
                     )),

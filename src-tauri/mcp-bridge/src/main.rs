@@ -9,9 +9,13 @@
 //! tools change. The MCP server itself runs inside Rezure.
 //!
 //! When the pipe isn't there it still answers, through [`fallback`], with
-//! why: Rezure isn't running, or its MCP is turned off.
+//! why: Rezure isn't running, or its MCP is turned off. In those two cases
+//! [`launch`] opens Rezure (or connects, once its MCP is on) as soon as the
+//! AI app asks for something only Rezure can answer, and hands the session
+//! over to it.
 
 mod fallback;
+mod launch;
 mod pipe;
 
 use std::io::{self, Read, Write};
@@ -31,8 +35,23 @@ const APP_EXE: &str = "rezureapp.exe";
 fn main() {
     detach_from_a_console_of_our_own();
     let app = expected_app();
-    match connect(&pipe::pipe_name(), &app) {
-        Ok(pipe) => run_bridge(pipe),
+    let name = pipe::pipe_name();
+    match connect(&name, &app) {
+        Ok(pipe) => run_bridge(pipe, io::stdin().lock()),
+        Err(why @ (Unavailable::NotRunning | Unavailable::TurnedOff)) => {
+            let mut input = io::stdin().lock();
+            let handed = {
+                let mut output = io::stdout().lock();
+                launch::serve(&mut input, &mut output, &why, &mut |tick| {
+                    launch::open(&app, &name, tick)
+                })
+            };
+            // What the AI app sent past the request that reached Rezure is
+            // still in `input`'s buffer, and reaches the pipe first.
+            if let Ok(Some(pipe)) = handed {
+                run_bridge(pipe, input);
+            }
+        }
         Err(why) => {
             let _ = fallback::serve(io::stdin().lock(), io::stdout().lock(), &why);
         }
@@ -78,16 +97,16 @@ fn connect(name: &str, app: &Path) -> Result<Pipe, Unavailable> {
 }
 
 /// Passes bytes both ways until either side closes, then exits: the AI app
-/// closing stdin ends the session, and so does Rezure closing the pipe
-/// (MCP turned off, Rezure quitting).
-fn run_bridge(pipe: Pipe) -> ! {
+/// closing `input` (its stdin) ends the session, and so does Rezure closing
+/// the pipe (MCP turned off, Rezure quitting).
+fn run_bridge(pipe: Pipe, input: impl Read) -> ! {
     let pipe = Arc::new(pipe);
     let from_rezure = Arc::clone(&pipe);
     std::thread::spawn(move || {
         let _ = pump_out(&from_rezure, io::stdout());
         std::process::exit(0);
     });
-    let _ = pump_in(io::stdin(), &pipe);
+    let _ = pump_in(input, &pipe);
     std::process::exit(0);
 }
 
@@ -148,7 +167,7 @@ mod tests {
 
     use super::*;
 
-    fn unique_name(tag: &str) -> String {
+    pub(crate) fn unique_name(tag: &str) -> String {
         format!(
             r"\\.\pipe\rezure-mcp-bridge-test-{tag}-{}-{}",
             std::process::id(),
@@ -160,7 +179,7 @@ mod tests {
     }
 
     /// A pipe server in this test process — a stand-in for Rezure's.
-    fn fake_server(name: &str) -> Pipe {
+    pub(crate) fn fake_server(name: &str) -> Pipe {
         let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
         // SAFETY: `wide` outlives the call; the handle goes to the `Pipe`.
         let handle = unsafe {

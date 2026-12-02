@@ -51,7 +51,7 @@ Alternatif lain sudah ditimbang dan ditolak:
 | Topik | Keputusan |
 |---|---|
 | Sakelar | MCP bisa dinyalakan dan dimatikan, **default mati** |
-| Tingkat akses | **Off / Level 1 Read-only / Level 2 Manage / Level 3 Full access**. Detailnya di bagian "Tingkat akses" |
+| Tingkat akses | **Off / Level 1 Read-only / Level 2 Auto (safe) / Level 3 Full access**. Detailnya di bagian "Tingkat akses" |
 | Tidak ada tool yang ditutup total | Setiap command bisa diakses di salah satu level. Yang membedakan hanya level minimal, dan apakah perlu persetujuan |
 | Konfirmasi aksi biasa | Diserahkan ke aplikasi AI, sama seperti MCP lain. Setiap tool diberi *tool annotations* (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) |
 | Aksi destruktif di Level 2 | Bisa dipanggil, tapi **wajib persetujuan user** untuk setiap panggilan (TahapMCP-09) |
@@ -112,11 +112,15 @@ hasilnya untuk AI. Aturan target v3.8 berlaku juga untuk `services/mcp/tools/`.
 |---|---|---|---|
 | — | **Off** (default) | — | Pipe tidak dibuka |
 | 1 | **Read-only** | User yang hanya ingin bantuan troubleshooting | Tool baca, resources, dan prompts yang hanya membaca |
-| 2 | **Manage** | Pemakaian sehari-hari | Level 1 + mengelola service, versi, project, dan share. Aksi destruktif bisa dipanggil **dengan persetujuan per panggilan** |
+| 2 | **Auto (safe)** | Pemakaian sehari-hari | Level 1 + mengelola service, versi, project, dan share. Aksi destruktif bisa dipanggil **dengan persetujuan per panggilan** |
 | 3 | **Full access** | User yang percaya penuh pada AI-nya | Semua tool tanpa persetujuan dari Rezure, termasuk aksi destruktif dan tool yang mengeluarkan data |
 
-Nama Level 2 "Manage" dipilih karena langsung menjelaskan isinya: mengelola. "Standard" terlalu
-samar, dan "Operator" terdengar teknis. Bisa diganti kalau ada nama yang lebih pas.
+Nama Level 2 di UI: **"Auto (safe)"** (diputuskan maintainer 2026-12-03, sebelumnya "Manage"):
+AI bertindak sendiri, dan hanya yang tidak bisa dibatalkan yang menunggu persetujuan user. Yang
+berubah hanya label (`McpAccess::label`). Nilai di config (`manage`), nama variant
+(`McpAccess::Manage`), marker prompt (`<!-- if manage -->`), dan id telemetry (`manage`) tetap
+sama, jadi tidak ada migrasi. Bagian "Hasil" tahap-tahap sebelumnya masih menyebut "Manage"
+sebagai nama level saat itu.
 
 **Aturan per kelompok tool:**
 
@@ -1501,28 +1505,110 @@ urutan tool dari riwayat di Settings → MCP, apakah diagnosisnya benar, dan jum
 
 ## TahapMCP-14 — Penegakan dan pembersihan
 
-- [ ] Aturan baru di `src-tauri/src/architecture.rs` untuk aturan target v3.9 nomor 1:
+- [x] Aturan baru di `src-tauri/src/architecture.rs` untuk aturan target v3.9 nomor 1:
       `services/mcp/tools/` tidak memanggil `ops_lock`/`acquire`, `record_activity`, `std::fs`,
       `std::process`, atau `Command`. Dicoba dengan pelanggaran yang disisipkan sementara, dan
       harus gagal dengan menyebut `file:baris`.
-- [ ] Test yang membaca registry tool dan prompt: setiap tool punya `min_level`, annotations yang
+- [x] Test yang membaca registry tool dan prompt: setiap tool punya `min_level`, annotations yang
       konsisten (tool L1 selalu `readOnlyHint: true`, tool destruktif selalu `destructiveHint:
       true`), dan tidak ada tool dengan parameter bernama `confirm`, `force`, `approve`, atau
       sejenisnya (aturan target v3.9 nomor 4).
-- [ ] **(Sisa 11)** Ganti sinyal "being … by …" dari `lifecycle::with_service` dengan event baru
+- [x] **(Sisa 11)** Ganti sinyal "being … by …" dari `lifecycle::with_service` dengan event baru
       (misalnya `ops://held`, dikirim saat kunci diambil dan dilepas oleh pelaku selain `Ui`), lalu
       hapus event `service://changed` dan penjadwalnya di `useActivity`. Teks "sedang di-restart
       oleh Claude Code" di halaman Services harus tetap muncul selama aksinya berjalan.
-- [ ] Daftar command dibandingkan dengan snapshot `commands.txt`: command baru hanya yang di
+- [x] Daftar command dibandingkan dengan snapshot `commands.txt`: command baru hanya yang di
       `commands/mcp.rs`, dan tidak ada yang hilang atau berganti nama. Snapshot dibuat ulang. Pengecualian yang disengaja: `cancel_operation` di `commands/operations.rs` (tombol batal install, sisa 10, TahapMCP-06).
-- [ ] Setiap tool dicek manual: satu panggilan ke fungsi aksi atau fungsi baca.
+- [x] Setiap tool dicek manual: satu panggilan ke fungsi aksi atau fungsi baca.
 
 **Selesai bila:** cek otomatis berjalan di `cargo test --lib` dan CI, dan lolos.
+
+### Hasil TahapMCP-14 (2026-12-03)
+
+`cargo test --lib`: 1.034 lolos (13 test baru). `cargo clippy --all-targets -D warnings` (app dan
+jembatan) dan `cargo fmt --all` bersih. Frontend: `vue-tsc --build`, `npm run lint`, `vite build`,
+Prettier, dan `npm run test:unit` (17 test, 4 di antaranya baru) lolos. CI sudah menjalankan
+`cargo test --lib`, jadi semua cek baru ikut berjalan di sana tanpa perubahan workflow. **Tes manual
+di app belum dijalankan**: teks "being restarted by …" di halaman Services selama supervisor atau AI
+me-restart service (regresi v3.8 di TahapMCP-16).
+
+**Aturan target 1 (`architecture.rs`, `mcp_tools_are_doors`):** berlaku untuk
+`services/mcp/tools.rs` dan semua file di `services/mcp/tools/` (file test ikut dilewati, seperti
+aturan lain). Identifier yang dilarang (cocok sebagai kata utuh): `ops_lock`, `OpsLock`, `acquire`,
+`record_activity`, `fs`, `process`, dan `Command`, ditambah path `lifecycle::record(`. Dengan
+mencocokkan kata utuh, `std::fs`, `tokio::fs`, maupun `use std::fs;` lalu `fs::read` sama-sama
+tertangkap. `process` juga menangkap `std::process`, `tokio::process`, dan `services::process` milik
+Rezure. Test juga memastikan minimal 5 file cocok, supaya aturan ini tidak diam-diam kosong kalau
+folder tool dipindah. **Dicoba dengan pelanggaran sungguhan** (`std::fs::metadata` di
+`tools/read.rs`): test gagal dengan `services/mcp/tools/read.rs:354  fs`, lalu file dikembalikan.
+Ada juga test permanen dengan sumber palsu, yang mengecek setiap pelanggaran disebut per baris dan
+bahwa komentar, string, dan `#[cfg(test)]` tidak ikut dihitung.
+
+**Registry tool dan prompt (`architecture::mcp_registry`):** dicek dari tabelnya langsung, bukan dari
+source:
+- Setiap tool: `min_level` bukan `Off`. `readOnlyHint` true **jika dan hanya jika** levelnya
+  Read-only. Tool read-only tidak destruktif dan tidak meminta persetujuan. Tool yang meminta
+  persetujuan wajib `destructiveHint`, `needs_approval_below` di atas `min_level` (kalau tidak,
+  persetujuannya tidak pernah berlaku), dan punya `summary`. Tool tanpa persetujuan tidak punya
+  `summary`. Semua tool di `tools/destructive.rs` destruktif dan meminta persetujuan.
+- Tidak ada argumen tool (termasuk properti bersarang, misalnya di dalam objek `settings`) atau
+  argumen prompt yang terdengar seperti persetujuan. Nama dipecah per `_`, tanpa beda huruf besar
+  dan kecil, lalu dicocokkan dengan `confirm`, `approve`/`approval`, `force`, `consent`,
+  `acknowledge`, `authorize`, `yes`, `sure`, `bypass`, `skip`, `override`, `unsafe`, dan
+  sejenisnya. Akibatnya `force_drop` dan `skip_approval` tertangkap, sedangkan `enforce_ssl` tidak.
+  **Dicoba dengan pelanggaran sungguhan** (`confirm` di schema `drop_database`): gagal dengan menyebut
+  `drop_database` dan `export_database` (yang memakai schema yang sama).
+- Setiap prompt: `min_level` bukan `Off`.
+
+**Sisa 11: `ops://held` menggantikan `service://changed`.**
+
+| Bagian | Isi |
+|---|---|
+| `ops_lock::HELD_EVENT` + `Held { key, holder }` | `lifecycle::with_keys` mengirimnya untuk **setiap** kunci yang diambil (dengan `Holder` dari lock, sama persis dengan yang dibaca `list_visible`) dan sekali lagi saat dilepas (`holder: null`), hanya untuk pelaku selain `Ui`. Pemanggil yang ditolak (`ServiceBusy`) tidak mengirim apa-apa, karena tidak ada kunci yang diambil |
+| Supervisor | `service://changed` per tick dihapus beserta konstantanya (`supervisor::CHANGED_EVENT`). Keempat event supervisor (`crashed`, `restart`, gagal restart, `give_up`) sudah dicatat di aliran aktivitas, dan dari situ jendela me-refetch |
+| Frontend | `composables/opsHeld.ts` (logika murni, dites dengan `node --test`): `serviceIdOf` (`service:<id>` → id, kunci lain diabaikan) dan `applyHeld`, yang mengisi `busy` di baris service **tanpa refetch**. Store `services.applyHeldEvent`. `useActivity` mendengarkan `ops://held`, bukan `service://changed`. `touch` di `activitySync` dihapus karena tidak ada lagi yang memakainya. Hasil aksinya tetap datang lewat `activity://new` (semua pemanggil `with_keys` mencatat aktivitas setelah kunci dilepas), dan teks di `ServiceRow` tidak berubah |
+
+Kunci yang diambil langsung lewat `ctx.ops.acquire` (switch profil database, switch versi runtime,
+dev server di `projects::actions`) tetap tidak diumumkan, sama seperti di v3.8. Kalau nanti halaman
+Services juga perlu menampilkan "being switched by …" untuk aksi itu, pindahkan pengumumannya ke
+satu helper yang dipakai semua pengambil kunci service.
+
+**Snapshot command:** dibandingkan dengan akhir v3.8 (`5df5d84`): ada 7 command baru di `mcp::`,
+ditambah `operations::cancel_operation` (pengecualian yang disengaja). Tidak ada yang hilang atau
+berganti nama. Dua signature berubah (`install_composer`, `set_bundled_php_extension`), sudah
+tercatat di TahapMCP-02. Tahap ini tidak mengubah command, jadi snapshot tetap sama dan test
+snapshot lolos.
+
+**Cek manual setiap tool (64):** setiap `run` di `manage.rs`, `destructive.rs`, dan `data_out.rs`
+memanggil satu fungsi aksi, dengan resolver di depannya dan pembentukan hasil di belakangnya. Fungsi
+`summary` membaca kondisi lewat fungsi baca (kontrak TahapMCP-09). Yang ditemukan dan dibetulkan:
+- **`add_db_profile` memutuskan sendiri dari mana binary diambil** (memanggil `db_profiles::detect`,
+  mencocokkan datadir dengan `same_folder` buatan sendiri, lalu menyusun `AddProfile`). Ini aturan
+  keamanan dari TahapMCP-13, jadi tempatnya di `services/`. Sekarang ada aksi baru
+  `db_profiles::add_datadir_profile(ctx, AddDatadir, actor)`, dan `AddDatadir` memang tidak punya
+  field binary. Pencocokannya di fungsi murni `with_found_build`, yang memakai
+  `config::profiles::same_path` (perbandingan path yang sama dengan pengecekan datadir ganda). Tool
+  kini cukup satu panggilan, dan `same_folder` beserta test-nya dihapus dari tool.
+- **Resolver rilis LocalDB di `install_version` ditulis di tool.** Sekarang
+  `msi::resolve_localdb_release(query)` (id, tahun rilis, atau versi installer, dengan daftar rilis
+  kalau tidak cocok). Daftar paketnya dipakai bersama `localdb_releases` (`localdb_packages`), dan
+  resolver ini tidak menjalankan `SqlLocalDB info`.
+
+Pengecualian yang disengaja, tidak diubah:
+- **Tool baca yang menggabungkan beberapa fungsi baca** (`list_php_versions`, `list_db_profiles`,
+  `database_info`, `list_available_versions`). Tabel TahapMCP-08 memang merancangnya begitu, semuanya
+  tanpa efek samping (aturan target 2), dan bagian yang gagal dibaca menjadi `{ error }`, bukan
+  menggagalkan semuanya. Begitu juga penyaringan `level` di `read_log`, yang hanya membentuk hasil.
+- **`create_database` tanpa `collation`** membaca `database::list_collations` untuk mengisi argumen
+  default, lalu memanggil `database::create`. Ini dianggap bagian dari resolver argumen.
+- **`update_settings`** menolak key yang tidak dikenal sebelum memanggil `settings::update`. Ini
+  validasi argumen, bukan logika aksi.
 
 ## TahapMCP-15 — Dokumentasi
 
 - [ ] `docs/v1/mcp.md` (bahasa Inggris, untuk user): apa itu MCP di Rezure, cara menyalakan, cara
-      memasang di tiap aplikasi AI, tabel empat tingkat akses, persetujuan di Manage, daftar tool
+      memasang di tiap aplikasi AI, tabel empat tingkat akses, persetujuan di Auto (safe),
+      Rezure yang dibuka jembatan saat dibutuhkan (`open_rezure`), daftar tool
       dan prompts, dan troubleshooting ("Rezure is not running", "MCP is turned off", "service
       busy").
 - [ ] `src-tauri/agent-docs/how-rezure-works.md`: bagian MCP singkat. Kalau tool Rezure tersedia,
@@ -1535,10 +1621,10 @@ urutan tool dari riwayat di Settings → MCP, apakah diagnosisnya benar, dan jum
       TahapMCP-02. Bagian fungsi aksi, `ops_lock`, dan `activity` sudah ditulis di v3.8.
 - [ ] `CONTRIBUTING.md` (file-nya `contributing.md`): butir checklist review untuk tool MCP (satu
       panggilan, metadata level, annotations, tanpa parameter persetujuan, lewat `redact`).
-- [ ] `docs/telemetry-contract.md`: action baru `mcp.access_changed` (nilai: off / read_only /
-      manage / full). Putuskan juga apakah aksi dengan `Actor::Mcp` ikut tercatat seperti aksi UI
-      (misalnya `service.start`), dan kalau iya, apakah ditandai sumbernya. **Nama tool, argumen,
-      dan isi panggilan tidak dikirim lewat telemetry.**
+- [x] `docs/telemetry-contract.md`: action baru `mcp.access_changed` (nilai: off / read_only /
+      manage / full), dan aksi dengan `Actor::Mcp` ikut tercatat dengan `"source": "mcp"`.
+      Sudah dikerjakan bersama keputusan terbuka (lihat "Hasil keputusan terbuka"). **Nama tool,
+      argumen, dan isi panggilan tidak dikirim lewat telemetry.**
 - [ ] `README.md` (file-nya `readme.md`): satu baris fitur MCP.
 
 ## TahapMCP-16 — Regresi dan rilis
@@ -1551,7 +1637,18 @@ urutan tool dari riwayat di Settings → MCP, apakah diagnosisnya benar, dan jum
 - [ ] TahapMCP-13: kesembilan skenario sudah dites dan hasilnya dicatat.
 - [ ] Tes manual di app (`npm run tauri dev` dan installer hasil `npm run tauri build`):
   - [ ] Default setelah install/upgrade: MCP mati, dan jembatan membalas "MCP is turned off".
-  - [ ] Rezure ditutup: jembatan membalas "Rezure is not running".
+        Setelah user menyalakan MCP, panggilan `rezure_unavailable` berikutnya tersambung tanpa
+        reconnect.
+  - [ ] Rezure ditutup: membuka Claude Desktop **tidak** membuka Rezure. Tool `open_rezure`
+        muncul, dan memanggilnya (atau tool lain) membuka Rezure, lalu tool Rezure muncul di sesi
+        yang sama (`list_changed`). Rezure tetap jalan setelah Claude Desktop ditutup.
+  - [ ] Rezure dibuka jembatan dengan MCP Off: jawabannya "Rezure is open now, but its MCP is
+        turned off".
+  - [ ] Dua aplikasi AI memanggil `open_rezure` bersamaan: hanya satu Rezure yang terbuka.
+  - [ ] Settings → MCP menampilkan error pipe (misalnya nama pipe diambil program lain), dan
+        error itu hilang setelah MCP dimatikan.
+  - [ ] Telemetry (dengan `shareUsageData` aktif): `mcp.access_changed` saat level diganti, dan
+        `service.start` dari AI membawa `"source": "mcp"` di `pending_events`.
   - [ ] Claude Desktop: config dari Copy config bisa dipakai. `get_status` dan `list_projects`
         berjalan. Tidak ada jendela console yang muncul.
   - [ ] Claude Code (`claude mcp add …`) dan Cursor: tersambung, tool dan prompts muncul.
@@ -1577,7 +1674,8 @@ urutan tool dari riwayat di Settings → MCP, apakah diagnosisnya benar, dan jum
   - [ ] Dua aplikasi AI tersambung bersamaan: keduanya berjalan, riwayat mencatat nama client
         masing-masing, dan aksi satu client muncul di `changes` client lain.
   - [ ] Regresi v3.8: halaman Services masih menampilkan "being restarted by the supervisor"
-        setelah `service://changed` dihapus (TahapMCP-14).
+        (dan "… by Claude Code, over MCP") setelah `service://changed` diganti `ops://held`
+        (TahapMCP-14).
 - [ ] `npm run tauri:release` (membangun jembatan, lalu `tauri build` dengan `tauri.bundle.conf.json`, lihat Hasil TahapMCP-05) dengan kunci signing updater. Pastikan `rezure-mcp.exe` ikut
       ter-install di samping `rezure.exe`. Lalu publish di dashboard Releases.
 
@@ -1591,8 +1689,9 @@ MCP server
   Cursor, VS Code and other MCP clients can check your services, projects, PHP
   versions, databases and logs, and help troubleshoot them.
 - Off by default. Turn it on in Settings → MCP and pick a level:
-  Read-only, Manage (services, versions, new projects, sharing; deleting
-  anything asks you first) or Full access.
+  Read-only, Auto (safe) (services, versions, new projects, sharing;
+  deleting anything asks you first) or Full access.
+- If Rezure is closed, your AI tool can open it when it needs it.
 - Ready-made workflows in your AI tool: troubleshoot, diagnose a project,
   new project, fix a port conflict, adopt a Laragon database, migrate from
   Laragon, and more.
@@ -1630,13 +1729,90 @@ Also
 ## Keputusan terbuka
 
 - [x] Library MCP: `rmcp` 3.12 (TahapMCP-01, lihat "Hasil TahapMCP-01").
-- [ ] Apakah jembatan boleh membuka Rezure otomatis kalau Rezure belum jalan? Default v3.9:
-      tidak, cukup menampilkan pesan "Open Rezure".
-- [ ] Nama Level 2: "Manage" (usulan saat ini).
-- [ ] Telemetry untuk aksi dari MCP (TahapMCP-15).
-- [ ] Logger file di build rilis. Sekarang log backend hanya ada di build debug. Riwayat SQLite
-      sudah cukup untuk panggilan MCP, tapi troubleshooting masalah pipe/jembatan di mesin user akan
-      lebih mudah dengan log file.
+- [x] Apakah jembatan boleh membuka Rezure otomatis kalau Rezure belum jalan? **Boleh**, sesuai
+      kebutuhan (bukan saat aplikasi AI dibuka).
+- [x] Nama Level 2: **"Auto (safe)"** (label saja, nilai tetap `manage`).
+- [x] Telemetry untuk aksi dari MCP: **`mcp.access_changed`, dan aksi AI ikut dihitung dengan
+      `"source": "mcp"`**.
+- [x] Logger file di build rilis: **tidak**. Gantinya, error pipe ditampilkan di Settings → MCP.
+- [ ] Flaky test `services::lifecycle` dari v3.8 (`let_it_begin` memakai jeda 80 ms, bukan
+      menunggu kunci benar-benar diambil). Bukan keputusan, tinggal dikerjakan (lihat Hasil
+      TahapMCP-06).
+
+### Hasil keputusan terbuka (2026-12-03)
+
+Diputuskan maintainer: telemetry (a) ya, (b) ya; nama Level 2 "Auto (safe)"; jembatan boleh
+membuka Rezure; logger rilis pakai jalan tengah (error pipe di Settings). `cargo test --lib`: 1.038
+lolos, `cargo test -p rezure-mcp`: 17 lolos (7 baru), test end-to-end jembatan ↔ server
+(`the_bridge_reaches_the_server`) lolos, clippy kedua crate dan `cargo fmt --check` bersih. Frontend:
+`vue-tsc`, lint, `vite build`, Prettier, `test:unit` lolos. **Belum dites manual di app** (daftarnya
+ditambahkan ke TahapMCP-16).
+
+**1. Telemetry.**
+- **Siapa yang dihitung ditentukan di satu tempat**: `Ctx::record_telemetry(actor, …)` dan
+  `Ctx::record_error(actor, …)` sekarang menerima aktor. `Ui` dicatat seperti dulu, `Mcp`
+  dibungkus `Payload::FromMcp` (payload yang sama ditambah `"source": "mcp"`, atau
+  `{ "source": "mcp" }` kalau aslinya kosong), sedangkan `Startup`/`Supervisor` tidak dicatat.
+  Lima titik yang dulu mengecek `actor == Actor::Ui` sendiri-sendiri (`lifecycle`,
+  `mssql_localdb`, `localdb_health`, dan dua di `projects::actions`) kini cukup meneruskan aktor.
+  Dev server tetap tidak pernah dilaporkan.
+- **`ServiceBusy` dari AI tidak dilaporkan**: AI langsung ditolak (`Mode::Try`) selama service
+  dipegang pihak lain, dan itu bukan kegagalan Rezure. `ServiceBusy` milik user (setelah menunggu
+  16 menit) tetap dilaporkan.
+- **`mcp.access_changed`** di `mcp::set_access`: `event_name` = level baru, payload
+  `{ "previous": … }`, memakai id stabil `McpAccess::telemetry_id` (`off`/`read_only`/`manage`/`full`),
+  bukan label. Hanya dikirim kalau level benar-benar berubah, dan di luar lock settings (pencatatan
+  telemetry mengambil lock database).
+- `docs/telemetry-contract.md` diperbarui: siapa yang dihitung, tabel pemicu, `mcp.access_changed`,
+  bagian "Actions an AI app took", dan catatan untuk `laravel-api`: **chart aksi user perlu
+  menyaring `payload.source = "mcp"`**. Sampai itu dikerjakan, start dari AI ikut terhitung di
+  chart "service starts" dan "top stack combos".
+
+**2. Label "Auto (safe)".** `McpAccess::label`, panel Settings (beserta penjelasan levelnya), pesan
+penolakan (`denied_message` memakai label), pesan persetujuan di `server`, deskripsi 8 tool
+destruktif ("At the Auto (safe) level the user approves each call."), `mcp-instructions.md`, dan
+prompt `reset-database`. Render prompt menulis "access level is Auto (safe)".
+
+**3. Jembatan membuka Rezure** (`mcp-bridge/src/launch.rs`, baru):
+- **Sesuai kebutuhan, bukan saat jembatan start.** Aplikasi AI menjalankan semua MCP server saat
+  aplikasinya dibuka, jadi membuka Rezure di saat itu berarti Rezure ikut terbuka setiap kali Claude
+  Desktop dibuka. Kalau Rezure tidak jalan, fallback menawarkan tool `open_rezure`. Rezure baru
+  dibuka oleh permintaan yang memang butuh Rezure (`tools/call`, `prompts/get`, `resources/read`).
+  `initialize`, `ping`, dan list tidak membukanya.
+- **Sesi diserahkan tanpa reconnect.** Fallback mengklaim capability yang sama dengan server Rezure
+  sejak `initialize` (karena client hanya membacanya sekali). Setelah pipe muncul, jembatan
+  mengulang `initialize` ke server Rezure (dengan versi protokol yang sudah dijawab fallback) dan
+  menelan jawabannya, lalu meneruskan `notifications/initialized`. Panggilan `open_rezure` dijawab
+  dengan instructions milik Rezure, karena client hanya pernah melihat instructions fallback.
+  Panggilan ke tool Rezure lain diteruskan apa adanya. Setelah itu client dikirimi
+  `tools`/`prompts`/`resources` `list_changed`, dan jembatan kembali hanya meneruskan byte. Sisa
+  input di buffer stdin ikut diteruskan.
+- **MCP Off juga memakai jalur ini**: kalau Rezure jalan tapi pipe tertutup, tool-nya
+  `rezure_unavailable`. Setelah user menyalakan MCP, panggilan berikutnya langsung tersambung.
+  Rezure yang sedang jalan dengan MCP Off **tidak** dibuka ulang dan levelnya tidak diubah (itu
+  setting user).
+- **Peluncuran:** hanya `rezureapp.exe` di folder jembatan (exe yang sama dengan yang dicek sebagai
+  pemilik pipe), tanpa argumen dari AI. Stdio-nya null (supaya pipe aplikasi AI tidak ikut tertahan),
+  dengan `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, ditambah `CREATE_BREAKAWAY_FROM_JOB` kalau
+  job aplikasi AI mengizinkannya, supaya Rezure tidak ikut tertutup bersama aplikasi AI. Menunggu
+  pipe maksimal 30 detik (dicek setiap 250 ms) sambil mengirim `notifications/progress` per detik
+  kalau request membawa `progressToken`. Kalau lewat waktu dan Rezure jalan, artinya MCP Off
+  (`Unavailable::OpenedButOff`). Kalau Rezure tidak jalan, artinya gagal start.
+- **Satu Rezure untuk banyak aplikasi AI:** cek-lalu-start dijalankan di bawah mutex bernama
+  `Localezure-mcp-<user>-open`. Rezure tidak punya single-instance, jadi tanpa mutex ini dua
+  aplikasi AI bisa membuka dua Rezure.
+- Rezure tidak punya mode start tersembunyi, jadi jendelanya terbuka seperti biasa. Ini wajar,
+  karena user sedang meminta sesuatu dari Rezure lewat AI.
+- Ukuran jembatan rilis: 414 KB (sebelumnya 303 KB).
+
+**4. Error pipe di Settings → MCP** (pengganti logger file):
+`services::mcp::pipe::PipeHealth` (di `ctx.mcp.pipe`) menyimpan `PipeStatus { open, error,
+failedAt }`. Error dicatat saat permission pipe gagal disiapkan, saat nama pipe sudah diambil proses
+lain (pesannya menyebut nama pipe dan cara mengatasinya), dan saat pipe berhenti menerima koneksi
+baru (sebelumnya `listen` hanya `break` lalu mencatat "closed" di log debug). Error hilang begitu
+pipe terbuka atau level diganti ke Off. Setiap perubahan mengirim event `mcp://pipe`. `McpStatus`
+membawa `pipe`, store `mcp` mendengarkan event itu, dan panel menampilkan baris "Pipe" berwarna merah
+selama ada error dan MCP tidak Off. Prinsip no. 6 (logger hanya di build debug) tidak berubah.
 
 ---
 
@@ -1659,7 +1835,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-11 | Selesai (cek slash command di Claude Code belum) | 13 prompt di `agent-docs/prompts/*.md` (di-embed), blok `<!-- if/unless manage/full -->` per level, rujukan tool/prompt dicek otomatis per level, completion project/database/framework/port |
 | TahapMCP-12 | Selesai (tes manual di app belum) | `Sessions` di `ctx.mcp` + event `mcp://sessions`, status jembatan, `config_snippets` (4 aplikasi, JSON via `serde_json`), riwayat (hapus hanya dari UI), toast per aplikasi dengan jendela 3 detik, `McpSettingsPanel.vue` |
 | TahapMCP-13 | Sebagian (tinjauan + perbaikan selesai, uji live belum) | Tinjauan kering 9 skenario: `port_holder` memberi `advice`, `add_db_profile` hanya memakai binary dari datadir yang dideteksi Rezure (celah keamanan dan fungsi), catatan PHP aktif di `diagnose_project`, skenario 4 sudah ditangani vhost (`[::1]` backup), arti verdict `localdb_health`, `match-php-version` memakai `stack.php`. Runbook uji live siap |
-| TahapMCP-14 | Belum | |
+| TahapMCP-14 | Selesai (tes manual teks "being … by …" di app belum) | `architecture.rs`: `mcp_tools_are_doors` (dicoba dengan pelanggaran sungguhan) dan `mcp_registry` (level, annotations, persetujuan, argumen mirip persetujuan). `ops://held` menggantikan `service://changed` (sisa 11). Snapshot command sesuai. Cek 64 tool: `add_db_profile` → `db_profiles::add_datadir_profile`, resolver LocalDB → `msi::resolve_localdb_release` |
 | TahapMCP-15 | Belum | |
 | TahapMCP-16 | Belum | |
 

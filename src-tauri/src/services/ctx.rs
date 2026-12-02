@@ -253,22 +253,56 @@ impl Ctx {
         entry
     }
 
-    /// Queues a telemetry event. `docs/telemetry-contract.md` lists what may
-    /// be sent. Best-effort, and in the app a no-op while usage sharing is
-    /// off.
+    /// Queues a telemetry event for something `actor` did.
+    /// `docs/telemetry-contract.md` lists what may be sent. Best-effort, and
+    /// in the app a no-op while usage sharing is off.
+    ///
+    /// Who counts is decided here, once: the user's actions as they are, an
+    /// AI app's over MCP with `"source": "mcp"` added to the payload
+    /// ([`Payload::FromMcp`], since v3.9), and Rezure's own (startup, the
+    /// supervisor) not at all.
     ///
     /// Takes the database lock in the app, so never call it while holding
     /// that lock.
-    pub fn record_telemetry(&self, event_type: &str, event_name: Option<&str>, payload: Payload) {
+    pub fn record_telemetry(
+        &self,
+        actor: &activity::Actor,
+        event_type: &str,
+        event_name: Option<&str>,
+        payload: Payload,
+    ) {
+        let payload = match actor {
+            activity::Actor::Ui => payload,
+            activity::Actor::Mcp { .. } => Payload::FromMcp(Box::new(payload)),
+            activity::Actor::Startup | activity::Actor::Supervisor => return,
+        };
         self.events
             .record_telemetry(event_type, event_name, payload);
     }
 
-    /// Queues an `error.report` for a failed `action` on `service_id`. Like
+    /// Queues an `error.report` for a failed `action` on `service_id` by
+    /// `actor`, counted as [`Ctx::record_telemetry`] says. Like
     /// `telemetry::record_error`, it carries the error's kind
     /// (`AppError::code`), never its message.
-    pub fn record_error(&self, err: &AppError, action: &str, service_id: &str) {
+    ///
+    /// An AI app finding a service busy isn't reported: it's turned away at
+    /// once while anyone else holds the service (`lifecycle::mode_for`),
+    /// which is the app being told to wait, not Rezure failing. The user
+    /// only gets `ServiceBusy` after waiting 16 minutes, so theirs still is.
+    pub fn record_error(
+        &self,
+        actor: &activity::Actor,
+        err: &AppError,
+        action: &str,
+        service_id: &str,
+    ) {
+        if matches!(actor, activity::Actor::Mcp { .. })
+            && matches!(err, AppError::ServiceBusy { .. })
+        {
+            return;
+        }
         self.record_telemetry(
+            actor,
             "error.report",
             Some(err.code()),
             Payload::Json(telemetry::error_context(action, service_id)),
@@ -423,7 +457,7 @@ mod tests {
         let (ctx, sink) = Ctx::for_test(ServiceManager::new(Vec::new()));
         let err = AppError::Io(r"C:\Users\someone\client-acme\nginx.conf".to_string());
 
-        ctx.record_error(&err, "service.start", "nginx");
+        ctx.record_error(&activity::Actor::Ui, &err, "service.start", "nginx");
 
         let recorded = sink.telemetry();
         assert_eq!(recorded.len(), 1);

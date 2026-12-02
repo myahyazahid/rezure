@@ -38,8 +38,9 @@ const statusLabel = computed(() => {
   return props.service.installed ? 'Stopped' : 'Not installed'
 })
 /** Someone other than this window is starting, stopping or restarting it —
- *  the supervisor after a crash, Rezure at startup. The row says who; this
- *  window's own actions already show as pending. */
+ *  the supervisor after a crash, Rezure at startup, an AI app over MCP. The
+ *  row says who, kept current by `ops://held`; this window's own actions
+ *  already show as pending. */
 const busyElsewhere = computed(() =>
   props.service.busy && props.service.busy.actor.kind !== 'ui' ? props.service.busy : null,
 )

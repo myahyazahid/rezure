@@ -9,11 +9,11 @@
  * `activitySync.ts`. Call once, from `App.vue`: every store it refetches
  * lives as long as the window, so the listeners do too.
  *
- * `service://changed` goes through here as well, as a `services` change. The
- * backend still sends it while someone other than the user holds a
- * service's lock: that's how the Services page says "being restarted by the
- * supervisor" while it's happening, and the activity stream only records an
- * action once it's done.
+ * `ops://held` comes through here as well: the backend sends it when someone
+ * other than the user takes or releases a service's lock, and the Services
+ * page row says "being restarted by the supervisor" in the meantime (the
+ * activity stream only records an action once it's done). It updates the
+ * row in place, without a refetch (`opsHeld.ts`, TahapMCP-14).
  */
 import { onScopeDispose } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -33,11 +33,12 @@ import { useDecorationsStore } from '@/stores/decorations'
 import { useMcpStore } from '@/stores/mcp'
 import { createRefetchScheduler, type Refetchers } from '@/composables/activitySync'
 import type { ActivityEntry } from '@/types/activity'
+import type { OpsHeld } from '@/types/service'
 
 // Keep in sync with `NEW_EVENT` in src-tauri/src/services/activity.rs
 const ACTIVITY_EVENT = 'activity://new'
-// Keep in sync with `CHANGED_EVENT` in src-tauri/src/services/supervisor.rs
-const SERVICE_CHANGED_EVENT = 'service://changed'
+// Keep in sync with `HELD_EVENT` in src-tauri/src/services/ops_lock.rs
+const HELD_EVENT = 'ops://held'
 
 export function useActivity() {
   const services = useServicesStore()
@@ -94,7 +95,7 @@ export function useActivity() {
 
   const unlisten: Promise<UnlistenFn | null>[] = [
     listen<ActivityEntry>(ACTIVITY_EVENT, (event) => scheduler.receive(event.payload)),
-    listen(SERVICE_CHANGED_EVENT, () => scheduler.touch('services')),
+    listen<OpsHeld>(HELD_EVENT, (event) => services.applyHeldEvent(event.payload)),
   ].map((listening) => listening.catch(() => null)) // not running inside Tauri
 
   onScopeDispose(() => {

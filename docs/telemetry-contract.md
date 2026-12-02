@@ -38,17 +38,25 @@ Recording and sending are two separate steps, and each independently respects
 
 ## What's recorded, and when
 
+**Who counts** (`Ctx::record_telemetry`, since 3.9.0): an action the user took in Rezure's
+window, as before, and the same action taken by an AI app over MCP, marked with
+`"source": "mcp"` in its `payload` (see "Actions an AI app took", below). What Rezure does on
+its own (starting services at launch, the supervisor's restarts after a crash) is never
+recorded as an action. The one exception is the crash report below, which says a service died,
+not who started it.
+
 | Trigger | Kind | Fires from |
 |---|---|---|
 | App finishes starting (`db::init()` succeeds) | event, `app_opened` | `lib.rs` `setup()` |
-| A service is started via the Services page | event, `service.start` (name = the service's display name, e.g. `Nginx`, `MariaDB`), with the PHP/database versions in `payload` | `services::lifecycle::start` with `Actor::Ui` (called by `commands::services::start_service`); a start by Rezure at startup, the supervisor or (v3.9) MCP isn't recorded |
-| A service is stopped via the Services page | event, `service.stop` | `services::lifecycle::stop` with `Actor::Ui` |
-| Starting, stopping or restarting a service fails | event, `error.report` (name = the error's kind, e.g. `PortInUse`) | `services::lifecycle::{start,stop,restart}` with `Actor::Ui` |
-| Applying SQL Server LocalDB's disk compatibility fix, recreating its instance, or switching it to another release fails | event, `error.report` (name = the error's kind, e.g. `LocalDbFixCancelled`) | `localdb_health::fix_disk`, `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` |
-| SQL Server LocalDB's instance is recreated, or switched to another release, and started | event, `service.start`, as for any start (its payload's SQL Server label names the release) | `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` |
+| A service is started via the Services page (or by an AI app with `start_service`) | event, `service.start` (name = the service's display name, e.g. `Nginx`, `MariaDB`), with the PHP/database versions in `payload` | `services::lifecycle::start` with `Actor::Ui` (called by `commands::services::start_service`) or `Actor::Mcp`; a start by Rezure at startup or by the supervisor isn't recorded |
+| A service is stopped via the Services page (or by an AI app) | event, `service.stop` | `services::lifecycle::stop` with `Actor::Ui` or `Actor::Mcp` |
+| Starting, stopping or restarting a service fails | event, `error.report` (name = the error's kind, e.g. `PortInUse`) | `services::lifecycle::{start,stop,restart}` with `Actor::Ui` or `Actor::Mcp` |
+| Applying SQL Server LocalDB's disk compatibility fix, recreating its instance, or switching it to another release fails | event, `error.report` (name = the error's kind, e.g. `LocalDbFixCancelled`) | `localdb_health::fix_disk`, `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` or `Actor::Mcp` |
+| SQL Server LocalDB's instance is recreated, or switched to another release, and started | event, `service.start`, as for any start (its payload's SQL Server label names the release) | `mssql_localdb::{recreate_instance,switch_release}`, with `Actor::Ui` or `Actor::Mcp` |
 | Every worker of a service dies on its own | event, `error.report` (name = `ServiceCrashed`) | the crash sink in `services::process::real_services` |
-| A folder is added with **Add folder** on the Projects page | event, `project.linked` (name = the framework id it's served as) | `services::projects::link` with `Actor::Ui` |
-| A project's framework is changed, or set back to Auto | event, `project.framework_changed` (name = the framework id it's served as now) | `services::projects::set_framework` with `Actor::Ui` |
+| A folder is added with **Add folder** on the Projects page (or by an AI app with `link_project`) | event, `project.linked` (name = the framework id it's served as) | `services::projects::link` with `Actor::Ui` or `Actor::Mcp` |
+| A project's framework is changed, or set back to Auto | event, `project.framework_changed` (name = the framework id it's served as now) | `services::projects::set_framework` with `Actor::Ui` or `Actor::Mcp` |
+| The user changes the MCP access level in Settings → MCP | event, `mcp.access_changed` (name = the new level: `off`, `read_only`, `manage` or `full`) | `services::mcp::set_access` (always `Actor::Ui`: nothing else may change it); only when the level really changes |
 | Every 5 minutes while the app is open (plus once immediately) | heartbeat | `lib.rs`'s heartbeat-recorder loop |
 | The app is quitting (`ExitRequested`), if a session is open | heartbeat, with `ended_at` set | `lib.rs`'s `app.run(...)` closure |
 
@@ -63,7 +71,7 @@ only its failures are reported.
 {
   "device_id": "…",
   "event_id": "…",
-  "event_type": "app_opened | service.start | service.stop | error.report | project.linked | project.framework_changed",
+  "event_type": "app_opened | service.start | service.stop | error.report | project.linked | project.framework_changed | mcp.access_changed",
   "event_name": "Nginx | PortInUse | codeigniter4 | … | null",
   "app_version": "1.0.0",
   "payload": { "…": "…" },
@@ -71,8 +79,9 @@ only its failures are reported.
 }
 ```
 
-`payload` is left off entirely when an event has none (`app_opened`, `service.stop`).
-When it's there, it's one of:
+`payload` is left off entirely when an event has none (`app_opened`, `service.stop` by the
+user). When it's there, it's one of the shapes below, plus `"source": "mcp"` for an action an
+AI app took (see "Actions an AI app took"):
 
 - **`service.start`**: the stack in use, which the dashboard's "top stack combos" chart
   pairs up: `{ "php_version": "8.3.33", "mariadb_version": "MariaDB 11.8.9" }`, or
@@ -118,6 +127,11 @@ When it's there, it's one of:
   | `InvalidChoice` | No. An unknown LocalDB release is refused before the switch starts |
   | `ComposerVersionNotFound`, `Cancelled`, `SettingLocked`, `NotReady` | No. None of them can come from the actions above |
 
+  `ServiceBusy` for an AI app's action is **not** sent (since 3.9.0): an AI app is turned away
+  at once while anyone else holds the service, which is it being told to wait, not Rezure
+  failing (`Ctx::record_error`). The user's own `ServiceBusy`, after 16 minutes of waiting,
+  still is.
+
   Every other variant that could already be sent before 3.8.0 still can, under the same
   rules. A new variant becomes a possible `event_name` as soon as one of the `error.report`
   sources above can return it, so add it to this table in the same change.
@@ -138,6 +152,29 @@ When it's there, it's one of:
   `event_type` as any string up to 64 characters and `payload` as `nullable|array`, so both
   events are accepted and stored without a backend change. Charting them is a change in the
   dashboard.
+
+- **`mcp.access_changed`** (3.9.0): the level the user left, `{ "previous": "off" }`, with
+  the new one as `event_name`. Values are the stable ids `off`, `read_only`, `manage` and
+  `full` (`McpAccess::telemetry_id`), never the labels: `manage` is shown as "Auto (safe)" in
+  Settings, and a renamed label doesn't change what's sent. Together these show how many
+  installs turn MCP on, and at which level.
+
+### Actions an AI app took (3.9.0)
+
+An action an AI app took over MCP is recorded like the user's same action, with one more key
+in `payload`: `"source": "mcp"` (`telemetry::Payload::FromMcp`). An event that has no payload of
+its own (`service.stop`) gets `{ "source": "mcp" }`. The user's own actions carry no `source`
+key, exactly as before 3.9.0, so existing charts read them unchanged.
+
+Which AI app it was, the tool it called, its arguments and anything it sent or got back are
+**never** sent. The MCP call history (Settings → MCP) stays on the machine.
+
+**Backend compatibility** (as for the keys above): `payload` is validated as `nullable|array`,
+so the `source` key is accepted and stored, and `mcp.access_changed` passes the `event_type`
+validation (any string up to 64 characters). **Charts that count the user's actions should
+leave out `payload.source = "mcp"`**: until `laravel-api` does, an AI app's starts are counted
+with the user's in "service starts" and "top stack combos". Showing AI actions separately is a
+dashboard change, not a client one.
 
 **Heartbeat** (`HeartbeatPayload` in `services/telemetry.rs`):
 
@@ -207,4 +244,7 @@ mengganggu user" requirement from Fase 2.5.
 - Nothing about a project's dev server is sent. Its service id (`dev-<project>`) and name are the
   project's, so starting, stopping or a crash of one records no `service.*` or `error.report`
   event at all (`services::dev_servers`, and the guard in `services::lifecycle`).
-- `payload` holds version numbers, service ids and built-in framework ids only.
+- `payload` holds version numbers, service ids, built-in framework ids, MCP level ids and the
+  `source` mark only.
+- Nothing about what an AI app does over MCP beyond the actions in the table above: no tool
+  names, arguments, results, prompts, client names or the call history.

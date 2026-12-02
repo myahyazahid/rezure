@@ -246,6 +246,10 @@ pub enum Payload {
     /// profiles (and the first read of the profiles can write their file).
     /// The app's sink builds it; a test's sink keeps it as it is.
     StackOf(ServiceInfo),
+    /// Another payload, for an action an AI app took over MCP: built the
+    /// same way, with `"source": "mcp"` added (an object of its own when the
+    /// other has none). Made by `Ctx::record_telemetry`, never by hand.
+    FromMcp(Box<Payload>),
 }
 
 impl Payload {
@@ -255,9 +259,24 @@ impl Payload {
             Self::None => None,
             Self::Json(value) => Some(value),
             Self::StackOf(info) => stack_context(&info),
+            Self::FromMcp(inner) => {
+                let mut built = match inner.build() {
+                    Some(Value::Object(fields)) => fields,
+                    _ => serde_json::Map::new(),
+                };
+                built.insert(SOURCE_KEY.to_string(), Value::from(MCP_SOURCE));
+                Some(Value::Object(built))
+            }
         }
     }
 }
+
+/// The payload key that marks an action an AI app took over MCP
+/// ([`Payload::FromMcp`]). Absent for the user's own actions, as before v3.9.
+pub const SOURCE_KEY: &str = "source";
+
+/// Its value.
+pub const MCP_SOURCE: &str = "mcp";
 
 /// A `project.linked` or `project.framework_changed` event: which
 /// framework detection found, and what the user chose instead (`null`:

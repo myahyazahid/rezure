@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn a_denied_call_says_which_level_it_needs() {
         let message = denied_message("drop_database", Level::Manage, Level::ReadOnly);
-        assert!(message.contains("Manage"), "{message}");
+        assert!(message.contains("Auto (safe)"), "{message}");
         assert!(message.contains("Read-only"), "{message}");
         assert!(denied_message("get_status", Level::ReadOnly, Level::Off).contains("turned off"));
     }

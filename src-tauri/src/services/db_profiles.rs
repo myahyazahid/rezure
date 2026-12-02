@@ -1103,6 +1103,62 @@ pub fn add_profile(
     Ok(list())
 }
 
+/// What a caller that mustn't name a build supplies to add a profile (an
+/// AI app over MCP): everything [`AddProfile`] takes but where the server
+/// binary and its `my.ini` come from.
+pub struct AddDatadir {
+    pub name: String,
+    pub datadir_path: String,
+    /// A suggestion, as in [`AddProfile`].
+    pub engine: Option<Engine>,
+    pub version: String,
+    pub port: u16,
+}
+
+/// [`add_profile`] for a datadir alone. Its build (and the `my.ini` it
+/// launches with) only ever comes from [`detect`] — a Laragon or XAMPP
+/// folder Rezure found itself in its usual place, matched by datadir —
+/// never from a path the caller sent, since switching to the profile runs
+/// that binary. A datadir found nowhere becomes a custom profile without a
+/// build of its own (TahapMCP-13 in `docs/v3/rezure-app-v3.9-phases-tasks.md`).
+pub fn add_datadir_profile(
+    ctx: &Ctx,
+    request: AddDatadir,
+    actor: Actor,
+) -> Result<Vec<ProfileStatus>, AppError> {
+    add_profile(ctx, with_found_build(request, detect()), actor)
+}
+
+/// The [`AddProfile`] for `request`: with the source, build and `my.ini` of
+/// the datadir in `found` it names (however its path is spelled), or as a
+/// custom profile without a build when it names none.
+fn with_found_build(request: AddDatadir, found: Vec<DetectedDatadir>) -> AddProfile {
+    let AddDatadir {
+        name,
+        datadir_path,
+        engine,
+        version,
+        port,
+    } = request;
+    let detected = found
+        .into_iter()
+        .find(|candidate| profiles::same_path(&candidate.datadir_path, &datadir_path));
+    let (source, binary_dir, defaults_file) = match detected {
+        Some(found) => (found.source, found.binary_dir, found.defaults_file),
+        None => (ProfileSource::Custom, None, None),
+    };
+    AddProfile {
+        name,
+        datadir_path,
+        engine,
+        version,
+        port,
+        source,
+        binary_dir,
+        defaults_file,
+    }
+}
+
 /// Forgets the profile `query` names (its datadir is left alone) and
 /// returns every profile left.
 pub fn remove_profile(
@@ -1134,6 +1190,58 @@ pub fn remove_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn datadir_request(path: &str) -> AddDatadir {
+        AddDatadir {
+            name: "Laragon MySQL".to_string(),
+            datadir_path: path.to_string(),
+            engine: None,
+            version: "8.0".to_string(),
+            port: 3307,
+        }
+    }
+
+    fn found_in_laragon() -> DetectedDatadir {
+        DetectedDatadir {
+            name: "mysql-8.0".to_string(),
+            datadir_path: r"C:\laragon\data\mysql-8".to_string(),
+            engine: Engine::MySql,
+            version: "8.0.30".to_string(),
+            source: ProfileSource::Laragon,
+            binary_dir: Some(r"C:\laragon\bin\mysql\mysql-8.0.30-winx64".to_string()),
+            defaults_file: Some(r"C:\laragon\bin\mysql\mysql-8.0.30-winx64\my.ini".to_string()),
+        }
+    }
+
+    /// A datadir Rezure found itself brings its build, however the caller
+    /// spelled the path.
+    #[test]
+    fn a_detected_datadir_brings_its_own_build() {
+        let request = with_found_build(
+            datadir_request("c:/Laragon/data/mysql-8/"),
+            vec![found_in_laragon()],
+        );
+        assert_eq!(request.source, ProfileSource::Laragon);
+        assert_eq!(
+            request.binary_dir.as_deref(),
+            Some(r"C:\laragon\bin\mysql\mysql-8.0.30-winx64")
+        );
+        assert!(request.defaults_file.is_some());
+        assert_eq!(request.datadir_path, "c:/Laragon/data/mysql-8/");
+        assert_eq!(request.port, 3307);
+    }
+
+    /// Anything else gets no build: there is no field to send one in, and a
+    /// near miss (`mysql-8.4`, another drive) isn't a match.
+    #[test]
+    fn any_other_datadir_is_custom_without_a_build() {
+        for path in [r"C:\laragon\data\mysql-8.4", r"D:\laragon\data\mysql-8"] {
+            let request = with_found_build(datadir_request(path), vec![found_in_laragon()]);
+            assert_eq!(request.source, ProfileSource::Custom, "{path}");
+            assert!(request.binary_dir.is_none(), "{path}");
+            assert!(request.defaults_file.is_none(), "{path}");
+        }
+    }
 
     fn profile(id: &str, name: &str) -> Profile {
         Profile {

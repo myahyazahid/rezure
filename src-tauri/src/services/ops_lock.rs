@@ -26,6 +26,11 @@
 //!   AI app is starting the service), is noted ([`OpsLock::waits_on`]), so
 //!   the holder's caller can learn its work was overtaken: an MCP job reads
 //!   `interrupted_by_user`.
+//! - **Who's at a service, told to the window.** A service's lifecycle key
+//!   taken or released by anyone but the user is sent to the frontend as
+//!   [`HELD_EVENT`] (`lifecycle::with_keys`), so the Services page can say
+//!   "being restarted by Claude Code, over MCP" while it happens. The
+//!   activity entry only arrives once the action is done.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -40,6 +45,22 @@ use crate::utils::sync::lock;
 /// The key for one service's lifecycle: start, stop, restart, force stop.
 pub fn service_key(id: &str) -> String {
     format!("service:{id}")
+}
+
+/// Sent when someone other than the user takes a key ([`Held`] with its
+/// holder) and again when they release it (without), so the window can show
+/// who's at a service while it happens. Replaces v3.8's `service://changed`
+/// (TahapMCP-14).
+pub const HELD_EVENT: &str = "ops://held";
+
+/// The payload of [`HELD_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    /// The key: `service:mysql`.
+    pub key: String,
+    /// Who holds it now, or `None` once it's released.
+    pub holder: Option<Holder>,
 }
 
 /// What to do when a key is already held.

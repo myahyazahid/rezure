@@ -7,7 +7,7 @@ Empty a database by dropping it and creating it again, empty.
 <!-- unless full -->
 2. A backup can't be made from here at this access level: tell the user everything in the database will be gone, and suggest exporting it in Rezure first.
 <!-- end -->
-3. `drop_database`. At the Manage level Rezure asks the user to approve this; if they decline or don't answer, stop - don't try again.
+3. `drop_database`. At the Auto (safe) level Rezure asks the user to approve this; if they decline or don't answer, stop - don't try again.
 4. `create_database` with the same name and the same collation.
 
 ## Report

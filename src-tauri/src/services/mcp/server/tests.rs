@@ -495,7 +495,7 @@ async fn a_tool_above_the_level_is_refused_when_called_anyway() {
 
     assert_eq!(result.is_error, Some(true));
     let message = text_of(&result);
-    assert!(message.contains("Manage"), "{message}");
+    assert!(message.contains("Auto (safe)"), "{message}");
     assert!(message.contains("Read-only"), "{message}");
     let history = r.history();
     assert_eq!(history[0].tool, "test_manage");
@@ -1485,7 +1485,11 @@ async fn read_only_never_asks_and_full_access_never_needs_to() {
     let (r, _) = approval_rig(Level::ReadOnly, Elicit::Approve, false, LONG).await;
     let result = r.call("test_drop", json!({})).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text_of(&result).contains("Manage"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("Auto (safe)"),
+        "{}",
+        text_of(&result)
+    );
     assert_eq!(r.elicitations.load(Ordering::SeqCst), 0);
     assert!(r.ctx.mcp.approvals.pending().is_empty());
 

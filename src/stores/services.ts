@@ -1,7 +1,14 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import type { LocalDbHealth, ManagedService, PortHolder, ServiceInfo } from '@/types/service'
+import { applyHeld } from '@/composables/opsHeld'
+import type {
+  LocalDbHealth,
+  ManagedService,
+  OpsHeld,
+  PortHolder,
+  ServiceInfo,
+} from '@/types/service'
 
 // Keep in sync with `SERVICE_ID` in src-tauri/src/services/mssql_localdb.rs
 export const LOCALDB_SERVICE_ID = 'sqlserver'
@@ -35,6 +42,13 @@ export const useServicesStore = defineStore('services', () => {
 
   // A crash, a restart by the supervisor or a service started at launch
   // reaches this list through `useActivity`, which refetches it.
+
+  /** Someone other than this window took or released a service's key
+   *  (`ops://held`, through `useActivity`): its row says who, until the
+   *  action's activity entry refetches the list. */
+  function applyHeldEvent(held: OpsHeld) {
+    applyHeld(services.value, held)
+  }
 
   async function withPending(id: string, action: () => Promise<ServiceInfo>) {
     pendingIds.value.add(id)
@@ -156,6 +170,7 @@ export const useServicesStore = defineStore('services', () => {
     runningCount,
     busy,
     fetchAll,
+    applyHeldEvent,
     start,
     stop,
     forceStop,

@@ -136,13 +136,27 @@ impl McpAccess {
         McpAccess::Full,
     ];
 
-    /// How the level reads in a sentence and in Settings.
+    /// How the level reads in a sentence and in Settings. `Manage` is shown
+    /// as "Auto (safe)": the AI app acts on its own, and only what can't be
+    /// undone waits for the user. Only the label changed; the stored value
+    /// is still `manage`.
     pub fn label(self) -> &'static str {
         match self {
             McpAccess::Off => "Off",
             McpAccess::ReadOnly => "Read-only",
-            McpAccess::Manage => "Manage",
+            McpAccess::Manage => "Auto (safe)",
             McpAccess::Full => "Full access",
+        }
+    }
+
+    /// The level as telemetry names it (`mcp.access_changed`): stable,
+    /// whatever the label says.
+    pub fn telemetry_id(self) -> &'static str {
+        match self {
+            McpAccess::Off => "off",
+            McpAccess::ReadOnly => "read_only",
+            McpAccess::Manage => "manage",
+            McpAccess::Full => "full",
         }
     }
 }
