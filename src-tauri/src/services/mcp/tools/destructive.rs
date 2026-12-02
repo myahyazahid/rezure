@@ -13,6 +13,7 @@ use super::{object, string_arg, to_value, Call, JobKind, ToolDef};
 use crate::db::projects::ProjectKind;
 use crate::services::mcp::access::ToolMeta;
 use crate::services::mcp::approval::ApprovalSummary;
+use crate::services::mcp::status;
 use crate::services::runtime::Runtime;
 use crate::services::{
     connections, database, db_profiles, mssql_localdb, php, postgres_roles, projects,
@@ -360,13 +361,13 @@ fn release_schema() -> Value {
 
 fn recreate_localdb_instance(call: &Call<'_>) -> Result<Value, AppError> {
     let info = mssql_localdb::recreate_instance(call.ctx, call.actor.clone())?;
-    Ok(json!({ "service": to_value(info)? }))
+    to_value(status::service_answer(call.ctx, info))
 }
 
 fn switch_localdb_release(call: &Call<'_>) -> Result<Value, AppError> {
     let info =
         mssql_localdb::switch_release(call.ctx, string_arg(call, "release")?, call.actor.clone())?;
-    Ok(json!({ "service": to_value(info)? }))
+    to_value(status::service_answer(call.ctx, info))
 }
 
 /// Which databases replacing the instance would detach, in words. LocalDB

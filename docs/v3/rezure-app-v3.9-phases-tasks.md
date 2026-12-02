@@ -1923,6 +1923,25 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-15 | Selesai | `docs/v1/mcp.md` (baru), bagian MCP di `how-rezure-works.md`, baris MCP di `AGENTS.md` (snapshot dibuat ulang), §3c di `architecture.md`, checklist MCP di `contributing.md`, satu baris di `readme.md`. Sisa v3.8 item 8–12 dicentang |
 | TahapMCP-16 | Bagian otomatis selesai (2026-12-03). Uji live, tes manual, build bertanda tangan, dan publish belum (maintainer) | Versi 3.9.0 di kelima file. Regresi Rust dan frontend lolos (1.039 + 17 + 17, end-to-end jembatan). Build NSIS percobaan tanpa signing lolos, dan `rezure-mcp.exe` ikut terpasang di samping `rezureapp.exe`. Flaky test `jobs` (sleep → tunggu kunci + gerbang) dibetulkan, stres-test 60× lolos |
 
+## Feedback dari pemakaian (2026-12-03)
+
+Feedback pertama dari pemakaian sungguhan: Claude, lewat MCP, selama 3 sesi di level Auto (safe).
+Setiap poin dicek ke kode dulu. Yang jelas bermanfaat dan tidak merusak dikerjakan. Yang berisiko
+dibahas dulu dengan maintainer. `cargo test --lib`: 1.042 lolos (3 test baru), clippy bersih.
+
+| # | Feedback | Dicek | Keputusan |
+|---|---|---|---|
+| 1 | `tools/list` berat (~37 KB, ~9 ribu token). Usul: saring per level, pangkas deskripsi terpanjang, gabung tool yang mirip | Diukur: Read-only 17 tool / 9,9 KB, Auto (safe) 58 / 35,1 KB, Full 64 / 38,8 KB. Deskripsi cuma 13,5 KB dari total. Sisanya schema, judul, dan annotations. **Penyaringan per level sudah ada** sejak TahapMCP-04, dan 58 tool itu memang isi Auto (safe). Terpanjang: `add_db_profile` 1,3 KB, `test_db_connection` 1,0 KB, `read_log` 1,0 KB | **Dibahas dulu.** Menggabung `stop_service`/`force_stop_service` akan menghapus beda `destructiveHint` (force stop destruktif, stop biasa tidak), dan itulah yang dipakai aplikasi AI untuk memutuskan apa yang perlu dikonfirmasi. Memangkas deskripsi berisiko mengulang kesalahan yang ditambal di TahapMCP-13 |
+| 2 | Hasil `start_service` berisi data UI (`cpuHistory`, `workers`, `installId`, `webUrl: null`), dan tidak ada info "nginx jalan tapi PHP mati" atau URL project | Benar: tool mengembalikan `ServiceInfo` mentah dari halaman Services | **Dikerjakan.** `status::service_answer` (fungsi baca di `services/mcp/status.rs`, jadi tool tetap satu panggilan aksi): `service` hanya berisi `id`, `name`, `status`, `version`, `ports`, `endpoint` (LocalDB), dan `engine` (database). `notes` berisi arti status Nginx dan PHP untuk project: "Nginx is running but PHP isn't: PHP projects … fail to load until PHP is started (start_service php)…" atau "Nginx isn't running, so no project opens…". Saat Nginx jalan, `projectUrls` berisi maksimal 20 URL ditambah hitungan sisanya. Dipakai `start`/`stop`/`restart`/`force_stop_service`, `recreate_localdb_instance`, dan `switch_localdb_release`. `get_status` (dan `rezure://status`) juga membawa `notes` yang sama |
+| 3 | Id `mariadb`, nama "MySQL", versi 8.4.3: AI mudah salah pilih. Usul: id netral (`database`) atau sebut engine | Benar: id tetap `mariadb` apa pun engine profil aktifnya, sedangkan nama mengikuti engine | **Dikerjakan tanpa rename id.** Baris service database di `get_status` dan di hasil tool membawa `engine` (dari `db_profiles::active`). Deskripsi `get_status` dan argumen `service` menyebut bahwa server MySQL/MariaDB ber-id `mariadb` apa pun engine-nya. **Rename id dibahas dulu**, karena id itu dipakai `hidden_services` di settings, UI, aktivitas, dan riwayat |
+| 4 | "Don't look in C:\laragon" terlalu mutlak, padahal profil database aktif ("Laragon 8.4.3") memang tinggal di folder Laragon | Benar | **Dikerjakan.** Instruksi server (`mcp-instructions.md`) sekarang berbunyi: jangan menebak path, pakai `storage_paths`/`database_info`/`list_db_profiles`. Folder Laragon/XAMPP tidak menjelaskan cara Rezure melayani project, tapi profil database bisa sengaja memakai datadir Laragon/XAMPP, dan itu bukan kesalahan |
+| 5 | `changes` tidak pernah terlihat, jadi AI tidak tahu fitur itu ada | Benar: field hanya dikirim kalau ada isinya | **Dikerjakan.** Setiap hasil sukses membawa `changes` (`{ "items": [] }` kalau tidak ada perubahan). Hasil error tetap hanya membawanya kalau ada isinya, supaya pesan error tidak bertambah panjang tanpa guna. Instruksi diperbarui ("Every tool result carries `changes` … `items` is empty when nothing did") |
+
+**Test baru:** jawaban service tanpa field UI; Nginx jalan + PHP mati → catatan dan URL project,
+PHP ikut jalan → catatan hilang, Nginx berhenti → catatan "isn't running"; service database
+menyebut `engine` di jawaban tool dan di `get_status`. Test yang dulu memastikan `changes` tidak
+ada sekarang memastikan isinya `{ "items": [] }`.
+
 ## Hasil tes skenario
 
 Diisi di TahapMCP-13 dari uji live (runbook di "Hasil TahapMCP-13"). **Belum ada yang

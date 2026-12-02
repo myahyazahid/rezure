@@ -148,7 +148,9 @@ pub static REGISTRY: &[ToolDef] = &[
                       each service (nginx, php, mariadb/mysql, postgres, sqlserver, mailpit...) \
                       with its status, version, port and who is operating it at the moment; the \
                       active PHP, Node, Composer and PostgreSQL versions; the active database \
-                      profile; running dev servers; shared projects; and running MCP jobs. The \
+                      profile; running dev servers; shared projects; running MCP jobs; and notes \
+                      on what the services' states mean for the projects. The MySQL/MariaDB \
+                      server's id is mariadb whichever engine it runs: `engine` says which. The \
                       same as the rezure://status resource.",
         meta: ToolMeta::read().idempotent(),
         job: JobKind::Quick,

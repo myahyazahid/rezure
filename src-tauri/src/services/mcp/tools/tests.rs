@@ -603,6 +603,109 @@ fn the_service_tools_act_as_the_ai_app_and_answer_with_the_state_after() {
     assert!(err.contains("apache") && err.contains("nginx"), "{err}");
 }
 
+/// Nginx, PHP (stopped) and the database, serving two projects.
+fn rig_with_web_and_php() -> Rig {
+    let service = |id: &'static str, category: &'static str, running: bool| -> ServiceHandle {
+        Arc::new(FakeService {
+            id,
+            category,
+            running: AtomicBool::new(running),
+        })
+    };
+    let services = vec![
+        service("nginx", "Web", false),
+        service("php", "Runtime", false),
+        service("mariadb", "Database", true),
+    ];
+    let hosting = Arc::new(FakeHosting::with(vec![
+        project("shop", r"C:\Rezure\www\shop"),
+        project("blog", r"C:\Rezure\www\blog"),
+    ]));
+    let (ctx, _) = Ctx::for_test(ServiceManager::new(services));
+    Rig {
+        ctx: ctx.with_hosting(hosting.clone()),
+        hosting,
+        jobs: Jobs::new(),
+    }
+}
+
+/// A service tool answers with what an AI app can use: where it listens,
+/// not the Services page's CPU history, workers or install ids.
+#[test]
+fn a_service_answer_leaves_out_what_only_the_page_draws() {
+    let r = rig_with_services();
+
+    let answer = r
+        .call("start_service", json!({ "service": "nginx" }))
+        .unwrap();
+
+    let service = answer["service"].as_object().unwrap();
+    let mut keys: Vec<&str> = service.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["id", "name", "ports", "status", "version"]);
+}
+
+/// Nginx up with PHP down says so, instead of leaving a failing `.test`
+/// URL to guess at; and once Nginx is up, where the projects open.
+#[test]
+fn starting_nginx_without_php_says_what_that_means_and_lists_the_urls() {
+    let r = rig_with_web_and_php();
+
+    let answer = r
+        .call("start_service", json!({ "service": "nginx" }))
+        .unwrap();
+
+    let notes = answer["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    let note = notes[0].as_str().unwrap();
+    assert!(note.contains("PHP isn't"), "{note}");
+    assert!(note.contains("start_service php"), "{note}");
+    let urls = &answer["projectUrls"]["urls"];
+    assert_eq!(urls, &json!(["http://shop.test", "http://blog.test"]));
+
+    // PHP up too: nothing to say any more.
+    let php = r
+        .call("start_service", json!({ "service": "php" }))
+        .unwrap();
+    assert!(php.get("notes").is_none(), "{php}");
+    assert!(php.get("projectUrls").is_none(), "only Nginx lists them");
+
+    // Nginx down: no project opens at all.
+    let stopped = r
+        .call("stop_service", json!({ "service": "nginx" }))
+        .unwrap();
+    let note = stopped["notes"][0].as_str().unwrap();
+    assert!(note.starts_with("Nginx isn't running"), "{note}");
+    assert!(stopped.get("projectUrls").is_none());
+}
+
+/// The database server's id is `mariadb` whatever it runs: the answer and
+/// `get_status` name the engine outright.
+#[test]
+fn the_database_service_names_its_engine() {
+    let r = rig_with_web_and_php();
+
+    let restarted = r
+        .call("restart_service", json!({ "service": "mariadb" }))
+        .unwrap();
+    assert!(restarted["service"]["engine"].is_string(), "{restarted}");
+    let nginx = r
+        .call("start_service", json!({ "service": "nginx" }))
+        .unwrap();
+    assert!(nginx["service"].get("engine").is_none());
+
+    let status = r.call("get_status", json!({})).unwrap();
+    let rows = status["services"].as_array().unwrap();
+    let database = rows.iter().find(|row| row["id"] == "mariadb").unwrap();
+    assert!(database["engine"].is_string(), "{database}");
+    assert!(rows
+        .iter()
+        .filter(|row| row["id"] != "mariadb")
+        .all(|row| row.get("engine").is_none()));
+    // PHP is still down with Nginx up: get_status says so too.
+    assert!(status["notes"][0].as_str().unwrap().contains("PHP isn't"));
+}
+
 #[test]
 fn force_stopping_a_database_warns_of_crash_recovery() {
     let r = rig_with_services();

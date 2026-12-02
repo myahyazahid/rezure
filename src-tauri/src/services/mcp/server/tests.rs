@@ -772,7 +772,10 @@ async fn a_job_done_within_the_wait_answers_like_any_tool() {
 
     assert_eq!(result.is_error, Some(false));
     let value = result.structured_content.unwrap();
-    assert_eq!(value, json!({ "installed": "8.4.1" }));
+    assert_eq!(
+        value,
+        json!({ "installed": "8.4.1", "changes": { "items": [] } })
+    );
     assert!(value.get("jobId").is_none());
 }
 
@@ -824,7 +827,7 @@ async fn a_progress_token_brings_progress_notifications() {
     // 500 ms of work fits the longer wait: the result itself comes back.
     assert_eq!(
         result.structured_content.unwrap(),
-        json!({ "installed": "8.4.1" })
+        json!({ "installed": "8.4.1", "changes": { "items": [] } })
     );
     assert!(eventually(|| r.progress_seen.load(Ordering::SeqCst) > 0).await);
 }
@@ -905,7 +908,13 @@ async fn a_result_carries_what_others_changed_once() {
     assert_eq!(value["actor"]["client"], "Claude Code");
 
     let second = r.call("test_read", json!({})).await;
-    assert!(second.structured_content.unwrap().get("changes").is_none());
+    assert!(no_changes(&second.structured_content.unwrap()));
+}
+
+/// `changes` is on every result, empty when nothing changed, so the AI
+/// app can tell it's checked each time.
+fn no_changes(value: &Value) -> bool {
+    value["changes"] == json!({ "items": [] })
 }
 
 /// The session set the access level before it connected (the rig does):
@@ -917,7 +926,7 @@ async fn what_happened_before_the_session_is_not_reported() {
 
     let value = r.call("test_read", json!({})).await.structured_content;
 
-    assert!(value.unwrap().get("changes").is_none());
+    assert!(no_changes(&value.unwrap()));
 }
 
 #[tokio::test]
@@ -927,8 +936,8 @@ async fn an_apps_own_changes_are_not_reported_back_to_it() {
     let first = r.call("test_records", json!({})).await;
     let second = r.call("test_read", json!({})).await;
 
-    assert!(first.structured_content.unwrap().get("changes").is_none());
-    assert!(second.structured_content.unwrap().get("changes").is_none());
+    assert!(no_changes(&first.structured_content.unwrap()));
+    assert!(no_changes(&second.structured_content.unwrap()));
 }
 
 /// Claude Code restarts nginx; Cursor, on the same Rezure, hears of it.

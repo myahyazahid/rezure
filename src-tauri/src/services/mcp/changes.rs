@@ -78,8 +78,9 @@ impl Cursor {
     }
 }
 
-/// The `changes` a result carries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The `changes` a result carries. Empty (the default) when nothing
+/// changed: still sent, so the AI app knows it was checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Changes {
     /// The newest [`MAX_LISTED`] changes, oldest first.

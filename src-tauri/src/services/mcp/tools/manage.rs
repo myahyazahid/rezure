@@ -17,6 +17,7 @@ use crate::services::connections::{self, ConnectionRequest};
 use crate::services::db_engine::Engine;
 use crate::services::db_profiles::{self, AddDatadir};
 use crate::services::mcp::access::ToolMeta;
+use crate::services::mcp::status;
 use crate::services::postgres_roles::{self, NewRole};
 use crate::services::runtime::{self, Runtime};
 use crate::services::{
@@ -35,7 +36,7 @@ pub const SWITCHABLE: &[&str] = &["php", "node", "postgres", "composer"];
 
 fn service_schema() -> Value {
     object(
-        json!({ "service": { "type": "string", "description": "A service's id or name: nginx, php, mariadb, postgres, sqlserver, mailpit... (see get_status)." } }),
+        json!({ "service": { "type": "string", "description": "A service's id or name: nginx, php, mariadb, postgres, sqlserver, mailpit... (see get_status). The MySQL/MariaDB server is mariadb whichever engine it runs." } }),
         &["service"],
     )
 }
@@ -91,38 +92,31 @@ pub const FORCE_STOP_SERVICE: ToolDef = ToolDef {
     summary: None,
 };
 
-fn service_answer(info: crate::services::ServiceInfo) -> Result<Value, AppError> {
-    Ok(json!({ "service": to_value(info)? }))
+/// The service after the action, as an AI app can use it
+/// (`status::service_answer`).
+fn service_answer(call: &Call<'_>, info: crate::services::ServiceInfo) -> Result<Value, AppError> {
+    to_value(status::service_answer(call.ctx, info))
 }
 
 fn start_service(call: &Call<'_>) -> Result<Value, AppError> {
-    service_answer(lifecycle::start(
-        call.ctx,
-        string_arg(call, "service")?,
-        call.actor.clone(),
-    )?)
+    let info = lifecycle::start(call.ctx, string_arg(call, "service")?, call.actor.clone())?;
+    service_answer(call, info)
 }
 
 fn stop_service(call: &Call<'_>) -> Result<Value, AppError> {
-    service_answer(lifecycle::stop(
-        call.ctx,
-        string_arg(call, "service")?,
-        call.actor.clone(),
-    )?)
+    let info = lifecycle::stop(call.ctx, string_arg(call, "service")?, call.actor.clone())?;
+    service_answer(call, info)
 }
 
 fn restart_service(call: &Call<'_>) -> Result<Value, AppError> {
-    service_answer(lifecycle::restart(
-        call.ctx,
-        string_arg(call, "service")?,
-        call.actor.clone(),
-    )?)
+    let info = lifecycle::restart(call.ctx, string_arg(call, "service")?, call.actor.clone())?;
+    service_answer(call, info)
 }
 
 fn force_stop_service(call: &Call<'_>) -> Result<Value, AppError> {
     let info = lifecycle::force_stop(call.ctx, string_arg(call, "service")?, call.actor.clone())?;
     let database = info.category.eq_ignore_ascii_case("database");
-    let mut answer = service_answer(info)?;
+    let mut answer = service_answer(call, info)?;
     if database {
         answer["note"] = json!(
             "This database was killed without shutting down: its data folder will go through \

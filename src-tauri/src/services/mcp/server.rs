@@ -703,10 +703,12 @@ fn listed(tool: &ToolDef) -> Tool {
         )
 }
 
-/// A tool's answer, redacted, as MCP carries it, with `changes` when there
-/// are any: a field of the structured result, or a second block of text
-/// after an error. A value that isn't an object is wrapped in one: older
-/// clients only take an object as structured content.
+/// A tool's answer, redacted, as MCP carries it, with `changes`: a field
+/// of every structured result (`{ "items": [] }` when nothing changed, so
+/// the AI app sees it's checked each time, not only once something
+/// happens), or, after an error, a second block of text when there are any.
+/// A value that isn't an object is wrapped in one: older clients only take
+/// an object as structured content.
 fn answer(result: &Result<Value, String>, changes: Option<&Changes>) -> CallToolResult {
     match result {
         Ok(value) => {
@@ -714,12 +716,11 @@ fn answer(result: &Result<Value, String>, changes: Option<&Changes>) -> CallTool
                 Value::Object(fields) => fields,
                 other => Map::from_iter([("result".to_string(), other)]),
             };
-            if let Some(changes) = changes {
-                fields.insert(
-                    "changes".to_string(),
-                    serde_json::to_value(changes).unwrap_or(Value::Null),
-                );
-            }
+            let changes = changes.cloned().unwrap_or_default();
+            fields.insert(
+                "changes".to_string(),
+                serde_json::to_value(&changes).unwrap_or(Value::Null),
+            );
             CallToolResult::structured(redact::value(Value::Object(fields)))
         }
         Err(message) => {
