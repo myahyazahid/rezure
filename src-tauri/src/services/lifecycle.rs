@@ -323,6 +323,30 @@ mod tests {
         running: AtomicBool,
         /// How many times a server was brought up.
         spawned: AtomicUsize,
+        /// When set, a start that brings a server up waits here until the
+        /// test opens it ([`gated`]), however slow the machine is.
+        gate: Option<Arc<Gate>>,
+    }
+
+    /// Holds a start inside its lock until the test says so.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
     }
 
     impl Service for Fake {
@@ -360,6 +384,9 @@ mod tests {
             }
             if !self.running.load(Ordering::SeqCst) {
                 self.spawned.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.gate {
+                    gate.wait();
+                }
                 thread::sleep(self.delay);
                 self.running.store(true, Ordering::SeqCst);
             }
@@ -379,6 +406,15 @@ mod tests {
             delay: Duration::ZERO,
             running: AtomicBool::new(false),
             spawned: AtomicUsize::new(0),
+            gate: None,
+        })
+    }
+
+    /// A service whose start stays inside its lock until `gate` opens.
+    fn gated(id: &'static str, gate: &Arc<Gate>) -> Arc<Fake> {
+        Arc::new(Fake {
+            gate: Some(Arc::clone(gate)),
+            ..Arc::try_unwrap(fake(id, "Gated")).ok().unwrap()
         })
     }
 
@@ -401,9 +437,20 @@ mod tests {
         Ctx::for_test(ServiceManager::new(handles))
     }
 
-    /// Long enough for a thread started just before to be inside its start.
-    fn let_it_begin() {
-        thread::sleep(Duration::from_millis(80));
+    /// Waits until a thread started just before holds service `id`'s key —
+    /// is inside its action — however long the machine takes to get it
+    /// there. (A fixed sleep was flaky on a busy machine: the second action
+    /// could still get the key first.)
+    fn until_held(ctx: &Ctx, id: &str) {
+        let key = ops_lock::service_key(id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while ctx.ops.holder(&key).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nothing took {key} within 30s"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn status(ctx: &Ctx, id: &str) -> ServiceStatus {
@@ -569,7 +616,7 @@ mod tests {
             let ctx = ctx.clone();
             thread::spawn(move || start(&ctx, "mariadb", Actor::Ui))
         };
-        let_it_begin();
+        until_held(&ctx, "mariadb");
         let second = start(&ctx, "mariadb", Actor::Ui).unwrap();
 
         assert_eq!(
@@ -590,7 +637,7 @@ mod tests {
             let ctx = ctx.clone();
             thread::spawn(move || start(&ctx, "mariadb", Actor::Ui))
         };
-        let_it_begin();
+        until_held(&ctx, "mariadb");
         let stopped = stop(&ctx, "mariadb", Actor::Ui).unwrap();
 
         assert!(starter.join().unwrap().is_ok());
@@ -610,7 +657,7 @@ mod tests {
             let ctx = ctx.clone();
             thread::spawn(move || restart(&ctx, "mariadb", Actor::Ui))
         };
-        let_it_begin();
+        until_held(&ctx, "mariadb");
         stop(&ctx, "mariadb", Actor::Ui).unwrap();
 
         assert_eq!(
@@ -624,14 +671,18 @@ mod tests {
     /// and is told who has the service.
     #[test]
     fn the_supervisor_is_turned_away_while_the_user_is_busy() {
-        let (ctx, _) = ctx_with(vec![slow("php")]);
+        // The user's start stays in its lock until the supervisor has
+        // tried: a slow start alone could finish first on a busy machine.
+        let gate = Arc::new(Gate::default());
+        let (ctx, _) = ctx_with(vec![gated("php", &gate)]);
 
         let user = {
             let ctx = ctx.clone();
             thread::spawn(move || start(&ctx, "php", Actor::Ui))
         };
-        let_it_begin();
+        until_held(&ctx, "php");
         let err = start(&ctx, "php", Actor::Supervisor).unwrap_err();
+        gate.open();
         user.join().unwrap().unwrap();
 
         match err {
@@ -641,7 +692,7 @@ mod tests {
                 by,
                 ..
             } => {
-                assert_eq!(resource, "Slow");
+                assert_eq!(resource, "Gated");
                 assert_eq!(operation, "start");
                 assert!(by.contains("you"), "{by}");
             }

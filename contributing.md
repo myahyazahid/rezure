@@ -95,8 +95,9 @@ the rest. For a PR that adds or changes a command or an action:
       has, that thing belongs in `services/`.
 - [ ] **The action takes `ctx` and `actor`** and records what it changed:
       `ctx.record_activity(…)` or `lifecycle::record(…)`, in the `Domain` of the page that shows it.
-      No passwords, setting values or file contents in an entry. Telemetry, if any, only for
-      `Actor::Ui` and only as `docs/telemetry-contract.md` lists it. A new event or error kind
+      No passwords, setting values or file contents in an entry. Telemetry, if any, through
+      `ctx.record_telemetry(&actor, …)` (it decides who counts: the user, and an AI app marked
+      as such), and only as `docs/telemetry-contract.md` lists it. A new event or error kind
       means updating that document in the same PR.
 - [ ] **Reads don't write.** A function that lists or reports changes nothing. A UI flow that
       needs a sync first calls a function named for it (`refresh_and_list`).
@@ -122,6 +123,36 @@ the rest. For a PR that adds or changes a command or an action:
 - [ ] **The command list snapshot** (`src-tauri/snapshots/commands.txt`) changed only where the
       frontend changed with it: regenerate with `REZURE_UPDATE_SNAPSHOTS=1 cargo test --lib`
       and review the diff.
+
+### MCP tools and prompts
+
+AI apps reach the same action functions through MCP tools (`src-tauri/src/services/mcp/tools/`,
+[Architecture §3c](docs/v1/architecture.md#3c-mcp-server)). `cargo test --lib` checks rules 1, 3
+and 4 below. For a PR that adds or changes a tool or prompt:
+
+- [ ] **The tool is one call.** It reads its arguments, resolves them, calls one action or read
+      function in `services/` with `call.actor`, and shapes the result. No `ops_lock`, no
+      `record_activity`, no files or processes of its own. Missing logic goes into `services/`
+      first, under the rules above.
+- [ ] **A read tool calls only read functions** (`projects::list`, not `refresh_and_list`), so
+      Read-only changes nothing at all.
+- [ ] **Its `ToolMeta` is right**: `ToolMeta::read()` (Read-only), `manage()` (Auto (safe)),
+      `destructive()` (Auto (safe) with the user's approval, with a `summary` that reads what's at
+      stake from the machine), or `data_out()` (Full access only). Annotations agree:
+      `idempotent()`, `open_world()` (downloads, public URLs, tickets), `marked_destructive()`.
+- [ ] **No argument grants approval**: nothing named or meaning `confirm`, `force`, `approve`,
+      `skip`… Approval only ever comes from the user.
+- [ ] **No argument becomes a path, a command line or config text** without being matched
+      against something Rezure knows. A tool that must take a path validates it in its action
+      function, and the reason is written down.
+- [ ] **No secret comes back.** Results pass through `redact`, but don't rely on it: a read tool
+      never returns a password, and a tool that sets one never echoes it.
+- [ ] **A long tool has a `JobKind`** (`Long`, or `Cancellable` when its action checks a
+      `CancelToken`).
+- [ ] **The description says what it returns and when it helps**: it's what the AI reads to
+      decide. A prompt names only tools at or below its level (the prompt tests read the
+      Markdown), and ends with a `## Report` section.
+- [ ] **`docs/v1/mcp.md`** lists the new tool or prompt.
 
 ---
 

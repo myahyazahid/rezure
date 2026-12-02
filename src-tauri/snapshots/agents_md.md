@@ -14,6 +14,7 @@ How it all works, and what not to touch: `C:\rezure\docs\how-rezure-works.md`. R
 - **Web:** Nginx on port 80, plain HTTP. Each project is `http://<name>.test`.
 - **Mail:** Mailpit, SMTP `127.0.0.1:1025`, inbox `http://127.0.0.1:8025`.
 - Services may be stopped. Rezure starts them only when the user asks. Check with `Get-Process nginx, php-cgi, mysqld, mailpit -ErrorAction SilentlyContinue`.
+- **MCP:** on, Auto (safe). If your AI app has Rezure's MCP server (`rezure`) connected, use its tools (`get_status`, `read_log`, `list_projects`, ...) instead of guessing from the filesystem: they can also start and stop services, switch and install versions and create projects; anything that can't be undone asks the user first.
 
 ## Projects
 
@@ -27,7 +28,7 @@ How it all works, and what not to touch: `C:\rezure\docs\how-rezure-works.md`. R
 
 ## Rules
 
-- Start, stop and restart services, switch PHP versions and sync the hosts file **from the Rezure app**. Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe` or `mailpit.exe` yourself.
+- Start, stop and restart services, switch PHP versions and sync the hosts file **from the Rezure app**, or with Rezure's MCP tools when your AI app has them. Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe` or `mailpit.exe` yourself.
 - PHP settings go in `C:\rezure\etc\php\conf.d\*.ini`. Everything under `C:\rezure\data\` is regenerated, so edits there don't last.
 - Run `php artisan`, `composer` and `npm` from the terminal a project card opens, which has that project's PHP and Node first on `PATH`. Elsewhere, check `where php` first.
 - A project's framework decides the folder Nginx serves (the table above). If it's wrong, the user changes it from the framework badge on the Projects page. A framework Rezure doesn't recognise can be added to `C:\rezure\etc\frameworks.json` (format in the guide), then **Reload** on the Projects page.

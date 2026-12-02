@@ -369,6 +369,34 @@ person you shared it with.
 - Laragon's projects (`C:\laragon\www`) aren't Rezure's projects. Rezure only
   serves `{{home}}\www\` and the folders linked into it.
 
+## Rezure's MCP server
+
+Rezure can give AI apps (Claude Desktop, Claude Code, Cursor, VS Code) its own
+tools over MCP. It's off by default: the user turns it on in Rezure, under
+**Settings → MCP**, and picks a level. `{{home}}\AGENTS.md` says which level is set.
+
+- **If your AI app has Rezure's MCP server (`rezure`) connected, use its tools
+  instead of guessing from the filesystem.** Start with `get_status`. Read logs
+  with `read_log`, not from disk. `list_projects`, `diagnose_project`, `run_doctor`
+  and `port_holder` answer most "why doesn't it work" questions.
+- What the tools may do depends on the level: **Read-only** (read only), **Auto
+  (safe)** (also start and stop services, switch and install versions, create
+  projects; anything that can't be undone asks the user first, every time) or
+  **Full access**. A tool above the level says which level it needs. Only the
+  user can change the level.
+- If the user declines an approval, or doesn't answer it, nothing changed. Don't
+  try the same thing another way.
+- Every tool result may carry `changes`: what the user (or Rezure, or another AI
+  app) changed since your last call. Don't redo something the user just undid
+  without asking.
+- "Rezure is not running": call `open_rezure`, which opens it. "MCP is turned
+  off": ask the user to turn it on in Settings → MCP.
+- Ready-made workflows show up as slash commands in the AI app: `troubleshoot`,
+  `diagnose-project`, `health-check`, `new-project`, `fix-port-conflict`,
+  `adopt-database` and more.
+
+Without MCP, everything below still applies: the user does it in the Rezure app.
+
 ## Rules for AI agents
 
 **Do**
@@ -380,7 +408,8 @@ person you shared it with.
   adopted data folder).
 - Check `where php` and `php -v` before assuming which PHP runs a command.
 - Ask the user to start, stop or restart services, switch versions, sync hosts,
-  or toggle extensions **in the Rezure app**.
+  or toggle extensions **in the Rezure app**, or do it with Rezure's MCP tools
+  when your AI app has them (see [Rezure's MCP server](#rezures-mcp-server)).
 
 **Don't**
 - Don't look for Laragon's or XAMPP's config to explain how a Rezure project is

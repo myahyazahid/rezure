@@ -92,7 +92,7 @@ v3.8 (`docs/v3/rezure-app-v3.8-phases-tasks.md`) moved every action there. Befor
 7. **Shared resources change only under `ops_lock`.** Don't rely on the main thread as a queue: a command may go from sync to `async` only once everything it touches is behind a key.
 8. **Keys are taken once, at the action function's edge, for everything it needs.** Helpers inside assume they're held and never take them again: the lock isn't reentrant.
 
-`src-tauri/src/architecture.rs` checks what a test can on every `cargo test --lib`. It reads the crate's shipping source and fails with each offending `file:line` if anything outside `commands/` names `commands` (rule 2), if a command names `ServiceManager`/`SettingsState`/`DbState` or records telemetry (rule 1), or if a lock is unwrapped outside tests (§2). The rest is the PR checklist in [`CONTRIBUTING.md`](../../contributing.md#-commands-and-action-functions).
+`src-tauri/src/architecture.rs` checks what a test can on every `cargo test --lib`. It reads the crate's shipping source and fails with each offending `file:line` if anything outside `commands/` names `commands` (rule 2), if a command names `ServiceManager`/`SettingsState`/`DbState` or records telemetry (rule 1), if an MCP tool takes a lock, records activity or touches files or processes itself (§3c), or if a lock is unwrapped outside tests (§2). It also checks the MCP tool and prompt registries themselves (§3c). The rest is the PR checklist in [`CONTRIBUTING.md`](../../contributing.md#-commands-and-action-functions).
 
 ### The action context (`Ctx`)
 
@@ -106,7 +106,7 @@ An action function takes a `services::ctx::Ctx` instead of Tauri's `State`/`AppH
 
 ### Who asked: `Actor` and the activity stream
 
-- `services::activity::Actor` is `Ui`, `Supervisor`, `Startup` or `Mcp { client }`. It decides how a busy resource is waited for (below), whether telemetry is recorded (only for `Ui`, as `docs/telemetry-contract.md` promises), and which fields a settings patch may touch (`settings::protected_from`).
+- `services::activity::Actor` is `Ui`, `Supervisor`, `Startup` or `Mcp { client }`. It decides how a busy resource is waited for (below), whether telemetry is recorded (`Ctx::record_telemetry`: `Ui` as is, `Mcp` marked `"source": "mcp"`, `Supervisor` and `Startup` not at all, as `docs/telemetry-contract.md` promises), and which fields a settings patch may touch (`settings::protected_from`).
 - `ctx.record_activity(Change::new(actor, domain, action, target))` adds an entry to `ctx.activity`, an in-memory stream of the last 500 changes, and emits it to the frontend as `activity://new`. `lifecycle::record(ctx, actor, domain, action, target, &result)` does the same from a `Result`, as `Done` or `Failed { message }`. A refusal with `ServiceBusy` isn't recorded, because nothing changed.
 - The `Domain` (`Services`, `Php`, `Projects`, `Databases`, …) says which part of the UI shows the change. Read the stream back with `after(seq)` (an exact cursor, what v3.9's MCP `changes` uses) or `since(ms)`.
 - Don't put secrets or file contents in an entry: a password change is recorded without the password, a settings change with field names but not values, and an import without its file.
@@ -122,10 +122,10 @@ Sync Tauri commands run on the main thread, one at a time, and until v3.8 that a
 | `hosts` | The `hosts` file |
 | `php_path` | The `current\php`, `current\node` and `current\composer` junctions, and the user PATH |
 | `runtime:<php\|node\|postgres\|composer>` | Switching the active version |
-| `install:<package>@<version>` | Installing or removing one version (also `install:php-ext-<id>@<php>` and `install:dependencies@<project>`) |
+| `install:<package>@<version>` | Installing or removing one version (also `install:composer@<version>`, `install:php-ext-<id>@<php>` and `install:dependencies@<project>`) |
 | `project:<id>` | One project: create, link, delete, pins, framework, dev server settings |
 | `db_profile` | The database profiles, and which one is active |
-| `config:<name>` | A JSON config file: `config:connections`, `config:links`, `config:dev_servers` |
+| `config:<name>` | A config file: `config:connections`, `config:links`, `config:dev_servers`, and `config:php-ext@<version>` for one PHP version's bundled-extension overrides (v3.9) |
 | `localdb` | The LocalDB instance |
 
 What happens when a key is busy depends on who asks:
@@ -164,12 +164,70 @@ So an action that changes something a page shows must record an activity entry i
 
 ---
 
+## 3c. MCP server
+
+From v3.9 an AI app (Claude Desktop, Claude Code, Cursor, VS Code) can use Rezure over the Model Context Protocol: read its state, troubleshoot, and act within the access level the user picked. The user-facing side is [`docs/v1/mcp.md`](mcp.md); the plan and every decision with its reasons are in `docs/v3/rezure-app-v3.9-phases-tasks.md`.
+
+```
+Claude Desktop / Claude Code / Cursor / VS Code
+        │ stdio (JSON-RPC MCP)
+        ▼
+rezure-mcp.exe          ← the bridge (src-tauri/mcp-bridge): passes bytes, speaks no MCP
+        │ named pipe \\.\pipe\rezure-mcp-<user>  (DACL: this user only)
+        ▼
+Rezure (the running app)
+  ├─ services/<action>(ctx, …, Actor::Mcp { client })   ← the same action functions as the UI
+  └─ services/mcp/
+       ├─ pipe.rs       the listener, one MCP session per connection, PipeHealth for Settings
+       ├─ server.rs     the protocol (rmcp): tools, resources, prompts, completion, instructions
+       ├─ access.rs     Off / Read-only / Auto (safe) / Full: listing and checking, one table
+       ├─ approval.rs   the user's approval for destructive calls at Auto (safe)
+       ├─ jobs.rs       long tools as jobs, on top of Progress and CancelToken
+       ├─ changes.rs    what others changed since the session's last call
+       ├─ roots.rs      the AI app's workspace folder → a Rezure project
+       ├─ redact.rs     secrets out of everything that leaves
+       ├─ audit.rs      the call history in SQLite (db::mcp_calls)
+       ├─ tools/        read.rs, manage.rs, destructive.rs, data_out.rs
+       └─ prompts/      the slash-command workflows (Markdown in agent-docs/prompts/)
+```
+
+**Why stdio and a named pipe, not HTTP on localhost.** Every AI app supports stdio, Claude Desktop included, and Claude Desktop's "remote" connectors are reached from Anthropic's servers, so they can't get to `127.0.0.1` at all. A TCP port on localhost is open to every process and, through DNS rebinding, to web pages in the browser, which would need a token and `Origin` checks. A named pipe carries Windows' own permissions: its DACL lets only the current user's SID open it, remote clients are refused, and the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so Rezure refuses to serve under a name another process took first. An HTTP entry point could be added later as a second door to the same server.
+
+**Library: `rmcp` 3.12** (the official Rust SDK, Apache-2.0), with `default-features = false, features = ["server", "elicitation"]` and no `macros`: tools come from Rezure's own registry, not `#[tool]` attributes. MCP's 2026-07-28 revision dropped the `initialize` handshake (capabilities travel in each request's `_meta`), forbade server-to-client requests (approval goes through a multi-round-trip `InputRequiredResult` instead), and moved notifications to `subscriptions/listen`. Clients from 2024-11-05 to 2025-11-25 still use the old way, so the server serves **both**. Writing that by hand would have been 2,000+ lines and a test matrix per protocol version. `rmcp` logs through `tracing`, forwarded to `log` (`tracing`'s `log` feature) rather than installing a `tracing` subscriber. The version is pinned on purpose, and `rust-version` is 1.88 for it.
+
+**One call, step by step** (`server::call_tool`):
+
+1. **Level.** `access::check(&tool.meta, level)` says `Allow`, `NeedsApproval` or `Deny { needs }`, with the level read from `ctx.mcp` on every request (the user can change it mid-session; sessions get `tools/list_changed`, and close at Off). `tools/list` filters with the same function, so a tool can't be listed at one level and callable at another.
+2. **Approval**, for a destructive tool at Auto (safe) (`McpAccess::Manage`). The tool's `summary` reads what's at stake ("124 MB in 38 tables"), then the user is asked: a 2026-07-28 client through `InputRequiredResult`, an older one with elicitation through `elicitation/create`, anything else through Rezure's own dialog (`McpApprovalDialog.vue`, the window brought forward). Only a ticked **Allow** counts. Two minutes without an answer is Deny. Approval never comes from the AI app: no tool takes an argument that could grant it.
+3. **The tool**, off the async runtime (actions block), as `Actor::Mcp { client }`. A tool marked `JobKind::Long`/`Cancellable` runs as a job (`jobs`) whose id is the operation's `operationId`. The call waits up to 5 s (25 s with a `progressToken`, sending `notifications/progress`), then answers with a `jobId` the app polls with `get_job`.
+4. **`changes`**: the activity entries by anyone else since this session's last call (`activity.after(seq)`), so the AI doesn't act on stale state or undo the user. `ServiceBusy` is reworded for the AI ("MySQL is being stopped by the user, in Rezure (for 3s)…").
+5. **`redact`** on the result, errors, resources and prompts: secret-named keys, `.env` lines, connection-string passwords, DSN passwords.
+6. **History**: one row in `mcp_calls` (client, tool, redacted arguments, approval, outcome, duration), kept to the last 1,000. A release build has no logger (§4), so this is the record of what an AI app did. Pipe failures go to `PipeHealth`, which Settings → MCP shows.
+
+**The bridge** (`src-tauri/mcp-bridge`, crate `rezure-mcp`, about 400 KB) depends on neither Tauri nor the app crate. It checks that the pipe's server process (`GetNamedPipeServerProcessId`) is the `rezureapp.exe` installed beside it, then passes bytes, so it never needs an update when tools change. Without a pipe it serves a tiny fallback: Rezure isn't running (the tool `open_rezure`), or its MCP is off. On the first request that needs Rezure it opens Rezure (never at the bridge's own start, which AI apps do the moment they open), replays the client's `initialize` to the real server and hands the session over without the app reconnecting. It's a Tauri sidecar declared only in `tauri.bundle.conf.json`, so a plain `cargo build`/`cargo test` doesn't need it built: `npm run tauri:release` builds the bridge first.
+
+### The rules for MCP tools
+
+The rules in §3b hold, plus:
+
+1. **A tool is a door, not a brain.** It takes the arguments, resolves them, calls **one** action or read function and shapes the result. No `ops_lock`, no activity, no files or processes of its own. *(`architecture.rs`: `mcp_tools_are_doors`.)*
+2. **A read tool calls only read functions.** `list_projects` calls `projects::list`, not `refresh_and_list`, so Read-only never reloads nginx. A read tool may combine several read functions, each part that fails becoming `{ error }`.
+3. **One table says where a tool sits.** Every tool has a `ToolMeta { min_level, needs_approval_below, annotations }`, every prompt a `PromptMeta`; listing and checking read the same one. Read-only tools are exactly the `readOnlyHint` ones; a tool that asks for approval is `destructiveHint` and has a `summary`. *(`architecture.rs`: `mcp_registry`.)*
+4. **Approval never comes from the AI app.** No argument named or meaning `confirm`, `force`, `approve`, `skip`… *(`architecture.rs`: `mcp_registry`.)*
+5. **Everything that leaves goes through `redact`**, done once in `server`.
+6. **No input from the AI becomes a path, a command line or config text** without being matched against something Rezure knows. The deliberate exceptions take a path and check it in their action function: `import_sql` (an existing `.sql`/`.bak`), `inspect_db_dir` (reads only `my.ini`/`my.cnf`), `link_project`, and `add_db_profile` (a datadir; the server binary only ever comes from a folder Rezure detected itself).
+
+The AI can't change the access level or usage sharing (`settings::protected_from`, and `mcp::set_access` takes `Actor::Ui` only), and can't clear the call history.
+
+---
+
 ## 4. Logging
 
 - Backend code logs through the `log` crate's macros (`log::info!`, `log::warn!`, `log::error!`), never `println!`, so every line has a level and a target and the output can be filtered or redirected without touching the call sites.
 - The logger behind it is `tauri-plugin-log`, set up in `lib.rs`'s `setup()` at `Info` level, and **only in debug builds** (`npm run tauri dev`). A release build installs no logger, so these lines go nowhere there. Writing them to a file in release would be a change to that `setup()` block, not to the call sites.
 - Earlier versions of this document named the `tracing` crate, but it was never adopted: the code has used `log` throughout. Moving to `tracing` would mean swapping the macros and the logger, nothing else.
 - What a *service* writes (nginx, PHP, MariaDB output) is a different thing: it's kept in `services::logs` and shown on the Logs page (§3b).
+- `rmcp` (§3c) logs through `tracing`; its events reach `log` through `tracing`'s `log` feature. What an AI app did is recorded in the MCP call history (SQLite), and a pipe that can't open shows in Settings → MCP, so neither depends on a release logger.
 - This foundation also supports future error-reporting features (e.g. sending crash/error data to a remote dashboard).
 
 ---

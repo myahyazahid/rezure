@@ -67,15 +67,15 @@ Status per 2026-12-01.
 Sudah dijadwalkan di `docs/v3/rezure-app-v3.9-phases-tasks.md`: nomor 8, 9, dan 12 di
 TahapMCP-02, nomor 10 di TahapMCP-06, dan nomor 11 di TahapMCP-14.
 
-- [ ] **8.** `set_bundled_php_extension` dijadikan fungsi aksi (`Ctx`, `Actor`, resolver,
+- [x] **8.** (selesai di TahapMCP-02 v3.9) `set_bundled_php_extension` dijadikan fungsi aksi (`Ctx`, `Actor`, resolver,
       aktivitas `Php`, kunci untuk `conf.d`). Dibutuhkan tool MCP `set_php_extension`.
-- [ ] **9.** `install_composer` dijadikan aksi (kunci `install:composer@<versi>`, `Progress`,
+- [x] **9.** (selesai di TahapMCP-02 v3.9) `install_composer` dijadikan aksi (kunci `install:composer@<versi>`, `Progress`,
       aktivitas, relink lewat `php_path::relink_tool`). Pisahkan "pastikan Composer ada" dari
       `projects::create`, supaya tidak mengambil `php_path` sambil memegang `project:<nama>`.
-- [ ] **10.** Tombol batal install di UI (backend `CancelToken` sudah siap).
-- [ ] **11.** Hapus event `service://changed` setelah ada pengganti untuk sinyal "being … by …"
+- [x] **10.** (selesai di TahapMCP-06 v3.9) Tombol batal install di UI (backend `CancelToken` sudah siap).
+- [x] **11.** (selesai di TahapMCP-14 v3.9) Hapus event `service://changed` setelah ada pengganti untuk sinyal "being … by …"
       (misalnya `ops://held`).
-- [ ] **12.** Export PostgreSQL/SQL Server bisa dibatalkan (proses yang bisa dibunuh, bukan satu
+- [x] **12.** (selesai di TahapMCP-02 v3.9) Export PostgreSQL/SQL Server bisa dibatalkan (proses yang bisa dibunuh, bukan satu
       panggilan blocking).
 
 ---

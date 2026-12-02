@@ -1204,8 +1204,8 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 
 ## Ditunda
 
-- [ ] Tombol batal di UI untuk install versi (backend-nya sudah siap di TahapFND-05).
-- [ ] Menghapus event `service://changed` setelah v3.9. Kiriman dari supervisor sudah tergantikan
+- [x] Tombol batal di UI untuk install versi (backend-nya sudah siap di TahapFND-05). Selesai di TahapMCP-06 v3.9.
+- [x] Menghapus event `service://changed` setelah v3.9 (selesai di TahapMCP-14 v3.9, diganti `ops://held`). Kiriman dari supervisor sudah tergantikan
       `activity://new`, tapi kiriman dari `lifecycle::with_service` saat kunci diambil perlu
       pengganti dulu (misalnya event `ops://held`), karena itu sinyal "sedang di-… oleh …" selama
       operasinya berjalan (lihat TahapFND-13).

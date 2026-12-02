@@ -1606,26 +1606,44 @@ Pengecualian yang disengaja, tidak diubah:
 
 ## TahapMCP-15 — Dokumentasi
 
-- [ ] `docs/v1/mcp.md` (bahasa Inggris, untuk user): apa itu MCP di Rezure, cara menyalakan, cara
+- [x] `docs/v1/mcp.md` (bahasa Inggris, untuk user): apa itu MCP di Rezure, cara menyalakan, cara
       memasang di tiap aplikasi AI, tabel empat tingkat akses, persetujuan di Auto (safe),
       Rezure yang dibuka jembatan saat dibutuhkan (`open_rezure`), daftar tool
       dan prompts, dan troubleshooting ("Rezure is not running", "MCP is turned off", "service
       busy").
-- [ ] `src-tauri/agent-docs/how-rezure-works.md`: bagian MCP singkat. Kalau tool Rezure tersedia,
+- [x] `src-tauri/agent-docs/how-rezure-works.md`: bagian MCP singkat. Kalau tool Rezure tersedia,
       gunakan tool itu, jangan menebak dari filesystem.
-- [ ] `AGENTS.md` (`services::agent_docs`): satu baris status MCP (off / read-only / manage / full),
+- [x] `AGENTS.md` (`services::agent_docs`): satu baris status MCP (off / read-only / manage / full),
       supaya agent yang hanya membaca file tahu bahwa tool juga tersedia. Snapshot `agents_md.md`
       dibuat ulang dan diff-nya di-review.
-- [ ] `docs/v1/architecture.md`: bagian MCP, berisi diagram di atas, alasan memilih stdio + named
+- [x] `docs/v1/architecture.md`: bagian MCP, berisi diagram di atas, alasan memilih stdio + named
       pipe, keputusan library dari TahapMCP-01, aturan target v3.9, dan kunci resource tambahan dari
       TahapMCP-02. Bagian fungsi aksi, `ops_lock`, dan `activity` sudah ditulis di v3.8.
-- [ ] `CONTRIBUTING.md` (file-nya `contributing.md`): butir checklist review untuk tool MCP (satu
+- [x] `CONTRIBUTING.md` (file-nya `contributing.md`): butir checklist review untuk tool MCP (satu
       panggilan, metadata level, annotations, tanpa parameter persetujuan, lewat `redact`).
 - [x] `docs/telemetry-contract.md`: action baru `mcp.access_changed` (nilai: off / read_only /
       manage / full), dan aksi dengan `Actor::Mcp` ikut tercatat dengan `"source": "mcp"`.
       Sudah dikerjakan bersama keputusan terbuka (lihat "Hasil keputusan terbuka"). **Nama tool,
       argumen, dan isi panggilan tidak dikirim lewat telemetry.**
-- [ ] `README.md` (file-nya `readme.md`): satu baris fitur MCP.
+- [x] `README.md` (file-nya `readme.md`): satu baris fitur MCP.
+
+### Hasil TahapMCP-15 (2026-12-03)
+
+Semua butir selesai. `cargo test --lib` lolos (termasuk snapshot `agents_md.md` yang dibuat ulang
+dan test prompt), clippy dan fmt bersih.
+
+| Dokumen | Isi |
+|---|---|
+| `docs/v1/mcp.md` (baru, bahasa Inggris, untuk user) | Cara menyalakan, tabel tempat menempel config per aplikasi AI, tabel empat level (dengan apa yang ditanyakan di Auto (safe)), hal yang tidak diizinkan di level mana pun, cara kerja persetujuan, yang terlihat di Rezure (toast, halaman Services, progres install, riwayat), Rezure yang dibuka saat dibutuhkan (`open_rezure`), daftar tool per level, 13 prompt, privasi (redact, pipe per user, telemetry), dan troubleshooting (pesan dari AI, baris "Pipe" merah, jembatan tidak ditemukan, daftar tool tidak ter-refresh) |
+| `agent-docs/how-rezure-works.md` | Bagian baru "Rezure's MCP server" sebelum aturan untuk AI agent: pakai tool Rezure kalau tersambung (mulai dari `get_status`, log lewat `read_log`), arti ketiga level, persetujuan yang ditolak jangan dicoba lewat jalan lain, `changes`, arti pesan "not running" dan "turned off", dan prompt yang tersedia. Aturan "minta user melakukannya di app" sekarang juga menyebut tool MCP. Isinya sampai ke AI lewat `{{home}}\docs\how-rezure-works.md` dan resource `rezure://guide` |
+| `AGENTS.md` (`services::agent_docs`) | `MachineState::mcp` (dari `mcp::level`), dan di "Current state" satu baris `- **MCP:** …` per level (off: cara menyalakan; selain itu: nama level, pakai tool `rezure` daripada menebak dari filesystem, dan apa yang boleh dilakukan di level itu). Aturan pertama juga menyebut tool MCP. Snapshot dibuat ulang dengan level Auto (safe). Diff-nya hanya dua baris itu, dan sudah di-review. Test baru: barisnya mengikuti level. `AGENTS.md` di mesin user ikut berubah paling lambat 60 detik setelah level diganti (siklus refresh yang sudah ada) |
+| `docs/v1/architecture.md` | §3c baru "MCP server": diagram dan peta modul, alasan stdio + named pipe, keputusan `rmcp` 3.12 (termasuk dua jalur protokol 2026-07-28 dan versi lama), jalur satu panggilan (level → persetujuan → tool/job → `changes` → `redact` → riwayat), jembatan (cek pemilik pipe, fallback, `open_rezure`, sidecar lewat `tauri.bundle.conf.json`), dan enam aturan target v3.9 beserta cek `architecture.rs`-nya. Tabel kunci di §3b ditambah `config:php-ext@<versi>` dan `install:composer@<versi>`. Kalimat yang sudah usang ikut diperbarui: cek `architecture.rs`, telemetry per aktor, dan §4 Logging (`tracing` dari `rmcp` → `log`, riwayat MCP, dan error pipe di Settings) |
+| `contributing.md` | Subbagian "MCP tools and prompts" di checklist review: satu panggilan, tool baca hanya fungsi baca, `ToolMeta`/annotations, tanpa argumen persetujuan, tanpa path/perintah/config bebas, tanpa rahasia, `JobKind`, deskripsi, aturan prompt, dan memperbarui `docs/v1/mcp.md`. Butir telemetry yang lama ("only for `Actor::Ui`") dibetulkan ke `ctx.record_telemetry(&actor, …)` |
+| `docs/telemetry-contract.md` | Sudah dikerjakan bersama keputusan terbuka (lihat di sana) |
+| `readme.md` | Satu baris fitur MCP dengan tautan ke `docs/v1/mcp.md` |
+
+Sisa v3.8 yang sudah dikerjakan di v3.9 juga dicentang: item 8–12 di `docs/listtaskv3.8.md`, dan dua
+butir "Ditunda" di dokumen v3.8 (tombol batal install, penghapusan `service://changed`).
 
 ## TahapMCP-16 — Regresi dan rilis
 
@@ -1735,9 +1753,8 @@ Also
 - [x] Telemetry untuk aksi dari MCP: **`mcp.access_changed`, dan aksi AI ikut dihitung dengan
       `"source": "mcp"`**.
 - [x] Logger file di build rilis: **tidak**. Gantinya, error pipe ditampilkan di Settings → MCP.
-- [ ] Flaky test `services::lifecycle` dari v3.8 (`let_it_begin` memakai jeda 80 ms, bukan
-      menunggu kunci benar-benar diambil). Bukan keputusan, tinggal dikerjakan (lihat Hasil
-      TahapMCP-06).
+- [x] Flaky test `services::lifecycle` dari v3.8 (`let_it_begin` memakai jeda 80 ms, bukan
+      menunggu kunci benar-benar diambil). Dibetulkan 2026-12-03, lihat di bawah.
 
 ### Hasil keputusan terbuka (2026-12-03)
 
@@ -1814,6 +1831,22 @@ pipe terbuka atau level diganti ke Off. Setiap perubahan mengirim event `mcp://p
 membawa `pipe`, store `mcp` mendengarkan event itu, dan panel menampilkan baris "Pipe" berwarna merah
 selama ada error dan MCP tidak Off. Prinsip no. 6 (logger hanya di build debug) tidak berubah.
 
+**5. Flaky test `lifecycle`** (2026-12-03). Penyebabnya: `let_it_begin()` tidur 80 ms dengan
+anggapan thread pertama sudah memegang kunci service. Di mesin yang sedang berat, aksi kedua bisa
+mengambil kunci duluan, sehingga urutan yang diuji terbalik (misalnya stop jalan sebelum start, lalu
+start membuat service berstatus Running). Perbaikannya:
+- `until_held(ctx, id)` menunggu sampai `ctx.ops.holder("service:<id>")` terisi (maksimal 30
+  detik), bukan berdasarkan waktu. Dipakai di keempat test yang dulu memakai jeda.
+- `the_supervisor_is_turned_away_while_the_user_is_busy` punya celah kedua: walaupun kunci sudah
+  dipegang, start user (300 ms) bisa selesai sebelum supervisor mencoba, dan `unwrap_err` gagal.
+  Test ini sekarang memakai service palsu dengan **gerbang** (`Gate`): start user tertahan di dalam
+  kuncinya sampai supervisor sudah ditolak, baru gerbang dibuka.
+- Tiga test lain tetap benar, ke mana pun urutannya jatuh setelah kunci terlihat dipegang. Aksi
+  kedua menunggu kunci, atau jalan setelah aksi pertama selesai, dan hasil akhirnya sama.
+
+Diuji dengan menjalankan binary test `services::lifecycle` 90 kali, 6 salinan paralel per putaran
+dengan 32 thread masing-masing supaya CPU sibuk: 0 gagal.
+
 ---
 
 ## Hasil per tahap
@@ -1836,7 +1869,7 @@ Diisi saat mengerjakan, sebagai catatan untuk rilis berikutnya.
 | TahapMCP-12 | Selesai (tes manual di app belum) | `Sessions` di `ctx.mcp` + event `mcp://sessions`, status jembatan, `config_snippets` (4 aplikasi, JSON via `serde_json`), riwayat (hapus hanya dari UI), toast per aplikasi dengan jendela 3 detik, `McpSettingsPanel.vue` |
 | TahapMCP-13 | Sebagian (tinjauan + perbaikan selesai, uji live belum) | Tinjauan kering 9 skenario: `port_holder` memberi `advice`, `add_db_profile` hanya memakai binary dari datadir yang dideteksi Rezure (celah keamanan dan fungsi), catatan PHP aktif di `diagnose_project`, skenario 4 sudah ditangani vhost (`[::1]` backup), arti verdict `localdb_health`, `match-php-version` memakai `stack.php`. Runbook uji live siap |
 | TahapMCP-14 | Selesai (tes manual teks "being … by …" di app belum) | `architecture.rs`: `mcp_tools_are_doors` (dicoba dengan pelanggaran sungguhan) dan `mcp_registry` (level, annotations, persetujuan, argumen mirip persetujuan). `ops://held` menggantikan `service://changed` (sisa 11). Snapshot command sesuai. Cek 64 tool: `add_db_profile` → `db_profiles::add_datadir_profile`, resolver LocalDB → `msi::resolve_localdb_release` |
-| TahapMCP-15 | Belum | |
+| TahapMCP-15 | Selesai | `docs/v1/mcp.md` (baru), bagian MCP di `how-rezure-works.md`, baris MCP di `AGENTS.md` (snapshot dibuat ulang), §3c di `architecture.md`, checklist MCP di `contributing.md`, satu baris di `readme.md`. Sisa v3.8 item 8–12 dicentang |
 | TahapMCP-16 | Belum | |
 
 ## Hasil tes skenario

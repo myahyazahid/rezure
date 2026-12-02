@@ -26,7 +26,8 @@ use tauri::AppHandle;
 use crate::db::projects::{ProjectInfo, ProjectKind};
 use crate::services::ctx::Ctx;
 use crate::services::frameworks::ServeProfile;
-use crate::services::{db_profiles, mssql_localdb, php, php_pool, postgres, projects};
+use crate::services::mcp::Level;
+use crate::services::{db_profiles, mcp, mssql_localdb, php, php_pool, postgres, projects};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -54,6 +55,9 @@ struct MachineState {
     localdb: bool,
     /// The active PostgreSQL version, when one is installed.
     postgres: Option<String>,
+    /// The MCP access level (v3.9): whether an AI app may have Rezure's own
+    /// tools, so an agent that only reads files knows to look for them.
+    mcp: Level,
     projects: Vec<ProjectState>,
 }
 
@@ -150,6 +154,7 @@ fn gather(ctx: &Ctx, app_version: &str, home: &Path) -> MachineState {
         }),
         localdb: mssql_localdb::is_installed(),
         postgres: Some(postgres::active_id()).filter(|version| !version.is_empty()),
+        mcp: mcp::level(ctx),
     }
 }
 
@@ -254,6 +259,7 @@ fn render_agents_md(state: &MachineState) -> String {
          - Services may be stopped. Rezure starts them only when the user asks. Check with \
          `Get-Process nginx, php-cgi, mysqld, mailpit -ErrorAction SilentlyContinue`.\n",
     );
+    out.push_str(&mcp_line(state.mcp));
 
     out.push_str("\n## Projects\n\n");
     if state.projects.is_empty() {
@@ -305,8 +311,9 @@ fn render_agents_md(state: &MachineState) -> String {
     out.push_str(&format!(
         "\n## Rules\n\n\
          - Start, stop and restart services, switch PHP versions and sync the hosts file \
-         **from the Rezure app**. Don't launch or kill `nginx.exe`, `php-cgi.exe`, \
-         `mysqld.exe`, `postgres.exe` or `mailpit.exe` yourself.\n\
+         **from the Rezure app**, or with Rezure's MCP tools when your AI app has them. \
+         Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe` or \
+         `mailpit.exe` yourself.\n\
          - PHP settings go in `{home}\\etc\\php\\conf.d\\*.ini`. Everything under \
          `{home}\\data\\` is regenerated, so edits there don't last.\n\
          - Run `php artisan`, `composer` and `npm` from the terminal a project card opens, \
@@ -323,6 +330,33 @@ fn render_agents_md(state: &MachineState) -> String {
          `{home}\\etc\\dev-servers.json` while Rezure runs.\n"
     ));
     out
+}
+
+/// The "Current state" line about MCP: whether Rezure's own tools may be
+/// connected to the agent's AI app, and what they may do.
+fn mcp_line(level: Level) -> String {
+    let what = match level {
+        Level::Off => {
+            return "- **MCP:** off. The user can turn it on in Rezure (Settings → MCP) to give \
+                    AI apps Rezure's own tools.\n"
+                .to_string()
+        }
+        Level::ReadOnly => "they read status, projects, versions and logs, and change nothing",
+        Level::Manage => {
+            "they can also start and stop services, switch and install versions and create \
+             projects; anything that can't be undone asks the user first"
+        }
+        Level::Full => {
+            "they can do everything the app can, without asking the user first: including \
+             dropping databases and deleting projects"
+        }
+    };
+    format!(
+        "- **MCP:** on, {}. If your AI app has Rezure's MCP server (`rezure`) connected, \
+         use its tools (`get_status`, `read_log`, `list_projects`, ...) instead of guessing \
+         from the filesystem: {what}.\n",
+        level.label()
+    )
 }
 
 /// A project name is a folder name, which can hold a `|`.
@@ -435,7 +469,33 @@ mod tests {
             }),
             localdb: false,
             postgres: None,
+            mcp: Level::Off,
             projects,
+        }
+    }
+
+    /// One line, whatever the level, saying what Rezure's MCP tools may do.
+    #[test]
+    fn the_mcp_line_follows_the_level() {
+        let mut machine = state(Vec::new());
+        let line = |md: &str| {
+            md.lines()
+                .find(|line| line.starts_with("- **MCP:**"))
+                .map(str::to_string)
+                .unwrap_or_default()
+        };
+
+        assert!(line(&render_agents_md(&machine)).contains("off"));
+        for (level, says) in [
+            (Level::ReadOnly, "change nothing"),
+            (Level::Manage, "asks the user first"),
+            (Level::Full, "without asking"),
+        ] {
+            machine.mcp = level;
+            let rendered = line(&render_agents_md(&machine));
+            assert!(rendered.contains(level.label()), "{rendered}");
+            assert!(rendered.contains(says), "{rendered}");
+            assert!(rendered.contains("get_status"), "{rendered}");
         }
     }
 
@@ -630,7 +690,7 @@ mod tests {
     /// rendered file must come out the same. Covers every row shape — a pin
     /// that's installed, one that isn't, a linked project, a `proxy` project
     /// with and without its port, and a folder served as-is — plus an
-    /// adopted database, LocalDB and PostgreSQL.
+    /// adopted database, LocalDB, PostgreSQL and MCP at Auto (safe).
     #[test]
     fn agents_md_matches_the_baseline() {
         let mut blog = project("blog", ProjectKind::Scanned);
@@ -678,6 +738,7 @@ mod tests {
         });
         machine.localdb = true;
         machine.postgres = Some("18.6".to_string());
+        machine.mcp = Level::Manage;
 
         crate::utils::snapshot::assert_snapshot("agents_md.md", &render_agents_md(&machine));
     }
