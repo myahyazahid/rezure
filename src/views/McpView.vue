@@ -2,6 +2,7 @@
 import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { useMcpStore } from '@/stores/mcp'
+import AiAppIcon from '@/components/mcp/AiAppIcon.vue'
 import type { McpAccess, McpCall, McpConfigSnippet } from '@/types/mcp'
 
 /**
@@ -17,22 +18,19 @@ import type { McpAccess, McpCall, McpConfigSnippet } from '@/types/mcp'
 const mcp = useMcpStore()
 
 /**
- * Each level as a card: a one-line tagline on the card itself, and what it
- * allows spelled out as chips under the row for the level that's picked, so
- * four long paragraphs don't have to be read to compare them. `tone` holds
- * whole class names (not built from parts) so Tailwind finds them.
+ * Each level as a card: an icon and a one-line tagline. The full account of
+ * what a level allows is the card's tooltip, so the row stays short. `tone`
+ * holds whole class names (not built from parts) so Tailwind finds them.
  */
 interface LevelCard {
   id: McpAccess
   label: string
   tagline: string
+  /** The tooltip: everything the level allows, and what asks first. */
+  detail: string
   /** SVG path(s) for the 24×24 icon. */
   icon: string
   tone: string
-  can: string[]
-  asks: string[]
-  never: string[]
-  note?: string
 }
 
 const LEVELS: LevelCard[] = [
@@ -40,58 +38,37 @@ const LEVELS: LevelCard[] = [
     id: 'off',
     label: 'Off',
     tagline: 'AI apps can’t connect.',
+    detail: 'No AI app can connect. Nothing is listening.',
     icon: 'M12 3v8M6.3 6.8a8 8 0 1 0 11.4 0',
     tone: 'bg-neutral-500/15 text-neutral-600 dark:text-neutral-300',
-    can: [],
-    asks: [],
-    never: ['Connect'],
-    note: 'Nothing is listening.',
   },
   {
     id: 'readOnly',
     label: 'Read-only',
     tagline: 'Looks, never touches.',
+    detail: 'Reads status, projects, logs and versions to help troubleshoot. Changes nothing.',
     icon: 'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12ZM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
     tone: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
-    can: ['Status', 'Projects', 'Logs', 'Versions'],
-    asks: [],
-    never: ['Change anything'],
   },
   {
     id: 'manage',
     label: 'Auto (safe)',
     tagline: 'Acts on its own, asks before anything permanent.',
+    detail:
+      'Starts and stops services, switches and installs versions, creates projects. Anything that can’t be undone (dropping a database, deleting a project) asks you first, every time.',
     icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3ZM9 12l2 2 4-4',
     tone: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
-    can: [
-      'Everything Read-only does',
-      'Start & stop services',
-      'Install & switch versions',
-      'New projects',
-    ],
-    asks: ['Drop a database', 'Delete a project'],
-    never: [],
   },
   {
     id: 'full',
     label: 'Full access',
     tagline: 'Everything, no questions from Rezure.',
+    detail:
+      'Everything, including dropping databases, deleting projects, exporting data and setting passwords. Your AI app may still ask you itself.',
     icon: 'M13 3 4 14h7l-1 7 9-11h-7l1-7Z',
     tone: 'bg-amber-500/15 text-amber-600 dark:text-amber-300',
-    can: [
-      'Everything Auto does',
-      'Drop databases',
-      'Delete projects',
-      'Export data',
-      'Set passwords',
-    ],
-    asks: [],
-    never: [],
-    note: 'Your AI app may still ask you itself.',
   },
 ]
-
-const currentLevel = computed(() => LEVELS.find((level) => level.id === mcp.access) ?? null)
 
 const selectedApp = ref<McpConfigSnippet['id']>('claude-desktop')
 const selected = computed(
@@ -166,6 +143,7 @@ onUnmounted(() => unlisten?.())
           type="button"
           role="radio"
           :aria-checked="mcp.access === level.id"
+          :title="level.detail"
           :disabled="mcp.saving"
           class="rounded-xl p-3 text-left transition disabled:opacity-60"
           :class="
@@ -201,40 +179,6 @@ onUnmounted(() => unlisten?.())
             {{ level.tagline }}
           </span>
         </button>
-      </div>
-
-      <div
-        v-if="currentLevel"
-        class="flex flex-wrap items-center gap-1.5 px-2 pt-3 pb-1 text-xs"
-        aria-live="polite"
-      >
-        <span
-          v-for="item in currentLevel.can"
-          :key="`can-${item}`"
-          class="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
-        >
-          <span aria-hidden="true">✓</span>{{ item }}
-        </span>
-        <span
-          v-for="item in currentLevel.asks"
-          :key="`asks-${item}`"
-          class="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300"
-          title="Rezure asks you first, every time"
-        >
-          <span aria-hidden="true">?</span>{{ item }}
-          <span class="sr-only">(asks you first)</span>
-        </span>
-        <span
-          v-for="item in currentLevel.never"
-          :key="`never-${item}`"
-          class="inline-flex items-center gap-1 rounded-full bg-neutral-500/10 px-2 py-0.5 font-medium text-neutral-500 line-through dark:text-neutral-400"
-        >
-          {{ item }}
-        </span>
-        <span v-if="currentLevel.asks.length" class="text-neutral-400">
-          <span class="text-amber-600 dark:text-amber-400">?</span> asks you first
-        </span>
-        <span v-if="currentLevel.note" class="text-neutral-400">{{ currentLevel.note }}</span>
       </div>
     </div>
 
@@ -295,12 +239,13 @@ onUnmounted(() => unlisten?.())
           type="button"
           role="tab"
           :aria-selected="selected?.id === snippet.id"
-          class="rounded-full px-3 py-1 text-xs font-semibold transition"
+          class="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition"
           :class="
             selected?.id === snippet.id ? 'glass-selected ring-2 ring-accent-500/60' : 'glass-ghost'
           "
           @click="selectedApp = snippet.id"
         >
+          <AiAppIcon :id="snippet.id" :icon="snippet.icon" />
           {{ snippet.app }}
         </button>
       </div>

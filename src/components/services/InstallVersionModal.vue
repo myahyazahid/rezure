@@ -57,6 +57,21 @@ const pinnedPackages = computed(() => {
 
 const pinnedPackage = computed(() => pinnedPackages.value[0] ?? null)
 
+/** The line under a pinned build. By id, not position: the LocalDB list is
+ *  newest first, and the newest (2025) isn't the default release. */
+function pinnedHint(id: string): string {
+  if (selected.value !== 'sqllocaldb') {
+    return "Only one build is offered for now - there's nothing to pick between yet."
+  }
+  if (id === 'sqllocaldb') {
+    return 'A local SQL Server for projects that use one, reached as (localdb)\\Rezure. Windows asks for administrator permission once.'
+  }
+  if (id === 'sqllocaldb-2025') {
+    return 'The newest release. Some features new in 2025 may not work in this LocalDB build yet. Installs beside the others.'
+  }
+  return "For machines where a newer release won't start. Installs beside the others."
+}
+
 /** Any install in flight, across every runtime — closing mid-download would
  *  leave the frontend with no way to see it finish. */
 const busy = computed(
@@ -266,11 +281,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             Checking what's installed…
           </p>
           <div v-else-if="pinnedPackages.length" class="flex flex-col gap-2">
-            <div
-              v-for="(pkg, i) in pinnedPackages"
-              :key="pkg.id"
-              class="glass-inset rounded-2xl p-3.5"
-            >
+            <div v-for="pkg in pinnedPackages" :key="pkg.id" class="glass-inset rounded-2xl p-3.5">
               <div class="flex items-center gap-3">
                 <div class="min-w-0 flex-1">
                   <span class="font-semibold text-neutral-900 dark:text-neutral-100">
@@ -282,15 +293,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
                       {{ pkg.version }}
                     </span>
                   </span>
-                  <p class="mt-0.5 text-xs text-neutral-500">
-                    {{
-                      selected !== 'sqllocaldb'
-                        ? "Only one build is offered for now - there's nothing to pick between yet."
-                        : i === 0
-                          ? 'A local SQL Server for projects that use one, reached as (localdb)\\Rezure. Windows asks for administrator permission once.'
-                          : "For machines where a newer release won't start. Installs beside the others."
-                    }}
-                  </p>
+                  <p class="mt-0.5 text-xs text-neutral-500">{{ pinnedHint(pkg.id) }}</p>
                 </div>
                 <button
                   v-if="!pkg.installed"

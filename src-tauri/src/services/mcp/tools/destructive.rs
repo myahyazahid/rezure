@@ -342,7 +342,7 @@ pub const SWITCH_LOCALDB_RELEASE: ToolDef = ToolDef {
     name: "switch_localdb_release",
     title: "Move LocalDB to another release",
     description: "Recreates Rezure's SQL Server LocalDB instance on another installed release \
-                  (2022, 2019, 2017 - see list_available_versions). Its databases are detached, \
+                  (2025, 2022, 2019, 2017 - see list_available_versions). Its databases are detached, \
                   and ones from a newer release can't be attached to an older one. At the Auto \
                   (safe) level the user approves each call.",
     meta: ToolMeta::destructive(),

@@ -53,6 +53,8 @@ export interface McpConfigSnippet {
   target: string
   language: 'json' | 'toml' | 'yaml' | 'shell'
   text: string
+  /** The app's own icon as a `data:` URL, when it's installed here. */
+  icon: string | null
 }
 
 /** One recorded tool call — mirrors `db::mcp_calls::McpCall`. */

@@ -1958,8 +1958,8 @@ yang lain.
   baris MCP di `AGENTS.md`), supaya AI tidak menyuruh user mencarinya di Settings. Catatan rilis
   di atas ikut diperbarui. Riwayat tahap di atas dibiarkan apa adanya.
 - `cargo test --lib` 1.042 lolos, test jembatan 17 lolos, clippy bersih, lint + `vite build` lolos.
-- Kartu level akses diringkas: satu kalimat per kartu dengan ikon, dan rincian level terpilih
-  sebagai chip (✓ boleh, ? tanya dulu, dicoret tidak boleh).
+- Kartu level akses diringkas: ikon dan satu kalimat per kartu. Penjelasan lengkap tiap level
+  jadi tooltip kartu (deretan chip rincian sempat dibuat, lalu dibuang atas permintaan maintainer).
 
 ### Lebih banyak aplikasi AI di "Connect an AI app" (2026-12-03)
 
@@ -1978,6 +1978,38 @@ minta command). Format tiap aplikasi dicek ke dokumentasi resminya.
   `rezure` entry." untuk snippet berupa file config.
 - `docs/v1/mcp.md`, `readme.md`, dan `how-rezure-works.md` memuat daftar baru.
   `cargo test --lib` 1.043 lolos, clippy bersih, lint + `vite build` lolos.
+- **Ikon tiap aplikasi** di tab (`components/mcp/AiAppIcon.vue`), urutannya: ikon dari `.exe`
+  aplikasi kalau terpasang (`ConfigSnippet.icon`, `mcp::app_icon`, cara yang sama dengan editor di
+  Settings, editor dicari lewat `editors::exe`), lalu logo dari Simple Icons (CC0, v16.39.0) untuk
+  Claude, Claude Code, Cursor, Windsurf, Gemini, dan MCP (tab "Other app"), lalu glyph (prompt
+  terminal untuk aplikasi CLI, `</>` untuk editor). Simple Icons tidak punya logo Codex/OpenAI,
+  VS Code, Antigravity, dan Hermes Agent ("Hermes" di sana perusahaan kurir), jadi keempatnya
+  memakai ikon `.exe` atau glyph. Claude Desktop versi Microsoft Store ada di `WindowsApps` yang
+  tidak bisa dibaca, jadi tampil dengan logo Simple Icons.
+
+### LocalDB 2025 di katalog (2026-12-03)
+
+SQL Server 2023 dan 2024 tidak ada: setelah 2022, rilis berikutnya 2025 (17.x). Microsoft tidak
+punya halaman unduhan khusus untuk `SqlLocalDB.msi` 2025. File yang dipin adalah MSI yang diambil
+installer SQL Server 2025 Express untuk "Download Media → LocalDB"
+(`download.microsoft.com/download/dea8c210-…/ENU/SqlLocalDB.msi`).
+
+- **Dicek di file unduhan:** SHA-256 `c8cf7455…894561`, tanda tangan Authenticode valid dari
+  `CN=Microsoft Corporation`, ProductName "Microsoft SQL Server 2025 LocalDB", ProductVersion
+  17.0.1000.7, properti lisensi `IACCEPTSQLLOCALDBLICENSETERMS` di sequence-nya sendiri, dan
+  engine di `170\LocalDB\Binn` serta `SqlLocalDB.exe` di `170\Tools\Binn`. Jadi deteksi per
+  folder (`Detect::LocalDb { folder: 170 }`) dan `release_for_major("17")` yang sudah ada langsung
+  cocok.
+- **Bukan default.** Ini build RTM, dan menurut laporan di Microsoft Q&A build ini kekurangan
+  binary native untuk sebagian fitur baru 2025 (dibetulkan di CU3). `sqllocaldb` (2022) tetap
+  rilis yang dipasang kartu Services. Di modal Install, 2025 tampil paling atas (urutan terbaru
+  dulu) dengan catatan "Some features new in 2025 may not work in this LocalDB build yet."
+  Teks tiap baris sekarang dipilih menurut id, bukan posisi.
+- Daftar rilis di `databases.md`, `how-rezure-works.md`, dan deskripsi tool MCP
+  `switch_localdb_release` ikut diperbarui. `cargo test --lib` 1.043 lolos, clippy bersih,
+  lint + `vite build` lolos.
+- **Belum:** install sungguhan (`REZURE_TEST_MSI=sqllocaldb-2025`, test `installs_for_real`), lalu
+  pindahkan instance ke 2025 dari halaman Switch dan buat database di sana.
 
 ## Hasil tes skenario
 

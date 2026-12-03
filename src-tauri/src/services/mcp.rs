@@ -29,14 +29,16 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::config::settings::CodeEditor;
 use crate::db::mcp_calls::McpCall;
 use crate::services::activity::{Actor, Change, Domain};
 use crate::services::ctx::Ctx;
-use crate::services::ops_lock;
 use crate::services::settings::MCP_ACCESS_FIELD;
 use crate::services::telemetry::Payload;
+use crate::services::{editors, ops_lock};
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
+use crate::utils::{exe_icon, install_locations};
 
 pub use access::Level;
 
@@ -145,6 +147,11 @@ pub struct ConfigSnippet {
     /// `json`, `toml`, `yaml` or `shell`.
     pub language: &'static str,
     pub text: String,
+    /// The app's own icon, read out of its `.exe` when it's installed here
+    /// (`utils::exe_icon`), as a `data:` URL — see [`app_icon`]. `None` for
+    /// one that isn't, or that runs from a terminal: the frontend draws a
+    /// mark or a glyph instead.
+    pub icon: Option<String>,
 }
 
 /// The server's name in every app's config.
@@ -175,6 +182,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "claude_desktop_config.json (Settings → Developer → Edit Config), then restart Claude Desktop",
             language: "json",
             text: mcp_servers.clone(),
+            icon: None,
         },
         ConfigSnippet {
             id: "claude-code",
@@ -183,6 +191,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             language: "shell",
             // Windows paths can't hold a double quote, so quoting is enough.
             text: format!("claude mcp add {CONFIG_NAME} -- \"{bridge}\""),
+            icon: None,
         },
         ConfigSnippet {
             id: "codex",
@@ -190,6 +199,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "~/.codex/config.toml (read by both the Codex CLI and the Codex IDE extension)",
             language: "toml",
             text: format!("[mcp_servers.{CONFIG_NAME}]\ncommand = {quoted}\nargs = []"),
+            icon: None,
         },
         ConfigSnippet {
             id: "cursor",
@@ -197,6 +207,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: ".cursor/mcp.json in the project (or ~/.cursor/mcp.json for every project)",
             language: "json",
             text: mcp_servers.clone(),
+            icon: None,
         },
         ConfigSnippet {
             id: "vscode",
@@ -206,6 +217,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             text: pretty(serde_json::json!({
                 "servers": { CONFIG_NAME: { "type": "stdio", "command": bridge, "args": [] } }
             })),
+            icon: None,
         },
         ConfigSnippet {
             id: "windsurf",
@@ -213,6 +225,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "~/.codeium/windsurf/mcp_config.json, then refresh MCP servers in Cascade",
             language: "json",
             text: mcp_servers.clone(),
+            icon: None,
         },
         ConfigSnippet {
             id: "antigravity",
@@ -220,6 +233,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "Antigravity's mcp_config.json (Agent panel → ⋯ → MCP Servers → Manage MCP Servers → View raw config)",
             language: "json",
             text: mcp_servers.clone(),
+            icon: None,
         },
         ConfigSnippet {
             id: "gemini-cli",
@@ -227,6 +241,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "~/.gemini/settings.json (or .gemini/settings.json in the project)",
             language: "json",
             text: mcp_servers.clone(),
+            icon: None,
         },
         ConfigSnippet {
             id: "hermes",
@@ -234,6 +249,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "~/.hermes/config.yaml, then run /reload-mcp in a chat",
             language: "yaml",
             text: format!("mcp_servers:\n  {CONFIG_NAME}:\n    command: {quoted}\n    args: []"),
+            icon: None,
         },
         ConfigSnippet {
             id: "other",
@@ -241,13 +257,43 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             target: "your app's MCP config. Most apps take this mcpServers block; one that asks for a command instead takes the \"command\" path on its own, with no arguments",
             language: "json",
             text: mcp_servers,
+            icon: None,
         },
     ]
 }
 
-/// The config snippets for this machine's bridge.
+/// The config snippets for this machine's bridge, each with its app's icon
+/// when that app is installed here.
 pub fn snippets() -> Result<Vec<ConfigSnippet>, AppError> {
-    Ok(config_snippets(&bridge()?.path))
+    let mut snippets = config_snippets(&bridge()?.path);
+    for snippet in &mut snippets {
+        snippet.icon = app_icon(snippet.id);
+    }
+    Ok(snippets)
+}
+
+/// The icon in the `.exe` of the AI app `id`, when it's installed where its
+/// installer puts it. Only desktop apps: the terminal ones (Claude Code,
+/// Codex, Gemini CLI, Hermes Agent) run through a script with no icon of its
+/// own. Claude Desktop from the Microsoft Store lives under `WindowsApps`,
+/// which isn't readable, so only its classic installer's copy is found.
+/// The editors come from `services::editors`, so they're found the same way
+/// as in Settings.
+fn app_icon(id: &str) -> Option<String> {
+    let exe = match id {
+        "claude-desktop" => {
+            install_locations::first(&[r"$LOCALAPPDATA\AnthropicClaude\claude.exe"])
+        }
+        "cursor" => editors::exe(CodeEditor::Cursor),
+        "vscode" => editors::exe(CodeEditor::Vscode),
+        "windsurf" => editors::exe(CodeEditor::Windsurf),
+        "antigravity" => install_locations::first(&[
+            r"$LOCALAPPDATA\Programs\Antigravity\Antigravity.exe",
+            r"$PROGRAMFILES\Antigravity\Antigravity.exe",
+        ]),
+        _ => None,
+    }?;
+    exe_icon::data_url(&exe)
 }
 
 /// The newest `limit` (at most 1,000) MCP calls, newest first.

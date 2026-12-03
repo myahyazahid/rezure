@@ -245,7 +245,7 @@ under `C:\rezure`:
 |---|---|---|
 | `pdo_sqlsrv` / `sqlsrv` | PHP Extensions page, or a project's requirements check | Microsoft's PHP drivers. A DLL in the PHP version's `ext\`, like `redis` |
 | Microsoft ODBC Driver 18 | PHP Extensions page, the requirements check, or Add connection | What both the PHP drivers and the Databases page talk to SQL Server through. **One UAC prompt**; listed in Settings → Apps |
-| SQL Server Express LocalDB (optional) | Services card (2022), or Switch → Install version (2022, 2019 or 2017) | A local SQL Server. **One UAC prompt** per release; listed in Settings → Apps |
+| SQL Server Express LocalDB (optional) | Services card (2022), or Switch → Install version (2025, 2022, 2019 or 2017) | A local SQL Server. **One UAC prompt** per release; listed in Settings → Apps |
 
 Before either Windows install, Rezure shows Microsoft's license and waits for you to tick
 the box accepting it — it never accepts it for you. The installers are downloaded from

@@ -111,6 +111,26 @@ pub const PACKAGES: &[MsiPackage] = &[
     // LocalDB, newest first. `sqllocaldb` stays the id of the default release
     // (the one the Services card installs) so existing installs keep
     // matching it.
+    //
+    // 2025 is offered but isn't the default. Microsoft publishes no download
+    // page for it; this is the MSI the SQL Server 2025 Express installer
+    // fetches for "Download Media → LocalDB". Verified against the download
+    // on 2026-12-03: checksum below, a valid Authenticode signature from
+    // `CN=Microsoft Corporation`, ProductName "Microsoft SQL Server 2025
+    // LocalDB", ProductVersion 17.0.1000.7, the same license property in its
+    // own sequence, and the engine under `170\LocalDB\Binn`. It's the RTM
+    // build, which a Microsoft Q&A report says leaves out native binaries
+    // for some features new in 2025 (fixed in CU3), so 2022 stays the default.
+    MsiPackage {
+        id: "sqllocaldb-2025",
+        name: "SQL Server 2025 Express LocalDB",
+        version: "17.0.1000.7",
+        download_url: "https://download.microsoft.com/download/dea8c210-c44a-4a9d-9d80-0c81578860c5/ENU/SqlLocalDB.msi",
+        sha256: "c8cf7455b79f4018c895098392bb80c2b5cba0d1e3ecfa22dd6fad7873894561",
+        license_url: USE_TERMS_URL,
+        license_property: "IACCEPTSQLLOCALDBLICENSETERMS",
+        detect: Detect::LocalDb { folder: 170 },
+    },
     MsiPackage {
         id: "sqllocaldb",
         name: "SQL Server 2022 Express LocalDB",
@@ -414,6 +434,11 @@ mod tests {
             "sqllocaldb-2019"
         );
         assert_eq!(resolve_localdb_release("2022").unwrap(), "sqllocaldb");
+        assert_eq!(resolve_localdb_release("2025").unwrap(), "sqllocaldb-2025");
+        assert_eq!(
+            resolve_localdb_release("17.0.1000.7").unwrap(),
+            "sqllocaldb-2025"
+        );
         assert_eq!(
             resolve_localdb_release("14.0.1000.169").unwrap(),
             "sqllocaldb-2017"
@@ -426,7 +451,7 @@ mod tests {
         for query in ["2016", "msodbcsql", ""] {
             match resolve_localdb_release(query) {
                 Err(AppError::InvalidChoice { available, .. }) => {
-                    assert_eq!(available, ["2022", "2019", "2017"], "{query:?}")
+                    assert_eq!(available, ["2025", "2022", "2019", "2017"], "{query:?}")
                 }
                 other => panic!("{query:?}: expected InvalidChoice, got {other:?}"),
             }

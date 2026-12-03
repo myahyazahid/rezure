@@ -156,7 +156,7 @@ AI app took (see "Actions an AI app took"):
 - **`mcp.access_changed`** (3.9.0): the level the user left, `{ "previous": "off" }`, with
   the new one as `event_name`. Values are the stable ids `off`, `read_only`, `manage` and
   `full` (`McpAccess::telemetry_id`), never the labels: `manage` is shown as "Auto (safe)" in
-  Settings, and a renamed label doesn't change what's sent. Together these show how many
+  the app, and a renamed label doesn't change what's sent. Together these show how many
   installs turn MCP on, and at which level.
 
 ### Actions an AI app took (3.9.0)
@@ -171,10 +171,15 @@ Which AI app it was, the tool it called, its arguments and anything it sent or g
 
 **Backend compatibility** (as for the keys above): `payload` is validated as `nullable|array`,
 so the `source` key is accepted and stored, and `mcp.access_changed` passes the `event_type`
-validation (any string up to 64 characters). **Charts that count the user's actions should
-leave out `payload.source = "mcp"`**: until `laravel-api` does, an AI app's starts are counted
-with the user's in "service starts" and "top stack combos". Showing AI actions separately is a
-dashboard change, not a client one.
+validation (any string up to 64 characters).
+
+**How `laravel-api` reads them** (since 2026-12-03, `Event::scopeFromUser` / `scopeFromMcp`):
+"Feature usage", "Top stack combos" and a device's service starts count only the user's own
+actions, so an AI app's starts no longer inflate them. The dashboard's Features page has an
+**MCP · AI apps** section: each device's current level (its latest `mcp.access_changed`; a
+device that never sent one is on Off and isn't counted) and the actions AI apps took in the
+period, by type. Errors, active users and a device's current stack still include what an AI
+app caused, since those describe the install rather than who acted.
 
 **Heartbeat** (`HeartbeatPayload` in `services/telemetry.rs`):
 

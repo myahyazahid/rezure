@@ -177,6 +177,12 @@ pub fn name(id: CodeEditor) -> &'static str {
     editor(id).name
 }
 
+/// Where `id`'s editor is installed, when it is — for another list that
+/// shows the same app (the MCP page reads its icon).
+pub fn exe(id: CodeEditor) -> Option<PathBuf> {
+    locate(editor(id))
+}
+
 /// The folders on this process's `PATH`.
 fn path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
