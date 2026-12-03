@@ -20,7 +20,15 @@ const nodeStore = useNodeStore()
 const postgresStore = usePostgresStore()
 
 type Runtime =
-  'php' | 'nginx' | 'mariadb' | 'postgres' | 'mailpit' | 'sqllocaldb' | 'composer' | 'node'
+  | 'php'
+  | 'nginx'
+  | 'mariadb'
+  | 'postgres'
+  | 'mailpit'
+  | 'redis'
+  | 'sqllocaldb'
+  | 'composer'
+  | 'node'
 
 const RUNTIMES: { id: Runtime; label: string; icon: string }[] = [
   { id: 'php', label: 'PHP', icon: 'php' },
@@ -28,16 +36,17 @@ const RUNTIMES: { id: Runtime; label: string; icon: string }[] = [
   { id: 'mariadb', label: 'MariaDB', icon: 'mariadb' },
   { id: 'postgres', label: 'PostgreSQL', icon: 'postgres' },
   { id: 'mailpit', label: 'Mailpit', icon: 'mailpit' },
+  { id: 'redis', label: 'Redis', icon: 'redis' },
   { id: 'sqllocaldb', label: 'SQL Server LocalDB', icon: 'sqlserver' },
   { id: 'composer', label: 'Composer', icon: 'composer' },
   { id: 'node', label: 'Node.js', icon: 'node' },
 ]
 
 /** Runtimes with pinned, checksummed builds rather than a live catalog — in
- *  `binaries::MANIFEST`, or for LocalDB in `services::msi`. Nginx and Mailpit
- *  have one build, whose id is the runtime's; LocalDB has one per SQL Server
+ *  `binaries::MANIFEST`, or for LocalDB in `services::msi`. Nginx, Mailpit
+ *  and Redis have one build, whose id is the runtime's; LocalDB has one per SQL Server
  *  release (`sqllocaldb`, `sqllocaldb-2019`, …), installed side by side. */
-const PINNED: Runtime[] = ['nginx', 'mailpit', 'sqllocaldb']
+const PINNED: Runtime[] = ['nginx', 'mailpit', 'redis', 'sqllocaldb']
 
 /** LocalDB is a Microsoft installer: it asks for license consent first. */
 const licensed = useLicensedInstall()
@@ -60,6 +69,9 @@ const pinnedPackage = computed(() => pinnedPackages.value[0] ?? null)
 /** The line under a pinned build. By id, not position: the LocalDB list is
  *  newest first, and the newest (2025) isn't the default release. */
 function pinnedHint(id: string): string {
+  if (selected.value === 'redis') {
+    return 'The Redis server for queues, cache, sessions and Horizon, on 127.0.0.1:6379. Built for Windows by the redis-windows project.'
+  }
   if (selected.value !== 'sqllocaldb') {
     return "Only one build is offered for now - there's nothing to pick between yet."
   }

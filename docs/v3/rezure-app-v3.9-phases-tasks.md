@@ -1771,7 +1771,18 @@ MCP server
   call, and tells the AI when you change something yourself.
 - Passwords and secrets are redacted from everything the AI reads.
 
+Redis
+- Redis is now a service: install it from the Services page and it runs on
+  127.0.0.1:6379, ready for Laravel queues, cache, sessions and Horizon.
+- Start, stop, logs and port-conflict help work like the other services, and
+  your data is kept between restarts.
+- The requirements check spots a Laravel project that needs Redis and offers to
+  install or start it, and to turn on PHP's redis extension.
+- The Redis toggle on PHP Extensions now says what it is: PHP's client. The
+  server is the new service.
+
 Also
+- SQL Server 2025 LocalDB can be installed beside 2022, 2019 and 2017.
 - Installs can now be cancelled from the progress bar.
 - PostgreSQL and SQL Server exports can be cancelled too.
 ```
@@ -1868,7 +1879,7 @@ prompt `reset-database`. Render prompt menulis "access level is Auto (safe)".
   kalau request membawa `progressToken`. Kalau lewat waktu dan Rezure jalan, artinya MCP Off
   (`Unavailable::OpenedButOff`). Kalau Rezure tidak jalan, artinya gagal start.
 - **Satu Rezure untuk banyak aplikasi AI:** cek-lalu-start dijalankan di bawah mutex bernama
-  `Localezure-mcp-<user>-open`. Rezure tidak punya single-instance, jadi tanpa mutex ini dua
+  `Local\rezure-mcp-<user>-open`. Rezure tidak punya single-instance, jadi tanpa mutex ini dua
   aplikasi AI bisa membuka dua Rezure.
 - Rezure tidak punya mode start tersembunyi, jadi jendelanya terbuka seperti biasa. Ini wajar,
   karena user sedang meminta sesuatu dari Rezure lewat AI.
@@ -2010,6 +2021,31 @@ installer SQL Server 2025 Express untuk "Download Media → LocalDB"
   lint + `vite build` lolos.
 - **Belum:** install sungguhan (`REZURE_TEST_MSI=sqllocaldb-2025`, test `installs_for_real`), lalu
   pindahkan instance ke 2025 dari halaman Switch dan buat database di sana.
+
+### Toggle Redis: "cuma client" (2026-12-03)
+
+Feedback klien: toggle **Redis** di PHP Extensions dikira memasang Redis, padahal cuma ekstensi
+klien PHP. Horizon gagal karena tidak ada server di 6379. Server Redis sebagai service dikerjakan
+di **v3.9.1** (`docs/v3/rezure-app-v3.9.1-phases-tasks.md`). Untuk 3.9.0:
+
+- `php_ext_toggle::note` + field `note` di `ExtensionToggle` (ikut di tool MCP). Baris `redis`
+  menampilkan, tanpa terpotong: "Only PHP's Redis client. Rezure doesn't run a Redis server yet:
+  start one yourself (Redis, Memurai, Valkey or Garnet) on 127.0.0.1:6379, or Laravel queues,
+  cache and Horizon can't connect." Deskripsi `redis` diganti jadi "PHP's client for a Redis
+  server (phpredis)…".
+- Catatan yang sama di `docs/v1/php-versions.md` dan `how-rezure-works.md` (dibaca aplikasi AI).
+- Test `redis_says_it_is_only_the_client`. `cargo test --lib` lolos, clippy bersih, lint +
+  `vite build` lolos.
+
+**Update (2026-12-03): server Redis ikut 3.9.0.** Maintainer memutuskan rencana v3.9.1 dikerjakan
+sekarang dan dirilis bersama 3.9.0, karena user membutuhkannya. Versi app tetap 3.9.0. Rincian
+dan hasil per tahap ada di `docs/v3/rezure-app-v3.9.1-phases-tasks.md` (TahapRDS-01..10).
+Ringkasnya: service `redis` (Redis 8.12.0 build redis-windows msys2, `127.0.0.1:6379`, data di
+`data\redis\dump.rdb`, stop = `SHUTDOWN SAVE`), pengecekan Redis di requirements check, Redis
+di MCP (`install_version`, `start_service`, catatan `get_status`), `redis_version` di telemetry,
+halaman `docs/v1/redis.md`. Catatan toggle di atas diganti jadi "Only PHP's Redis client. The
+Redis server is its own service: install or start it on the Services page (127.0.0.1:6379)."
+Catatan rilis 3.9.0 di atas sudah memuat bagian Redis.
 
 ## Hasil tes skenario
 

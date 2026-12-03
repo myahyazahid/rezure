@@ -23,7 +23,7 @@ use crate::db;
 use crate::db::DbState;
 use crate::services::db_engine::Engine;
 use crate::services::frameworks::{self, Registry};
-use crate::services::{db_profiles, mssql_localdb, php, postgres, ServiceInfo};
+use crate::services::{binaries, db_profiles, mssql_localdb, php, postgres, redis, ServiceInfo};
 use crate::utils::error::AppError;
 use crate::utils::sync::lock;
 
@@ -327,7 +327,17 @@ pub fn stack_context(started: &ServiceInfo) -> Option<Value> {
         database: db_profiles::active().map(|profile| (profile.engine, profile.version)),
         postgres: postgres::active_id(),
         sqlserver: mssql_localdb::release_label(),
+        redis: installed_redis(),
     })
+}
+
+/// The Redis version, when it's installed; empty otherwise.
+fn installed_redis() -> String {
+    binaries::find(redis::SERVICE_ID)
+        .ok()
+        .filter(|pkg| binaries::is_installed(pkg))
+        .map(|pkg| pkg.version.to_string())
+        .unwrap_or_default()
 }
 
 /// What [`stack_payload`] reports. An empty or absent field means "not
@@ -341,6 +351,8 @@ struct StackVersions {
     postgres: String,
     /// Already worded for the dashboard (`SQL Server 2022 LocalDB`).
     sqlserver: Option<String>,
+    /// The installed Redis version, bare (`8.12.0`).
+    redis: String,
 }
 
 /// Versions only, in the shape `laravel-api` reads: `php_version` bare, and
@@ -374,6 +386,12 @@ fn stack_payload(stack: &StackVersions) -> Option<Value> {
     }
     if let Some(sqlserver) = stack.sqlserver.as_ref().filter(|v| !v.is_empty()) {
         payload.insert("sqlserver_version".to_string(), json!(sqlserver));
+    }
+    if !stack.redis.is_empty() {
+        payload.insert(
+            "redis_version".to_string(),
+            json!(format!("Redis {}", stack.redis)),
+        );
     }
     (!payload.is_empty()).then_some(Value::Object(payload))
 }
@@ -657,6 +675,7 @@ mod tests {
                 database: Some((Engine::MariaDb, "11.8.9".to_string())),
                 postgres: "17.2".to_string(),
                 sqlserver: Some("SQL Server 2022 LocalDB".to_string()),
+                redis: "8.12.0".to_string(),
                 ..stack("8.3.33")
             }),
             Some(json!({
@@ -664,6 +683,7 @@ mod tests {
                 "mariadb_version": "MariaDB 11.8.9",
                 "postgres_version": "PostgreSQL 17.2",
                 "sqlserver_version": "SQL Server 2022 LocalDB",
+                "redis_version": "Redis 8.12.0",
             }))
         );
     }
@@ -699,6 +719,7 @@ mod tests {
             database: db_profiles::active().map(|p| (p.engine, p.version)),
             postgres: postgres::active_id(),
             sqlserver: mssql_localdb::release_label(),
+            redis: installed_redis(),
         };
         println!("{stack:?}");
         println!("{:#}", stack_payload(&stack).unwrap_or(Value::Null));

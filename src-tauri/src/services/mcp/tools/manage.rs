@@ -21,13 +21,16 @@ use crate::services::mcp::status;
 use crate::services::postgres_roles::{self, NewRole};
 use crate::services::runtime::{self, Runtime};
 use crate::services::{
-    composer, database, dev_servers, hosts, installs, lifecycle, mariadb_catalog, msi,
-    node_catalog, php, php_ext, php_ext_toggle, php_path, ports, postgres_catalog, projects, share,
+    binaries, composer, database, dev_servers, hosts, installs, lifecycle, mariadb_catalog, msi,
+    node_catalog, php, php_ext, php_ext_toggle, php_path, ports, postgres_catalog, projects, redis,
+    share,
 };
 use crate::utils::error::AppError;
 
 /// The runtimes `install_version` installs.
-pub const INSTALLABLE: &[&str] = &["php", "mariadb", "node", "postgres", "composer", "localdb"];
+pub const INSTALLABLE: &[&str] = &[
+    "php", "mariadb", "node", "postgres", "composer", "localdb", "redis",
+];
 
 /// The runtimes `set_active_version` switches.
 pub const SWITCHABLE: &[&str] = &["php", "node", "postgres", "composer"];
@@ -36,7 +39,7 @@ pub const SWITCHABLE: &[&str] = &["php", "node", "postgres", "composer"];
 
 fn service_schema() -> Value {
     object(
-        json!({ "service": { "type": "string", "description": "A service's id or name: nginx, php, mariadb, postgres, sqlserver, mailpit... (see get_status). The MySQL/MariaDB server is mariadb whichever engine it runs." } }),
+        json!({ "service": { "type": "string", "description": "A service's id or name: nginx, php, mariadb, postgres, sqlserver, mailpit, redis... (see get_status). The MySQL/MariaDB server is mariadb whichever engine it runs." } }),
         &["service"],
     )
 }
@@ -279,8 +282,8 @@ pub const INSTALL_VERSION: ToolDef = ToolDef {
     name: "install_version",
     title: "Install a version",
     description: "Downloads and installs a version of PHP, MariaDB, Node.js, PostgreSQL, \
-                  Composer or SQL Server LocalDB from Rezure's pinned catalogs (checksums \
-                  verified) - see list_available_versions. Takes a while: answers with a jobId \
+                  Composer, SQL Server LocalDB or Redis from Rezure's pinned catalogs \
+                  (checksums verified) - see list_available_versions. Takes a while: answers with a jobId \
                   to follow (get_job) or stop (cancel_job). LocalDB needs the user to accept \
                   Microsoft's license in Rezure; it can't be installed from here.",
     meta: ToolMeta::manage().open_world(),
@@ -317,6 +320,24 @@ fn install_version(call: &Call<'_>) -> Result<Value, AppError> {
             ctx, version, actor,
         ))??)?,
         "composer" => to_value(block_on(composer::install_version(ctx, version, actor))??)?,
+        // One pinned build: any other version is refused by name, with the
+        // one there is.
+        "redis" => {
+            let pkg = binaries::find(redis::SERVICE_ID)?;
+            if version != pkg.version {
+                return Err(AppError::InvalidChoice {
+                    what: "Redis version".to_string(),
+                    value: version.to_string(),
+                    available: vec![pkg.version.to_string()],
+                });
+            }
+            to_value(block_on(installs::install_binary(
+                ctx,
+                redis::SERVICE_ID,
+                false,
+                actor,
+            ))??)?
+        }
         // LocalDB is a Microsoft installer: its license is the user's to
         // accept, in Rezure, so it's never accepted here — the installer
         // refuses, and says so.

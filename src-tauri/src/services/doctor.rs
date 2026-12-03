@@ -36,7 +36,8 @@ use super::php_path::{self, PhpPathStatus};
 use super::ports::{self, HolderKind, PortHolder};
 use super::process::MAILPIT_SMTP_PORT;
 use super::{
-    ca_bundle, db_profiles, mssql_localdb, odbc, php, php_ini, postgres, ServiceInfo, ServiceStatus,
+    ca_bundle, db_profiles, mssql_localdb, odbc, php, php_ini, postgres, redis, ServiceInfo,
+    ServiceStatus,
 };
 use crate::config::profiles::Profile;
 use crate::utils::command::HiddenWindow;
@@ -79,6 +80,47 @@ pub struct ProjectDiagnosis {
     pub sql_server: Option<SqlServerSetup>,
     /// How the project reaches PostgreSQL, when its `.env` says it does.
     pub postgres: Option<PostgresSetup>,
+    /// How the project reaches Redis, when its `.env` puts queues, cache or
+    /// sessions there or it requires Horizon.
+    pub redis: Option<RedisSetup>,
+}
+
+/// A project's Redis settings, checked against Rezure's own server.
+///
+/// The usual failures: no server running (Horizon exits with code 1, a
+/// queued job throws "Connection refused"), Sail's `redis` hostname, and
+/// Laravel's default `phpredis` client without PHP's `redis` extension
+/// ("Class \"Redis\" not found").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisSetup {
+    /// What says the project uses Redis: the `.env` keys set to `redis`
+    /// (`QUEUE_CONNECTION`, `CACHE_STORE`, ...) and `laravel/horizon` when
+    /// `composer.json` requires it.
+    pub used_by: Vec<String>,
+    /// `REDIS_HOST` as written, or Laravel's default.
+    pub host: String,
+    /// False for `redis`, the Docker service name Laravel Sail writes.
+    pub host_reachable: bool,
+    /// `REDIS_PORT`, or Laravel's default (6379).
+    pub port: u16,
+    /// Whether `port` is the one Rezure's Redis listens on.
+    pub port_matches: bool,
+    /// `REDIS_CLIENT`, or Laravel's default (`phpredis`).
+    pub client: String,
+    /// PHP's `redis` extension is loaded in the PHP serving the project.
+    /// Only `phpredis` needs it; `predis` is a Composer package.
+    pub extension_loaded: bool,
+    /// Filled in by the command layer, which is what knows about services.
+    pub redis_installed: bool,
+    pub redis_running: bool,
+}
+
+impl RedisSetup {
+    /// The `phpredis` client is chosen and PHP can't load it.
+    pub fn needs_extension(&self) -> bool {
+        self.client.eq_ignore_ascii_case("phpredis") && !self.extension_loaded
+    }
 }
 
 /// A project's PostgreSQL settings, checked against Rezure's own server.
@@ -300,6 +342,88 @@ pub fn postgres_setup(env: &str) -> Option<PostgresSetup> {
         postgres_installed: false,
         postgres_running: false,
     })
+}
+
+/// The `.env` keys whose value `redis` sends that part of Laravel to Redis.
+/// `CACHE_DRIVER` and `BROADCAST_DRIVER` are what Laravel called the cache
+/// and broadcast settings before 11.x.
+const REDIS_ENV_KEYS: [&str; 6] = [
+    "QUEUE_CONNECTION",
+    "CACHE_STORE",
+    "CACHE_DRIVER",
+    "SESSION_DRIVER",
+    "BROADCAST_CONNECTION",
+    "BROADCAST_DRIVER",
+];
+
+/// The Composer package that only runs against Redis.
+const HORIZON_PACKAGE: &str = "laravel/horizon";
+
+/// Whether `composer.json` requires `package`, for the app or for dev.
+fn composer_requires(composer_json: &str, package: &str) -> bool {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(composer_json) else {
+        return false;
+    };
+    ["require", "require-dev"].iter().any(|section| {
+        root.get(section)
+            .and_then(|value| value.as_object())
+            .is_some_and(|map| map.contains_key(package))
+    })
+}
+
+/// Reads a project's Redis settings from its `.env` (and whether its
+/// `composer.json` requires Horizon). `None` when nothing uses Redis, or
+/// when `REDIS_HOST` is a server elsewhere — a deliberate choice with
+/// nothing on this machine to fix. Defaults are Laravel's own
+/// `config/database.php` ones.
+pub fn redis_setup(env: &str, composer_json: Option<&str>) -> Option<RedisSetup> {
+    let mut used_by: Vec<String> = REDIS_ENV_KEYS
+        .iter()
+        .filter(|key| env_value(env, key).is_some_and(|v| v.eq_ignore_ascii_case("redis")))
+        .map(|key| key.to_string())
+        .collect();
+    if composer_json.is_some_and(|json| composer_requires(json, HORIZON_PACKAGE)) {
+        used_by.push(HORIZON_PACKAGE.to_string());
+    }
+    if used_by.is_empty() {
+        return None;
+    }
+    let host = env_value(env, "REDIS_HOST")
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let host_reachable = match host.to_ascii_lowercase().as_str() {
+        "127.0.0.1" | "localhost" | "::1" => true,
+        "redis" => false,
+        _ => return None,
+    };
+    let port = env_value(env, "REDIS_PORT")
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(redis::PORT);
+    let client = env_value(env, "REDIS_CLIENT")
+        .filter(|client| !client.is_empty())
+        .unwrap_or_else(|| "phpredis".to_string());
+    Some(RedisSetup {
+        used_by,
+        host,
+        host_reachable,
+        port,
+        port_matches: port == redis::PORT,
+        client,
+        extension_loaded: false,
+        redis_installed: false,
+        redis_running: false,
+    })
+}
+
+/// Whether the project in `project_dir` uses a Redis on this machine, by
+/// [`redis_setup`]'s rule. Reads two small files and spawns nothing, so it's
+/// cheap enough to ask of every project.
+pub fn project_uses_redis(project_dir: &Path) -> bool {
+    let Ok(env) = std::fs::read_to_string(project_dir.join(".env")) else {
+        return false;
+    };
+    let composer_json = std::fs::read_to_string(project_dir.join("composer.json")).ok();
+    redis_setup(&env, composer_json.as_deref()).is_some()
 }
 
 /// What an outbound HTTPS request from the serving PHP ran into.
@@ -524,17 +648,21 @@ pub fn diagnose(project_dir: &Path) -> Result<ProjectDiagnosis, AppError> {
     let mut postgres = env.as_deref().and_then(postgres_setup);
 
     let composer_json = std::fs::read_to_string(project_dir.join("composer.json")).ok();
+    let mut redis = env
+        .as_deref()
+        .and_then(|env| redis_setup(env, composer_json.as_deref()));
     let required = composer_json
         .as_deref()
         .map(required_extensions)
         .unwrap_or_default();
 
     // Nothing to ask PHP about, so don't pay for the process.
-    let loaded = if required.is_empty() && sql_server.is_none() && postgres.is_none() {
-        BTreeSet::new()
-    } else {
-        loaded_modules(&php_exe)?
-    };
+    let loaded =
+        if required.is_empty() && sql_server.is_none() && postgres.is_none() && redis.is_none() {
+            BTreeSet::new()
+        } else {
+            loaded_modules(&php_exe)?
+        };
 
     if let Some(setup) = sql_server.as_mut() {
         let driver = odbc::detect();
@@ -544,6 +672,9 @@ pub fn diagnose(project_dir: &Path) -> Result<ProjectDiagnosis, AppError> {
     }
     if let Some(setup) = postgres.as_mut() {
         setup.driver_loaded = loaded.contains(&normalize("pdo_pgsql"));
+    }
+    if let Some(setup) = redis.as_mut() {
+        setup.extension_loaded = loaded.contains(&normalize("redis"));
     }
 
     if composer_json.is_none() || required.is_empty() {
@@ -555,6 +686,7 @@ pub fn diagnose(project_dir: &Path) -> Result<ProjectDiagnosis, AppError> {
             mail,
             sql_server,
             postgres,
+            redis,
         });
     }
 
@@ -580,13 +712,14 @@ pub fn diagnose(project_dir: &Path) -> Result<ProjectDiagnosis, AppError> {
         mail,
         sql_server,
         postgres,
+        redis,
     })
 }
 
 /// What a project needs that isn't there, for the project `project` names:
 /// its `ext-*` requirements against the active PHP (spawns `php -m`, so
 /// blocks), and — where the project mails a local SMTP server, uses SQL
-/// Server LocalDB, or PostgreSQL — whether Rezure's own service for that is
+/// Server LocalDB, PostgreSQL or Redis — whether Rezure's own service for that is
 /// installed and running. The project side comes from its files; the
 /// service side from `ctx`. Changes nothing.
 pub fn check_project(ctx: &Ctx, project: &str) -> Result<ProjectDiagnosis, AppError> {
@@ -615,6 +748,14 @@ pub fn check_project(ctx: &Ctx, project: &str) -> Result<ProjectDiagnosis, AppEr
         let info = service.info();
         setup.postgres_installed = info.installed;
         setup.postgres_running = info.status == ServiceStatus::Running;
+    }
+    if let (Some(setup), Ok(service)) = (
+        diagnosis.redis.as_mut(),
+        ctx.services.find(redis::SERVICE_ID),
+    ) {
+        let info = service.info();
+        setup.redis_installed = info.installed;
+        setup.redis_running = info.status == ServiceStatus::Running;
     }
     Ok(diagnosis)
 }
@@ -1049,6 +1190,63 @@ mod tests {
         let setup = mail_setup("MAIL_MAILER=smtp\nMAIL_HOST=mailpit\nMAIL_PORT=1025\n").unwrap();
         assert!(!setup.host_reachable);
         assert!(setup.port_matches);
+    }
+
+    /// A Laravel 11+ app on Redis queues and cache, Laravel's defaults
+    /// everywhere else: Rezure's Redis, `phpredis`.
+    #[test]
+    fn queues_and_cache_on_redis_are_found_with_laravels_defaults() {
+        let setup = redis_setup(
+            "QUEUE_CONNECTION=redis\nCACHE_STORE=redis\nSESSION_DRIVER=file\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(setup.used_by, ["QUEUE_CONNECTION", "CACHE_STORE"]);
+        assert_eq!(setup.host, "127.0.0.1");
+        assert!(setup.host_reachable);
+        assert_eq!(setup.port, redis::PORT);
+        assert!(setup.port_matches);
+        assert_eq!(setup.client, "phpredis");
+        assert!(setup.needs_extension());
+    }
+
+    /// Horizon only runs against Redis, whatever `.env` says about queues.
+    #[test]
+    fn horizon_in_composer_json_counts_as_using_redis() {
+        let composer = r#"{"require": {"php": "^8.2", "laravel/horizon": "^5.0"}}"#;
+        let setup = redis_setup("QUEUE_CONNECTION=database\n", Some(composer)).unwrap();
+        assert_eq!(setup.used_by, ["laravel/horizon"]);
+        assert!(composer_requires(composer, HORIZON_PACKAGE));
+        assert!(!composer_requires("not json", HORIZON_PACKAGE));
+    }
+
+    #[test]
+    fn sails_redis_hostname_and_predis_are_recognized() {
+        let setup = redis_setup(
+            "CACHE_DRIVER=redis\nREDIS_HOST=redis\nREDIS_PORT=6380\nREDIS_CLIENT=predis\n",
+            None,
+        )
+        .unwrap();
+        assert!(!setup.host_reachable);
+        assert!(!setup.port_matches);
+        assert!(!setup.needs_extension(), "predis is a Composer package");
+    }
+
+    /// Nothing on Redis, or a Redis on another machine: nothing to check.
+    #[test]
+    fn projects_not_on_local_redis_are_left_alone() {
+        // `.env.example` always carries REDIS_HOST; that alone isn't use.
+        assert_eq!(
+            redis_setup("REDIS_HOST=127.0.0.1\nQUEUE_CONNECTION=database\n", None),
+            None
+        );
+        assert_eq!(
+            redis_setup(
+                "QUEUE_CONNECTION=redis\nREDIS_HOST=eu1-cache.upstash.io\n",
+                None
+            ),
+            None
+        );
     }
 
     #[test]

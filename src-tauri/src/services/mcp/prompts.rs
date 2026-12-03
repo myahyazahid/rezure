@@ -118,7 +118,7 @@ pub static REGISTRY: &[PromptDef] = &[
     PromptDef {
         name: "configure-env",
         title: "Values for .env",
-        description: "The right .env values for a project (database, APP_URL, mail through \
+        description: "The right .env values for a project (database, APP_URL, Redis, mail through \
                       Mailpit) from Rezure's actual state.",
         meta: level(Level::ReadOnly),
         arguments: &[

@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type { LogEntry, LogLevel, LogLine } from '@/types/log'
 
-export const LOG_SERVICES = ['nginx', 'php', 'mariadb', 'postgres', 'mailpit'] as const
+export const LOG_SERVICES = ['nginx', 'php', 'mariadb', 'postgres', 'mailpit', 'redis'] as const
 
 // Keep in sync with `LOG_EVENT` in src-tauri/src/services/logs.rs
 const LOG_EVENT = 'service://log'

@@ -11,9 +11,9 @@ use super::{optional_string, optional_u64, project_arg, string_arg, to_value, Ca
 use crate::services::mcp::status;
 use crate::services::ports::HolderKind;
 use crate::services::{
-    ca_bundle, composer_catalog, connections, database, db_profiles, dev_servers, doctor,
+    binaries, ca_bundle, composer_catalog, connections, database, db_profiles, dev_servers, doctor,
     frameworks, localdb_health, logs, mariadb_catalog, msi, node_catalog, php, php_catalog,
-    php_ext_toggle, php_path, ports, postgres_catalog, projects, scaffold,
+    php_ext_toggle, php_path, ports, postgres_catalog, projects, redis, scaffold,
 };
 use crate::utils::error::AppError;
 
@@ -22,7 +22,9 @@ pub const MAX_LOG_LINES: u64 = 300;
 pub const DEFAULT_LOG_LINES: u64 = 100;
 
 /// The runtimes `list_available_versions` knows.
-pub const RUNTIMES: &[&str] = &["php", "mariadb", "node", "postgres", "composer", "localdb"];
+pub const RUNTIMES: &[&str] = &[
+    "php", "mariadb", "node", "postgres", "composer", "localdb", "redis",
+];
 
 pub fn get_status(call: &Call<'_>) -> Result<Value, AppError> {
     to_value(status::summary(call.ctx, call.jobs, call.ctx.mcp.current()))
@@ -137,6 +139,7 @@ pub fn list_available_versions(call: &Call<'_>) -> Result<Value, AppError> {
                 .block_on(composer_catalog::list(false))
                 .and_then(to_value),
             "postgres" => to_value(postgres_catalog::list()),
+            "redis" => to_value(redis_releases()),
             _ => to_value(msi::localdb_releases()),
         };
         out.insert(
@@ -148,6 +151,20 @@ pub fn list_available_versions(call: &Call<'_>) -> Result<Value, AppError> {
         );
     }
     Ok(Value::Object(out))
+}
+
+/// Redis's one pinned build, in the shape the other catalogs list theirs.
+fn redis_releases() -> Vec<Value> {
+    binaries::find(redis::SERVICE_ID)
+        .map(|pkg| {
+            vec![json!({
+                "id": pkg.id,
+                "version": pkg.version,
+                "latest": true,
+                "installed": binaries::is_installed(pkg),
+            })]
+        })
+        .unwrap_or_default()
 }
 
 /// A catalog's releases with what helps choose one, without download URLs

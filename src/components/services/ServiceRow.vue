@@ -234,9 +234,12 @@ async function onRestart() {
   }
 }
 
-/** Whether this service has state a hard kill could damage. Only the
- *  database does — nginx and php-cgi hold nothing worth flushing. */
-const losesStateOnKill = computed(() => props.service.category === 'Database')
+/** Redis keeps its data in memory and writes it out when asked to stop. */
+const isRedis = computed(() => props.service.id === 'redis')
+
+/** Whether this service has state a hard kill could damage: a database, or
+ *  Redis — nginx and php-cgi hold nothing worth flushing. */
+const losesStateOnKill = computed(() => props.service.category === 'Database' || isRedis.value)
 
 async function onForceStop() {
   menuOpen.value = false
@@ -686,8 +689,15 @@ function requestForceStop() {
         Force stop {{ service.name }}?
       </p>
       <p class="mt-1 text-xs text-amber-800 dark:text-amber-300">
-        It won't be given the chance to close its data directory, so the next start has to run crash
-        recovery. Use <strong>Stop</strong> instead unless it's unresponsive.
+        <template v-if="isRedis">
+          It won't be given the chance to save, so whatever changed since its last snapshot (queued
+          jobs, cached values) is lost.
+        </template>
+        <template v-else>
+          It won't be given the chance to close its data directory, so the next start has to run
+          crash recovery.
+        </template>
+        Use <strong>Stop</strong> instead unless it's unresponsive.
       </p>
       <div class="mt-3 flex gap-2">
         <button

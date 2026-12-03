@@ -26,6 +26,7 @@ use super::php_ini;
 use super::php_pool;
 use super::ports;
 use super::postgres;
+use super::redis;
 use super::vhosts;
 use super::{
     Service, ServiceHandle, ServiceInfo, ServiceManager, ServiceStatus, WorkerCount,
@@ -106,6 +107,12 @@ enum Launch {
     /// on until it accepts connections, and asked to shut down rather than
     /// killed.
     Postgres,
+    /// `redis-server --port 6379 --bind 127.0.0.1 --dir data\redis` — the
+    /// store Laravel's queues, cache and Horizon use (see `services::redis`).
+    /// Stateful like a database: waited on until it answers `PING`, and
+    /// asked to `SHUTDOWN SAVE` rather than killed, so its snapshot is
+    /// written first.
+    Redis,
     /// A project's dev server: `cmd.exe /d /s /c "npm run dev -- --port …"`
     /// in the project folder — see `services::dev_servers`. Waited on until
     /// its port answers, like a database, but holds nothing a kill could
@@ -392,6 +399,32 @@ impl ProcessService {
         }
     }
 
+    /// Redis. Optional like Mailpit: listed before it's installed, with an
+    /// Install action on its card.
+    pub fn redis(log_sink: LogSink) -> Result<Self, AppError> {
+        binaries::find(redis::SERVICE_ID)?;
+        Ok(Self {
+            id: redis::SERVICE_ID.to_string(),
+            name: redis::SERVICE_NAME.to_string(),
+            category: "Cache",
+            port: redis::PORT,
+            workers: 1,
+            web_port: None,
+            launch: Launch::Redis,
+            log_sink,
+            crash_sink: no_op_crash_sink(),
+            crashed: AtomicBool::new(false),
+            children: empty_slots(1),
+            sys: Mutex::new(System::new()),
+            cpu_history: Mutex::new(Vec::new()),
+            phase: AtomicU8::new(PHASE_IDLE),
+            output: OutputClock::default(),
+            logs: Logs::new(),
+            spawn_seq: AtomicU64::new(0),
+            start_failure: Mutex::new(None),
+        })
+    }
+
     /// A project's dev server, built from `spec` — see
     /// `ServiceManager::sync_dev_servers`, the only caller.
     pub fn dev_server(spec: &DevSpec, log_sink: LogSink) -> Self {
@@ -447,6 +480,9 @@ impl ProcessService {
                 .map(|pkg| pkg.version.to_string())
                 .unwrap_or_default(),
             Launch::Mailpit => binaries::find("mailpit")
+                .map(|pkg| pkg.version.to_string())
+                .unwrap_or_default(),
+            Launch::Redis => binaries::find(redis::SERVICE_ID)
                 .map(|pkg| pkg.version.to_string())
                 .unwrap_or_default(),
             Launch::Database => db_profiles::active()
@@ -508,15 +544,19 @@ impl ProcessService {
         match self.launch {
             Launch::Nginx => Some("nginx"),
             Launch::Mailpit => Some("mailpit"),
+            Launch::Redis => Some(redis::SERVICE_ID),
             Launch::Postgres => Some(postgres::SERVICE_ID),
             Launch::Php { .. } | Launch::Database | Launch::DevServer(_) => None,
         }
     }
 
-    /// A database: waited on until it accepts connections, and asked to shut
-    /// down cleanly before anything is killed.
+    /// A database, or Redis: waited on until it accepts connections, and
+    /// asked to shut down cleanly before anything is killed.
     fn is_stateful(&self) -> bool {
-        matches!(self.launch, Launch::Database | Launch::Postgres)
+        matches!(
+            self.launch,
+            Launch::Database | Launch::Postgres | Launch::Redis
+        )
     }
 
     fn web_url(&self) -> Option<String> {
@@ -551,6 +591,7 @@ impl ProcessService {
             }
             Launch::Nginx => binaries::exe_path(binaries::find("nginx")?),
             Launch::Mailpit => binaries::exe_path(binaries::find("mailpit")?),
+            Launch::Redis => binaries::exe_path(binaries::find(redis::SERVICE_ID)?),
             // Resolved through the active profile, so a switch to a MySQL
             // profile spawns MySQL's own `mysqld.exe`, not MariaDB's.
             Launch::Database => {
@@ -693,6 +734,41 @@ impl ProcessService {
                     .args(["-c", "listen_addresses=127.0.0.1"]);
                 cmd
             }
+            Launch::Redis => {
+                let dir = runtime_dir(&self.id)?;
+                fs::create_dir_all(&dir).map_err(|e| AppError::ProcessBootstrapFailed {
+                    name: self.name.clone(),
+                    reason: format!("could not create {}: {e}", dir.display()),
+                })?;
+                let mut cmd = Command::new(&exe);
+                // No config file: everything is on the command line, so
+                // there is nothing on disk for a start to overwrite or for
+                // the user to break. Redis's own default snapshot schedule
+                // applies.
+                cmd.arg("--port")
+                    .arg(port.to_string())
+                    // Loopback only, like the databases: no password is
+                    // safe only because nothing off this machine connects.
+                    .args(["--bind", "127.0.0.1"])
+                    .args(["--protected-mode", "yes"])
+                    .arg("--dir")
+                    .arg(&dir)
+                    .args(["--dbfilename", "dump.rdb"])
+                    .args(["--appendonly", "no"])
+                    // Redis's default (10000) needs more file descriptors
+                    // than the MSYS2 runtime allows (3200), and every start
+                    // would log that as a failure before lowering it
+                    // anyway. A thousand clients is far more than a
+                    // machine's projects and Horizon workers open.
+                    .args(["--maxclients", "1000"])
+                    // Empty: to stdout, where the log readers pick it up.
+                    .args(["--logfile", ""]);
+                // Its `msys-*.dll` runtime sits beside the exe.
+                if let Some(bin) = exe.parent() {
+                    cmd.current_dir(bin);
+                }
+                cmd
+            }
             Launch::DevServer(spec) => dev_servers::command(spec)?,
         };
 
@@ -720,6 +796,7 @@ impl ProcessService {
             | Launch::Database
             | Launch::Mailpit
             | Launch::Postgres
+            | Launch::Redis
             | Launch::DevServer(_) => "127.0.0.1",
         }
     }
@@ -1501,6 +1578,9 @@ impl ProcessService {
                 let exe = self.resolved_exe();
                 Box::new(move || exe.as_ref().is_ok_and(|exe| postgres::is_ready(exe, port)))
             }
+            // Listening isn't enough: while it reads `dump.rdb` back in,
+            // every command is answered with `-LOADING`.
+            Launch::Redis => Box::new(move || redis::is_ready(port)),
             _ => Box::new(move || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()),
         }
     }
@@ -1519,6 +1599,7 @@ impl ProcessService {
             // (`postgres::switch_active`).
             Launch::Postgres => postgres::data_dir(&postgres::active_id())
                 .is_ok_and(|dir| postgres::request_shutdown(&exe, &dir)),
+            Launch::Redis => redis::request_shutdown(self.current_port()),
             _ => false,
         }
     }
@@ -1736,6 +1817,7 @@ pub fn real_services(app: AppHandle, logs: Logs) -> ServiceManager {
             "mariadb" => "Database".to_string(),
             "mailpit" => "Mailpit".to_string(),
             postgres::SERVICE_ID => postgres::SERVICE_NAME.to_string(),
+            redis::SERVICE_ID => redis::SERVICE_NAME.to_string(),
             other => match other.strip_prefix("php-") {
                 Some(version) => format!("PHP {version}"),
                 None => other.to_string(),
@@ -1791,7 +1873,13 @@ pub fn real_services(app: AppHandle, logs: Logs) -> ServiceManager {
         // starts and stops through `SqlLocalDB.exe` — see its module docs.
         Arc::new(super::mssql_localdb::LocalDbService),
         Arc::new(
-            ProcessService::postgres(sink)
+            ProcessService::postgres(sink.clone())
+                .with_crash_sink(crash_sink.clone())
+                .with_logs(logs.clone()),
+        ),
+        Arc::new(
+            ProcessService::redis(sink)
+                .expect("redis must be in binaries::MANIFEST")
                 .with_crash_sink(crash_sink)
                 .with_logs(logs.clone()),
         ),
@@ -1852,6 +1940,75 @@ mod tests {
         assert!(ProcessService::php(no_op_sink()).is_ok());
         assert!(ProcessService::mariadb(no_op_sink()).is_ok());
         assert!(ProcessService::mailpit(no_op_sink()).is_ok());
+        assert!(ProcessService::redis(no_op_sink()).is_ok());
+    }
+
+    /// Stateful like a database — waited on until it answers, asked to save
+    /// and shut down rather than killed — on its own port, loopback only,
+    /// and installable from its card.
+    #[test]
+    fn redis_is_stateful_loopback_only_and_its_card_can_install_it() {
+        let service = ProcessService::redis(no_op_sink()).unwrap();
+        let info = service.info();
+        assert_eq!(info.id, redis::SERVICE_ID);
+        assert_eq!(info.name, redis::SERVICE_NAME);
+        assert_eq!(info.category, "Cache");
+        assert_eq!(info.port, redis::PORT);
+        assert_eq!(info.install_id.as_deref(), Some(redis::SERVICE_ID));
+        assert_eq!(info.web_url, None);
+        assert!(service.is_stateful());
+        assert!(!service.restarts_on_crash());
+        assert_eq!(service.bind_addr(), "127.0.0.1");
+    }
+
+    /// The real thing, against the installed Redis: start, a write, a clean
+    /// stop that leaves `dump.rdb` behind, and a start that reads it back.
+    /// On a port of its own, so a Redis or Memurai already on 6379 is left
+    /// alone; `REZURE_HOME` pointed at a scratch folder keeps it out of the
+    /// real home. Run with
+    /// `cargo test --lib services::process::tests::redis_keeps_its_data_across_a_clean_restart -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn redis_keeps_its_data_across_a_clean_restart() {
+        use std::io::Write as _;
+
+        const TEST_PORT: u16 = 16399;
+
+        fn send(args: &[&str]) -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", TEST_PORT)).unwrap();
+            let mut req = format!("*{}\r\n", args.len());
+            for arg in args {
+                req.push_str(&format!("${}\r\n{arg}\r\n", arg.len()));
+            }
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.starts_with('$') && !line.starts_with("$-1") {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            line.trim_end().to_string()
+        }
+
+        let mut service =
+            ProcessService::redis(Arc::new(|line: &LogLine| println!("  | {}", line.text)))
+                .unwrap();
+        service.port = TEST_PORT;
+        assert_eq!(service.start().unwrap().status, ServiceStatus::Running);
+        assert_eq!(send(&["SET", "rezure:test", "kept"]), "+OK");
+        // Horizon runs everything through Lua.
+        assert_eq!(send(&["EVAL", "return 'lua'", "0"]), "lua");
+
+        let dump = runtime_dir(redis::SERVICE_ID).unwrap().join("dump.rdb");
+        let _ = fs::remove_file(&dump);
+        assert_eq!(service.stop().unwrap().status, ServiceStatus::Stopped);
+        assert!(dump.is_file(), "SHUTDOWN SAVE writes the snapshot");
+
+        service.start().unwrap();
+        assert_eq!(send(&["GET", "rezure:test"]), "kept");
+        send(&["DEL", "rezure:test"]);
+        service.stop().unwrap();
     }
 
     /// The real thing, against whichever PostgreSQL is active: bootstrap (on

@@ -57,6 +57,7 @@ pub mod process;
 pub mod progress;
 pub mod project_stack;
 pub mod projects;
+pub mod redis;
 pub mod resolve;
 pub mod runtime;
 pub mod scaffold;

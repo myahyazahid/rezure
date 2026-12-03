@@ -271,6 +271,10 @@ async function toggle(ext: BundledExtension) {
                   </span>
                 </div>
                 <p class="mt-0.5 truncate text-xs text-neutral-500">{{ ext.description }}</p>
+                <!-- Not truncated: it says what the toggle doesn't do. -->
+                <p v-if="ext.note" class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                  {{ ext.note }}
+                </p>
               </div>
 
               <!-- Not in the zip, but one verified download away: the row offers

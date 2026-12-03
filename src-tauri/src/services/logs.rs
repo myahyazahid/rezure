@@ -232,9 +232,10 @@ fn level_of(word: &str) -> Option<Level> {
 
 /// How serious `text` says it is.
 ///
-/// nginx, PHP, the databases and Mailpit all write plain text, so this goes
-/// by content. The level a line declares about itself wins, first match
-/// in this order: `[Warning]`/`[ERROR]` (MariaDB, MySQL) and `[warn]`/
+/// nginx, PHP, the databases, Mailpit and Redis all write plain text, so this
+/// goes by content. The level a line declares about itself wins, first match
+/// in this order: Redis's `#`/`*` mark after its timestamp (see
+/// [`redis_declared`]); `[Warning]`/`[ERROR]` (MariaDB, MySQL) and `[warn]`/
 /// `[error]` (nginx); `PHP Warning:`/`PHP Fatal error:` (PHP);
 /// `WARNING:`/`ERROR:` (PostgreSQL); `level=warn` (Mailpit). MariaDB writes
 /// "[Warning] Aborted connection … (Got an error reading communication
@@ -244,7 +245,8 @@ fn level_of(word: &str) -> Option<Level> {
 /// Moved from the frontend's `logs` store in TahapFND-12, rule for rule, so
 /// the Logs page colours lines exactly as it did.
 pub fn classify(text: &str) -> Level {
-    let declared = bracketed(text)
+    let declared = redis_declared(text)
+        .or_else(|| bracketed(text))
         .or_else(|| php_declared(text))
         .or_else(|| postgres_declared(text))
         .or_else(|| level_field(text));
@@ -347,6 +349,61 @@ fn postgres_declared(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The level a Redis log line declares: `<pid>:<role> <dd Mon yyyy
+/// hh:mm:ss.mmm> <mark> <message>`, where the mark is `.` (debug), `-`
+/// (verbose), `*` (notice) or `#` (warning). Redis has no error level, so a
+/// `#` line that says something failed counts as an error ("Failed opening
+/// the temp RDB file … Permission denied"); any other `#` line is a warning.
+fn redis_declared(text: &str) -> Option<String> {
+    let (pid, rest) = text.split_once(':')?;
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut role = rest.chars();
+    if !matches!(role.next(), Some('M' | 'C' | 'S' | 'X')) || role.next() != Some(' ') {
+        return None;
+    }
+    // Day, month, year, time, then the mark.
+    let mut fields = role.as_str().splitn(6, ' ');
+    let day = fields.next()?;
+    let month = fields.next()?;
+    let year = fields.next()?;
+    let time = fields.next()?;
+    let mark = fields.next()?;
+    let message = fields.next().unwrap_or_default();
+    let shaped = day.len() == 2
+        && month.len() == 3
+        && year.len() == 4
+        && time.len() == 12
+        && time.as_bytes()[2] == b':';
+    if !shaped {
+        return None;
+    }
+    // `#` lines every start and stop writes, about choices Rezure made on
+    // purpose (no password, on loopback only) or about nothing at all:
+    // counted as warnings, they would bury the ones that matter.
+    const ROUTINE: [&str; 2] = ["does not require authentication", "is now ready to exit"];
+    let level = match mark {
+        "#" if ROUTINE.iter().any(|routine| message.contains(routine)) => "info",
+        "#" => {
+            let lower = message.to_lowercase();
+            // "WARNING: … cannot be enforced" says its own level.
+            let failed = !lower.starts_with("warning")
+                && ["error", "fail", "can't", "cannot", "unable", "fatal"]
+                    .iter()
+                    .any(|word| lower.contains(word));
+            if failed {
+                "error"
+            } else {
+                "warning"
+            }
+        }
+        "*" | "-" | "." => "info",
+        _ => return None,
+    };
+    Some(level.to_string())
 }
 
 /// The value of the first `level=…` field naming a level, any case,
@@ -703,6 +760,15 @@ mod tests {
             ("time=\"2026/11/30 10:00:00\" level=info msg=\"[smtpd] starting on [::]:1025\"", Level::Info),
             ("time=\"2026/11/30 10:00:00\" level=warning msg=\"error parsing message\"", Level::Warn),
             ("time=\"2026/11/30 10:00:00\" level=error msg=\"listen tcp: bind\"", Level::Error),
+            // Redis
+            ("12345:M 03 Dec 2026 10:00:00.123 * Ready to accept connections tcp", Level::Info),
+            ("12345:C 03 Dec 2026 10:00:00.120 # Warning: no config file specified, using the default config.", Level::Warn),
+            ("12345:M 03 Dec 2026 10:00:00.123 # WARNING: The TCP backlog setting of 511 cannot be enforced", Level::Warn),
+            ("12345:M 03 Dec 2026 10:00:01.000 # Failed opening the temp RDB file temp-12345.rdb (in server root dir C:\\rezure\\data\\redis) for saving: Permission denied", Level::Error),
+            ("12345:M 03 Dec 2026 10:00:02.000 * Background saving error handled by retry", Level::Info),
+            ("12345:M 03 Dec 2026 10:00:02.000 - Accepted 127.0.0.1:50000", Level::Info),
+            ("701:M 03 Dec 2026 23:00:36.141 # WARNING: Redis does not require authentication. Redis will accept connections from any local client.", Level::Info),
+            ("701:M 03 Dec 2026 23:00:36.350 # Redis is now ready to exit, bye bye...", Level::Info),
             // Nothing declared: the plain search.
             ("Error: Cannot find module 'vite'", Level::Error),
             ("npm WARN deprecated inflight@1.0.6", Level::Warn),

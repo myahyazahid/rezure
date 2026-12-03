@@ -215,6 +215,59 @@ async function fixPostgres(step: 'driver' | 'install' | 'start') {
   }
 }
 
+const redis = computed(() => result.value?.redis ?? null)
+
+/** Laravel's default `phpredis` client is chosen and PHP can't load it —
+ *  "Class "Redis" not found" on the first queued job. */
+const redisNeedsExtension = computed(
+  () =>
+    !!redis.value &&
+    redis.value.client.toLowerCase() === 'phpredis' &&
+    !redis.value.extensionLoaded,
+)
+
+/** Everything a request needs to reach Rezure's Redis is in place. */
+const redisReady = computed(
+  () =>
+    !!redis.value &&
+    redis.value.hostReachable &&
+    redis.value.portMatches &&
+    redis.value.redisRunning &&
+    !redisNeedsExtension.value,
+)
+
+const redisBusy = ref(false)
+const redisError = ref<string | null>(null)
+
+/** Installs or starts Redis, or gets PHP's `redis` extension loaded —
+ *  whichever the row asked for — then re-checks against what's there. The
+ *  extension is downloaded when it isn't on disk yet, and only switched on
+ *  when it is. */
+async function fixRedis(step: 'extension' | 'install' | 'start') {
+  redisBusy.value = true
+  redisError.value = null
+  try {
+    if (step === 'extension') {
+      const phpVersion = result.value?.phpVersion
+      if (!phpVersion) return
+      const ok = installable('redis')
+        ? await phpStore.installExtension('redis', phpVersion)
+        : await phpStore.setBundledExtension(phpVersion, 'redis', true)
+      if (!ok) return
+      justInstalled.value = [...justInstalled.value, 'redis']
+    } else if (step === 'install') {
+      await binariesStore.install('redis')
+    } else {
+      await servicesStore.start('redis')
+    }
+    await recheck()
+  } catch (e) {
+    redisError.value = typeof e === 'string' ? e : 'Redis could not be set up.'
+  } finally {
+    redisBusy.value = false
+  }
+}
+
 async function install(name: string) {
   const phpVersion = result.value?.phpVersion
   if (!phpVersion) return
@@ -242,7 +295,7 @@ async function install(name: string) {
         Every <code class="font-mono">ext-*</code> in this project's
         <code class="font-mono">composer.json</code>, checked against the PHP that serves it -
         whether that PHP can make HTTPS calls, where the project's mail goes, and, for a project on
-        SQL Server or PostgreSQL, whether it can connect.
+        SQL Server, PostgreSQL or Redis, whether it can connect.
       </p>
 
       <p v-if="loading" class="mt-5 text-sm text-neutral-500">Asking PHP…</p>
@@ -584,6 +637,99 @@ async function install(name: string) {
           </template>
         </div>
         <p v-if="pgError" class="mt-2 text-xs text-red-600 dark:text-red-400">{{ pgError }}</p>
+      </div>
+
+      <!-- Redis: only when the .env puts queues, cache or sessions there, or
+           composer.json requires Horizon. The server and PHP's client are
+           separate things, and either one missing breaks the project. -->
+      <div v-if="redis && !store.doctorError" class="glass-divider mt-5 border-t pt-4">
+        <p
+          v-if="redisReady"
+          class="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-300"
+        >
+          <span
+            class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400"
+            >✓</span
+          >
+          Redis is running, and this project reaches it at
+          <code class="font-mono">127.0.0.1:{{ redis.port }}</code
+          >.
+        </p>
+
+        <div v-else class="flex flex-col gap-2">
+          <p class="text-xs text-neutral-500">
+            Uses Redis for
+            <code class="font-mono">{{ redis.usedBy.join(', ') }}</code
+            >.
+          </p>
+          <div
+            v-if="!redis.redisInstalled"
+            class="rounded-xl bg-amber-100/50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            This project needs a Redis server, but Redis isn't installed. Until it runs, queued
+            jobs, the cache and Horizon can't connect.
+            <button
+              type="button"
+              class="glass-btn mt-2 block rounded-full px-3 py-1 text-xs font-semibold text-amber-900 transition disabled:opacity-50 dark:text-amber-200"
+              :disabled="redisBusy || binariesStore.isInstalling('redis')"
+              @click="fixRedis('install')"
+            >
+              {{ binariesStore.isInstalling('redis') ? 'Installing…' : 'Install Redis' }}
+            </button>
+          </div>
+          <div
+            v-else-if="!redis.redisRunning"
+            class="rounded-xl bg-amber-100/50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            Redis isn't running, so queued jobs, the cache and Horizon can't connect.
+            <button
+              type="button"
+              class="glass-btn mt-2 block rounded-full px-3 py-1 text-xs font-semibold text-amber-900 transition disabled:opacity-50 dark:text-amber-200"
+              :disabled="redisBusy"
+              @click="fixRedis('start')"
+            >
+              {{ redisBusy ? 'Starting…' : 'Start Redis' }}
+            </button>
+          </div>
+          <div
+            v-if="!redis.hostReachable"
+            class="rounded-xl bg-amber-100/50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            <code class="font-mono">REDIS_HOST={{ redis.host }}</code> is Laravel Sail's Docker
+            hostname, which doesn't resolve outside Docker. Set
+            <code class="font-mono">REDIS_HOST=127.0.0.1</code> in
+            <code class="font-mono">.env</code>.
+          </div>
+          <div
+            v-if="!redis.portMatches"
+            class="rounded-xl bg-amber-100/50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            <code class="font-mono">REDIS_PORT={{ redis.port }}</code
+            >, but Rezure's Redis listens on 6379. Set
+            <code class="font-mono">REDIS_PORT=6379</code> in <code class="font-mono">.env</code>.
+          </div>
+          <div
+            v-if="redisNeedsExtension"
+            class="rounded-xl bg-amber-100/50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            PHP {{ result?.phpVersion }} doesn't load the <code class="font-mono">redis</code>
+            extension, which Laravel's default
+            <code class="font-mono">REDIS_CLIENT=phpredis</code> needs, so it fails with "Class
+            "Redis" not found". Or set <code class="font-mono">REDIS_CLIENT=predis</code> and
+            require <code class="font-mono">predis/predis</code> instead.
+            <button
+              type="button"
+              class="glass-btn mt-2 block rounded-full px-3 py-1 text-xs font-semibold text-amber-900 transition disabled:opacity-50 dark:text-amber-200"
+              :disabled="redisBusy || phpStore.installingExtension !== null"
+              @click="fixRedis('extension')"
+            >
+              {{ installable('redis') ? 'Install redis extension' : 'Turn on redis' }}
+            </button>
+          </div>
+        </div>
+        <p v-if="redisError" class="mt-2 text-xs text-red-600 dark:text-red-400">
+          {{ redisError }}
+        </p>
       </div>
 
       <!-- HTTPS: independent of composer.json, so shown for every project

@@ -11,9 +11,10 @@ How it all works, and what not to touch: `C:\rezure\docs\how-rezure-works.md`. R
 - **Database:** MySQL 8.4.3 on `127.0.0.1:3306`, an adopted data folder, so its own users and passwords apply (Laragon and XAMPP default to `root` with an empty password) (profile "Laragon 8.4.3").
 - **SQL Server:** LocalDB, instance `(localdb)\Rezure`, Windows Authentication (empty `DB_USERNAME`/`DB_PASSWORD`). Laravel: `DB_CONNECTION=sqlsrv`, `DB_HOST='(localdb)\Rezure'`, and `DB_PORT=` left empty. Tools that need TCP: `127.0.0.1,14330`, login `rezure`, no password, encryption off.
 - **PostgreSQL:** 18.6 on `127.0.0.1:5432`, superusers `postgres` and `root`, no password (trust). Laravel: `DB_CONNECTION=pgsql`, `DB_PORT=5432`. Each major version keeps its own databases, in `C:\rezure\data\postgres\<major>\`.
+- **Redis:** 8.12.0 on `127.0.0.1:6379`, no password. Laravel's defaults (`REDIS_HOST=127.0.0.1`, `REDIS_PORT=6379`) connect as they are; `REDIS_CLIENT=phpredis` needs PHP's `redis` extension on.
 - **Web:** Nginx on port 80, plain HTTP. Each project is `http://<name>.test`.
 - **Mail:** Mailpit, SMTP `127.0.0.1:1025`, inbox `http://127.0.0.1:8025`.
-- Services may be stopped. Rezure starts them only when the user asks. Check with `Get-Process nginx, php-cgi, mysqld, mailpit -ErrorAction SilentlyContinue`.
+- Services may be stopped. Rezure starts them only when the user asks. Check with `Get-Process nginx, php-cgi, mysqld, mailpit, redis-server -ErrorAction SilentlyContinue`.
 - **MCP:** on, Auto (safe). If your AI app has Rezure's MCP server (`rezure`) connected, use its tools (`get_status`, `read_log`, `list_projects`, ...) instead of guessing from the filesystem: they can also start and stop services, switch and install versions and create projects; anything that can't be undone asks the user first.
 
 ## Projects
@@ -28,7 +29,7 @@ How it all works, and what not to touch: `C:\rezure\docs\how-rezure-works.md`. R
 
 ## Rules
 
-- Start, stop and restart services, switch PHP versions and sync the hosts file **from the Rezure app**, or with Rezure's MCP tools when your AI app has them. Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe` or `mailpit.exe` yourself.
+- Start, stop and restart services, switch PHP versions and sync the hosts file **from the Rezure app**, or with Rezure's MCP tools when your AI app has them. Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe`, `mailpit.exe` or `redis-server.exe` yourself.
 - PHP settings go in `C:\rezure\etc\php\conf.d\*.ini`. Everything under `C:\rezure\data\` is regenerated, so edits there don't last.
 - Run `php artisan`, `composer` and `npm` from the terminal a project card opens, which has that project's PHP and Node first on `PATH`. Elsewhere, check `where php` first.
 - A project's framework decides the folder Nginx serves (the table above). If it's wrong, the user changes it from the framework badge on the Projects page. A framework Rezure doesn't recognise can be added to `C:\rezure\etc\frameworks.json` (format in the guide), then **Reload** on the Projects page.

@@ -27,7 +27,9 @@ use crate::db::projects::{ProjectInfo, ProjectKind};
 use crate::services::ctx::Ctx;
 use crate::services::frameworks::ServeProfile;
 use crate::services::mcp::Level;
-use crate::services::{db_profiles, mcp, mssql_localdb, php, php_pool, postgres, projects};
+use crate::services::{
+    binaries, db_profiles, mcp, mssql_localdb, php, php_pool, postgres, projects, redis,
+};
 use crate::utils::error::AppError;
 use crate::utils::paths;
 
@@ -55,6 +57,8 @@ struct MachineState {
     localdb: bool,
     /// The active PostgreSQL version, when one is installed.
     postgres: Option<String>,
+    /// The Redis version, when it's installed.
+    redis: Option<String>,
     /// The MCP access level (v3.9): whether an AI app may have Rezure's own
     /// tools, so an agent that only reads files knows to look for them.
     mcp: Level,
@@ -154,6 +158,10 @@ fn gather(ctx: &Ctx, app_version: &str, home: &Path) -> MachineState {
         }),
         localdb: mssql_localdb::is_installed(),
         postgres: Some(postgres::active_id()).filter(|version| !version.is_empty()),
+        redis: binaries::find(redis::SERVICE_ID)
+            .ok()
+            .filter(|pkg| binaries::is_installed(pkg))
+            .map(|pkg| pkg.version.to_string()),
         mcp: mcp::level(ctx),
     }
 }
@@ -253,11 +261,20 @@ fn render_agents_md(state: &MachineState) -> String {
             postgres::PORT,
         ));
     }
+    if let Some(version) = &state.redis {
+        out.push_str(&format!(
+            "- **Redis:** {version} on `127.0.0.1:{}`, no password. Laravel's defaults \
+             (`REDIS_HOST=127.0.0.1`, `REDIS_PORT={}`) connect as they are; \
+             `REDIS_CLIENT=phpredis` needs PHP's `redis` extension on.\n",
+            redis::PORT,
+            redis::PORT,
+        ));
+    }
     out.push_str(
         "- **Web:** Nginx on port 80, plain HTTP. Each project is `http://<name>.test`.\n\
          - **Mail:** Mailpit, SMTP `127.0.0.1:1025`, inbox `http://127.0.0.1:8025`.\n\
          - Services may be stopped. Rezure starts them only when the user asks. Check with \
-         `Get-Process nginx, php-cgi, mysqld, mailpit -ErrorAction SilentlyContinue`.\n",
+         `Get-Process nginx, php-cgi, mysqld, mailpit, redis-server -ErrorAction SilentlyContinue`.\n",
     );
     out.push_str(&mcp_line(state.mcp));
 
@@ -312,8 +329,8 @@ fn render_agents_md(state: &MachineState) -> String {
         "\n## Rules\n\n\
          - Start, stop and restart services, switch PHP versions and sync the hosts file \
          **from the Rezure app**, or with Rezure's MCP tools when your AI app has them. \
-         Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe` or \
-         `mailpit.exe` yourself.\n\
+         Don't launch or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`, `postgres.exe`, \
+         `mailpit.exe` or `redis-server.exe` yourself.\n\
          - PHP settings go in `{home}\\etc\\php\\conf.d\\*.ini`. Everything under \
          `{home}\\data\\` is regenerated, so edits there don't last.\n\
          - Run `php artisan`, `composer` and `npm` from the terminal a project card opens, \
@@ -469,6 +486,7 @@ mod tests {
             }),
             localdb: false,
             postgres: None,
+            redis: None,
             mcp: Level::Off,
             projects,
         }
@@ -738,6 +756,7 @@ mod tests {
         });
         machine.localdb = true;
         machine.postgres = Some("18.6".to_string());
+        machine.redis = Some("8.12.0".to_string());
         machine.mcp = Level::Manage;
 
         crate::utils::snapshot::assert_snapshot("agents_md.md", &render_agents_md(&machine));

@@ -145,7 +145,7 @@ pub static REGISTRY: &[ToolDef] = &[
         name: "get_status",
         title: "Rezure status",
         description: "Start here before troubleshooting. What's going on in Rezure right now: \
-                      each service (nginx, php, mariadb/mysql, postgres, sqlserver, mailpit...) \
+                      each service (nginx, php, mariadb/mysql, postgres, sqlserver, mailpit, redis...) \
                       with its status, version, port and who is operating it at the moment; the \
                       active PHP, Node, Composer and PostgreSQL versions; the active database \
                       profile; running dev servers; shared projects; running MCP jobs; and notes \
@@ -218,7 +218,8 @@ pub static REGISTRY: &[ToolDef] = &[
         name: "list_available_versions",
         title: "Versions to install",
         description: "The versions Rezure can install, each marked installed or not and latest \
-                      or not: PHP, MariaDB, Node.js, PostgreSQL, Composer and SQL Server LocalDB. \
+                      or not: PHP, MariaDB, Node.js, PostgreSQL, Composer, SQL Server LocalDB \
+                      and Redis. \
                       Pass `runtime` for one; without it, all (slower: fetched from the \
                       projects' sites on first use, then cached).",
         meta: ToolMeta::read().idempotent().open_world(),
@@ -323,7 +324,7 @@ pub static REGISTRY: &[ToolDef] = &[
         name: "read_log",
         title: "Read a log",
         description: "The last lines of a log Rezure keeps: a service's output (nginx, php, \
-                      mariadb/mysql, postgres, mailpit...), nginx/error.log, \
+                      mariadb/mysql, postgres, mailpit, redis...), nginx/error.log, \
                       sqlserver/error.log, or a project's dev server (pass `project`). Each line \
                       has a level; pass `level` (warn or error) to see only those. Read logs \
                       here, not from disk.",

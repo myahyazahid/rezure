@@ -340,6 +340,24 @@ fn list_available_versions_refuses_an_unknown_runtime() {
     assert!(err.contains("ruby") && err.contains("php"), "{err}");
 }
 
+/// Redis has one pinned build: asking for another is refused before
+/// anything is downloaded, naming the one there is.
+#[test]
+fn install_version_offers_redis_as_its_one_pinned_build() {
+    let r = rig();
+    let pinned = crate::services::binaries::find(crate::services::redis::SERVICE_ID)
+        .unwrap()
+        .version;
+    let err = r
+        .call(
+            "install_version",
+            json!({ "runtime": "redis", "version": "7.2.4" }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("7.2.4") && err.contains(pinned), "{err}");
+}
+
 #[test]
 fn inspect_db_dir_needs_a_path() {
     let r = rig();
@@ -601,6 +619,40 @@ fn the_service_tools_act_as_the_ai_app_and_answer_with_the_state_after() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("apache") && err.contains("nginx"), "{err}");
+}
+
+/// Redis is one more service to the tools: started and stopped by id
+/// through the same resolver, with nothing special in the MCP layer.
+#[test]
+fn redis_is_started_and_stopped_like_any_other_service() {
+    let services: Vec<ServiceHandle> = vec![Arc::new(FakeService {
+        id: "redis",
+        category: "Cache",
+        running: AtomicBool::new(false),
+    })];
+    let hosting = Arc::new(FakeHosting::with(Vec::new()));
+    let (ctx, _) = Ctx::for_test(ServiceManager::new(services));
+    let r = Rig {
+        ctx: ctx.with_hosting(hosting.clone()),
+        hosting,
+        jobs: Jobs::new(),
+    };
+
+    let started = r
+        .call("start_service", json!({ "service": "redis" }))
+        .unwrap();
+    assert_eq!(started["service"]["status"], "running");
+    assert_eq!(
+        (
+            last_entry(&r.ctx).action.as_str(),
+            last_entry(&r.ctx).target.as_str()
+        ),
+        ("start", "redis")
+    );
+    let stopped = r
+        .call("stop_service", json!({ "service": "redis" }))
+        .unwrap();
+    assert_eq!(stopped["service"]["status"], "stopped");
 }
 
 /// Nginx, PHP (stopped) and the database, serving two projects.

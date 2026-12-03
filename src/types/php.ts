@@ -78,6 +78,30 @@ export interface ProjectDiagnosis {
   sqlServer: SqlServerSetup | null
   /** The project's `.env` says `DB_CONNECTION=pgsql`. Null otherwise. */
   postgres: PostgresSetup | null
+  /** The project queues, caches or keeps sessions in Redis on this machine,
+   *  or requires Horizon. Null otherwise. */
+  redis: RedisSetup | null
+}
+
+/** A project's Redis settings, checked against Rezure's own server —
+ *  mirrors `services::doctor::RedisSetup`. */
+export interface RedisSetup {
+  /** What says it uses Redis: `.env` keys set to `redis`, and
+   *  `laravel/horizon` when composer.json requires it. */
+  usedBy: string[]
+  /** `REDIS_HOST` as written, or Laravel's default. */
+  host: string
+  /** False for `redis`, Laravel Sail's Docker hostname. */
+  hostReachable: boolean
+  /** `REDIS_PORT`, or Laravel's default 6379. */
+  port: number
+  portMatches: boolean
+  /** `REDIS_CLIENT`, or Laravel's default `phpredis`. */
+  client: string
+  /** PHP's `redis` extension is loaded (only `phpredis` needs it). */
+  extensionLoaded: boolean
+  redisInstalled: boolean
+  redisRunning: boolean
 }
 
 /** A project's PostgreSQL settings, checked against Rezure's own server —
@@ -192,6 +216,9 @@ export interface BundledExtension {
   debugOnly: boolean
   /** The DLL isn't in this version's ext/ build at all. */
   available: boolean
+  /** What turning it on doesn't do, shown in full under the row (`redis`:
+   *  only the client, no server). `null` for almost every extension. */
+  note: string | null
 }
 
 /** What `set_bundled_php_extension` left behind. */

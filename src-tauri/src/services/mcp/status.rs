@@ -16,7 +16,7 @@ use crate::services::ops_lock::being;
 use crate::services::progress::Status as Progress;
 use crate::services::share::{self, ActiveShare};
 use crate::services::{
-    composer, db_profiles, dev_servers, lifecycle, node, php, postgres, projects,
+    composer, db_profiles, dev_servers, doctor, lifecycle, node, php, postgres, projects, redis,
 };
 use crate::services::{ServiceInfo, ServiceStatus};
 use crate::utils::error::AppError;
@@ -183,6 +183,38 @@ pub fn serving_notes(ctx: &Ctx) -> Vec<String> {
     Vec::new()
 }
 
+/// The projects that need Redis when it isn't running, in words: their
+/// queued jobs, cache and Horizon fail with "Connection refused", which
+/// reads like a bug in the project. `None` when Redis runs, or when no
+/// project uses it (`doctor::project_uses_redis`).
+fn redis_note(ctx: &Ctx) -> Option<String> {
+    let info = ctx.services.find(redis::SERVICE_ID).ok()?.info();
+    if info.installed && info.status == ServiceStatus::Running {
+        return None;
+    }
+    let needing: Vec<String> = projects::list(ctx)
+        .ok()?
+        .into_iter()
+        .filter(|project| !project.missing)
+        .filter(|project| doctor::project_uses_redis(std::path::Path::new(&project.path)))
+        .map(|project| project.name)
+        .collect();
+    let named = match needing.as_slice() {
+        [] => return None,
+        [one] => format!("project {one} uses"),
+        [first, rest @ ..] => format!("projects {first} and {} more use", rest.len()),
+    };
+    let fix = if info.installed {
+        "start_service redis"
+    } else {
+        "install_version redis, then start_service redis"
+    };
+    Some(format!(
+        "Redis isn't running, and {named} it (queues, cache, sessions or Horizon): its queued \
+         jobs, cache and Horizon fail to connect until Redis is started ({fix})."
+    ))
+}
+
 /// Where the projects Rezure serves open, at most [`MAX_URLS`].
 fn project_urls(ctx: &Ctx) -> Result<ProjectUrls, AppError> {
     let urls: Vec<String> = projects::list(ctx)?
@@ -277,7 +309,10 @@ pub fn summary(ctx: &Ctx, jobs: &Jobs, level: Level) -> Summary {
             version: profile.version,
             port: profile.port,
         }),
-        notes: serving_notes(ctx),
+        notes: serving_notes(ctx)
+            .into_iter()
+            .chain(redis_note(ctx))
+            .collect(),
         running_dev_servers,
         shares: share::active(),
         jobs: running,

@@ -291,6 +291,12 @@ Tidak ada — sepenuhnya perubahan internal `rezureapp`, sama seperti Fase 4.1/4
 
 ## Fase 4.6 — Redis Support
 
+> **Dimajukan ke v3.9.1** (2026-12-03, atas permintaan maintainer, dipicu feedback klien soal
+> Horizon). Server Redis sebagai service dikerjakan di
+> `docs/v3/rezure-app-v3.9.1-phases-tasks.md` (TahapRDS-01 sampai 10), termasuk keputusan
+> binary-nya: build `redis-windows/redis-windows`. Yang tetap di v4 hanya **mini Redis viewer**
+> (task opsional terakhir di bawah). Task lain di bawah dibiarkan sebagai catatan sejarah.
+
 **Sama seperti Fase 4.3/4.4/4.5** — bukan riset arsitektur, task-nya sudah siap kerja langsung.
 Dipindah ke v4 dari v3.5 (bekas Fase 3.5.2) atas permintaan maintainer.
 
@@ -782,9 +788,9 @@ Tidak ada — sepenuhnya perubahan internal `rezureapp`.
 - **Fase 4.5** — belum dikerjakan, task-nya sudah siap (dipindah apa adanya dari v3 Fase 3.3).
   Prasyaratnya (mapping project↔PHP lewat `services::php_pool`) sudah ada duluan lewat v3 Fase 3.11
   — tinggal dikonsolidasi jadi satu view, bukan dibangun dari nol.
-- **Fase 4.6** — belum dikerjakan, task-nya sudah siap (dipindah apa adanya dari v3.5 Fase 3.5.2).
-  Satu open question belum diputuskan sebelum implementasi bisa mulai: binary Redis Windows mana
-  yang mau dipakai, karena Redis resmi sudah tidak menerbitkan build Windows sendiri.
+- **Fase 4.6** — dimajukan ke v3.9.1 (`docs/v3/rezure-app-v3.9.1-phases-tasks.md`). Open
+  question binary-nya diputuskan di sana: `redis-windows/redis-windows`. Yang tersisa di v4 hanya
+  mini Redis viewer.
 - **Fase 4.7** — belum ada task checklist resmi, sama seperti Fase 4.1 (dipindah dari open question
   di v3 Fase 3.10). Rekomendasi sudah ada (opsi b: tabel pinned beberapa versi, pola `php_ext.rs`)
   — tinggal dikonfirmasi maintainer, baru ditulis jadi task list.

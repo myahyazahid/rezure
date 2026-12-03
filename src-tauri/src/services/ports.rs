@@ -475,6 +475,14 @@ pub fn advice_for(holder: &PortHolder) -> Option<String> {
         (HolderKind::System, _) => "Windows itself holds it: stop IIS or the World Wide Web \
                                     Publishing service yourself, or use another port"
             .to_string(),
+        // WSL 2 forwards a Linux server's port to Windows through this
+        // relay: closing it does nothing, the server is inside the distro.
+        // Redis (6379) is the usual one, installed there before Rezure ran it.
+        _ if holder.name.eq_ignore_ascii_case("wslrelay.exe") => {
+            "WSL forwards it from a server running in Linux: stop that server inside the \
+             distro (for Redis, `sudo service redis-server stop`), or use another port"
+                .to_string()
+        }
         _ => {
             "Rezure doesn't stop other programs: close it yourself, or use another port".to_string()
         }
@@ -677,6 +685,12 @@ mod tests {
         );
         let foreign = advice_for(&holder(HolderKind::Foreign, None)).unwrap();
         assert!(foreign.contains("close it yourself"), "{foreign}");
+        let wsl = advice_for(&PortHolder {
+            name: "wslrelay.exe".to_string(),
+            ..holder(HolderKind::Foreign, None)
+        })
+        .unwrap();
+        assert!(wsl.contains("inside the distro"), "{wsl}");
         assert_eq!(advice_for(&holder(HolderKind::Rezure, None)), None);
     }
 

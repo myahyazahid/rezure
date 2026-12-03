@@ -223,6 +223,12 @@ cannot be loaded by 8.5. Run the check again after a switch.
 
 Currently installable: **redis 6.3.0**, for PHP 7.4 through 8.5 (NTS x64).
 
+**`redis` is only PHP's client, not a Redis server.** Turning it on lets PHP talk to a Redis
+server; it doesn't start one. The server is its own service, **Redis**, on the Services page
+(install it from its card, then Start): it listens on `127.0.0.1:6379` with no password, which
+Laravel's `.env` defaults already match. See [Redis](redis.md). Without a running server, Laravel
+queues, cache and `php artisan horizon` can't connect.
+
 ---
 
 ## Making it system-wide (on by default)

@@ -1,6 +1,6 @@
 //! On-demand portable binary downloader.
 //!
-//! Per `CLAUDE.md`, portable service binaries (Nginx, PHP, MariaDB, Mailpit) are never
+//! Per `CLAUDE.md`, portable service binaries (Nginx, PHP, MariaDB, Mailpit, Redis) are never
 //! committed to git — they're fetched from each project's official
 //! distribution on first use, checksum-verified, and cached under the user's
 //! local app data directory. Every entry in [`MANIFEST`] is a real, currently
@@ -113,6 +113,25 @@ pub const MANIFEST: &[BinaryPackage] = &[
             "https://github.com/axllent/mailpit/releases/download/v1.31.3/mailpit-windows-amd64.zip",
         sha256: "863e9502d4e0f14a78c0f91c5091797b1c7b7b7e3fc7e5eab62e5770ce44b76e",
         exe_relative_path: "mailpit.exe",
+    },
+    // Redis has no official Windows build. This is the `redis-windows`
+    // project's (github.com/redis-windows/redis-windows, Apache-2.0
+    // packaging, built in GitHub Actions): real Redis compiled against MSYS2,
+    // with its runtime DLLs beside the exe, so nothing is installed. The
+    // MSYS2 flavour without `-with-Service`: Rezure runs the process itself.
+    // Verified on 2026-12-03: the checksum is the digest GitHub publishes for
+    // the asset, and the download matched it; `PING`, a Lua `EVAL` (Laravel
+    // queues and Horizon run Lua) and `SHUTDOWN SAVE` worked with `--dir` in
+    // a folder whose name has spaces and dashes.
+    BinaryPackage {
+        id: "redis",
+        family: "redis",
+        name: "Redis",
+        version: "8.12.0",
+        download_url:
+            "https://github.com/redis-windows/redis-windows/releases/download/8.12.0/Redis-8.12.0-Windows-x64-msys2.zip",
+        sha256: "867e67057399f016ca836379cfffba4f7ba6aeb410227f85c465071235f83140",
+        exe_relative_path: "Redis-8.12.0-Windows-x64-msys2/redis-server.exe",
     },
 ];
 

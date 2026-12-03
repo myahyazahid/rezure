@@ -24,6 +24,7 @@ they serve the projects.** Rezure's projects are served by Rezure. See
 | Mailpit | `mailpit.exe` | SMTP `127.0.0.1:1025`, web inbox `http://127.0.0.1:8025` |
 | SQL Server LocalDB (optional) | `sqlservr.exe`, run by LocalDB itself | A named pipe, addressed as `(localdb)\Rezure`; Rezure also relays `127.0.0.1:14330` to it |
 | PostgreSQL (optional) | `postgres.exe` (one process per connection) | `127.0.0.1:5432` |
+| Redis (optional) | `redis-server.exe` | `127.0.0.1:6379`, no password |
 
 - Services are started and stopped **from the Rezure app** (Services page: Start
   all / Stop all / Restart all, or each service's own button). Rezure starts
@@ -35,7 +36,7 @@ they serve the projects.** Rezure's projects are served by Rezure. See
   file (`{{home}}\data\<service>\service.pid`) and regenerates their config
   before each start. A process started by hand won't have that config.
 - To check what's running without the app:
-  `Get-Process nginx, php-cgi, mysqld, mailpit, postgres -ErrorAction SilentlyContinue`.
+  `Get-Process nginx, php-cgi, mysqld, mailpit, postgres, redis-server -ErrorAction SilentlyContinue`.
 - PHP is restarted automatically if it crashes (with backoff; it gives up after 5
   crashes in 5 minutes). Nginx and the database are not.
 - If a port is taken by another program (IIS or Laragon on 80, another MySQL on
@@ -47,7 +48,7 @@ they serve the projects.** Rezure's projects are served by Rezure. See
 | Path | What it is |
 |---|---|
 | `{{home}}\www\` | Projects. Each top-level folder is one project. |
-| `{{home}}\bin\<runtime>\<version>\` | Runtimes Rezure downloaded (php, nginx, mariadb, postgres, node, composer, mailpit, cloudflared). |
+| `{{home}}\bin\<runtime>\<version>\` | Runtimes Rezure downloaded (php, nginx, mariadb, postgres, node, composer, mailpit, redis, cloudflared). |
 | `{{home}}\custom\<runtime>\<name>\` | Runtimes added by hand. They're used, but Rezure didn't verify them. |
 | `{{home}}\current\php` | A junction to the active PHP version's folder. |
 | `{{home}}\data\` | Runtime state: generated Nginx and PHP config, the default database's data, PID files. |
@@ -198,7 +199,9 @@ table ("dev server on :4400").
   `post_max_size 64M`, `max_execution_time 300`, `date.timezone UTC`.
 - **Extensions:** on by default (when the build has them): curl, fileinfo, gd,
   intl, mbstring, mysqli, openssl, pdo_mysql, pdo_sqlite, sqlite3, zip, and redis
-  when installed. OPcache is off. Others are turned on or off on the **PHP
+  when installed. **`redis` is only PHP's client.** The server is its own
+  service, Redis, on the Services page (see [Redis](#redis)).
+  OPcache is off. Others are turned on or off on the **PHP
   Extensions** page. Rezure keeps that choice in
   `{{home}}\data\php\<version>\extensions.json` and writes the `extension=` lines
   itself, so don't add them by hand.
@@ -280,6 +283,26 @@ Service id `postgres`, on `127.0.0.1:5432`. Portable builds from EDB under
   "could not find driver".
 - A PostgreSQL on another machine is a connection on the Databases page.
 
+## Redis
+
+Redis is an optional service: install it from its card on the Services page,
+then start it like the others. It listens on `127.0.0.1:6379` with no password,
+and keeps its data in `{{home}}\data\redis\dump.rdb`: stopping the service saves
+it first, so queued jobs and cached values survive a restart. Lua scripting
+(`EVAL`) works, which Laravel Horizon needs.
+
+- Laravel's `.env` defaults already match: `REDIS_HOST=127.0.0.1`,
+  `REDIS_PASSWORD=null`, `REDIS_PORT=6379`.
+- `REDIS_CLIENT=phpredis` (Laravel's default) needs the PHP `redis` extension on
+  (PHP Extensions page); `REDIS_CLIENT=predis` needs only the `predis/predis`
+  Composer package.
+- `REDIS_HOST=redis` (Laravel Sail's default) doesn't resolve outside Docker.
+  Use `127.0.0.1`.
+- `redis-cli.exe` is in the same folder as `redis-server.exe`
+  (`{{home}}\bin\redis\<version>\Redis-<version>-Windows-x64-msys2\`), for looking at keys.
+- If something else already holds 6379 (Memurai, a Redis started by hand, or one
+  in WSL), the Redis service won't start; the Services page names the program.
+
 ## Mail (Mailpit)
 
 Mailpit catches every message sent to it. Nothing reaches a real inbox. Messages
@@ -300,6 +323,11 @@ DB_PASSWORD=               # empty on Rezure's own data folder
 MAIL_MAILER=smtp
 MAIL_HOST=127.0.0.1
 MAIL_PORT=1025
+
+# Only when the project uses Redis (queues, cache, sessions, Horizon):
+REDIS_HOST=127.0.0.1
+REDIS_PASSWORD=null
+REDIS_PORT=6379
 ```
 
 `MAIL_HOST=mailpit` (Laravel Sail's default) doesn't resolve outside Docker. Use
@@ -420,7 +448,8 @@ Without MCP, everything below still applies: the user does it in the Rezure app.
   only when the user clicks **Reload** (see
   [Frameworks and document roots](#frameworks-and-document-roots)).
 - Don't start, stop or kill `nginx.exe`, `php-cgi.exe`, `mysqld.exe`,
-  `postgres.exe`, `mailpit.exe` or LocalDB's `sqlservr.exe` yourself. Don't run
+  `postgres.exe`, `mailpit.exe`, `redis-server.exe` or LocalDB's `sqlservr.exe`
+  yourself. Don't run
   `pg_ctl` or `initdb` against `{{home}}\data\postgres\`. Don't run `SqlLocalDB` to
   delete or recreate the `Rezure` instance.
 - Don't install or uninstall the ODBC Driver or LocalDB yourself. The app does

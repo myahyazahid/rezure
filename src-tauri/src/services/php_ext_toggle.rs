@@ -167,7 +167,7 @@ pub const CATALOG: &[ExtensionMeta] = &[
         id: "redis",
         label: "Redis",
         category: "Database",
-        description: "Redis client, installed separately via the requirements check - toggled here once its DLL is on disk.",
+        description: "PHP's client for a Redis server (phpredis), for queues, cache and Horizon. Installed separately; toggled here once its DLL is on disk.",
         default_on: true,
         debug_only: false,
         zend_extension: false,
@@ -479,6 +479,25 @@ pub struct ExtensionToggle {
     /// The DLL isn't in this version's `ext/` at all — shown disabled and
     /// greyed out rather than pretending a toggle here would do anything.
     pub available: bool,
+    /// Something turning it on doesn't do, said in full under the row (see
+    /// [`note`]). `None` for almost every extension.
+    pub note: Option<String>,
+}
+
+/// What an extension's toggle doesn't do, when that's easy to get wrong.
+///
+/// `redis` is only PHP's client: a user who turns it on reads that as Redis
+/// being there, then finds nothing listening on 6379 (Horizon exits with
+/// code 1). The server is its own service (`services::redis`, since
+/// 3.9.0), so the row says where to find it.
+pub fn note(id: &str) -> Option<&'static str> {
+    match id {
+        "redis" => Some(
+            "Only PHP's Redis client. The Redis server is its own service: install or start it \
+             on the Services page (127.0.0.1:6379).",
+        ),
+        _ => None,
+    }
 }
 
 pub fn find(id: &str) -> Option<&'static ExtensionMeta> {
@@ -591,6 +610,7 @@ pub fn status_for(php_version: &str) -> Result<Vec<ExtensionToggle>, AppError> {
                 default_on: ext.default_on,
                 debug_only: ext.debug_only,
                 available,
+                note: note(ext.id).map(str::to_string),
             }
         })
         .collect())
@@ -732,6 +752,18 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    /// `redis` says it's only the client and where the server is; an
+    /// ordinary extension has no note.
+    #[test]
+    fn redis_says_it_is_only_the_client() {
+        let redis = note("redis").expect("redis has a note");
+        assert!(redis.contains("client"), "{redis}");
+        assert!(redis.contains("Services page"), "{redis}");
+        assert!(redis.contains("127.0.0.1:6379"), "{redis}");
+        assert_eq!(note("curl"), None);
+        assert!(find("redis").is_some());
     }
 
     /// The whole toggle path against every real PHP install: a toggle writes

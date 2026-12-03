@@ -77,6 +77,14 @@ const mailpitVersions = computed<RuntimeVersionEntry[]>(() =>
     : [],
 )
 
+// Redis too: one pinned build.
+const redis = computed(() => binariesStore.binaries.find((b) => b.id === 'redis') ?? null)
+const redisVersions = computed<RuntimeVersionEntry[]>(() =>
+  redis.value
+    ? [{ id: 'redis', version: redis.value.version, installed: redis.value.installed }]
+    : [],
+)
+
 // MariaDB can have several versions installed (each database profile picks
 // its own compatible build — see `db_profiles::resolve_server_exe`), so
 // there's no single "active" version at this page's level the way PHP has
@@ -321,6 +329,15 @@ const hasPhpConfig = computed(
         :versions="mailpitVersions"
         :installing-id="binariesStore.isInstalling('mailpit') ? 'mailpit' : null"
         :progress="binariesStore.progressFor('mailpit')"
+      />
+      <RuntimeSwitchRow
+        icon="redis"
+        name="Redis"
+        :active-version="redis?.installed ? redis.version : null"
+        :installed-count="redis?.installed ? 1 : 0"
+        :versions="redisVersions"
+        :installing-id="binariesStore.isInstalling('redis') ? 'redis' : null"
+        :progress="binariesStore.progressFor('redis')"
       />
       <RuntimeSwitchRow
         icon="sqlserver"

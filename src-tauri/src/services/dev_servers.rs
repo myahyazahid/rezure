@@ -48,7 +48,9 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use super::dev_server_failure::StartFailure;
 use super::frameworks::{self, PortMode, Registry, ServeProfile};
 use super::logs::{LogLine, LogSink, LogStream, Logs, LOG_EVENT};
-use super::{database, db_profiles, launcher, localdb_bridge, node, php_pool, postgres, process};
+use super::{
+    database, db_profiles, launcher, localdb_bridge, node, php_pool, postgres, process, redis,
+};
 use super::{ports, ServiceInfo, ServiceManager, ServiceStatus};
 use crate::config::dev_servers::{self as config, DevServerConfig, DevServerStore};
 use crate::config::links;
@@ -97,6 +99,7 @@ fn reserved_by_rezure(port: u16) -> Option<&'static str> {
         database::DEFAULT_PORT => Some("the database"),
         postgres::PORT => Some("PostgreSQL"),
         process::MAILPIT_SMTP_PORT | process::MAILPIT_WEB_PORT => Some("Mailpit"),
+        redis::PORT => Some("Redis"),
         localdb_bridge::PORT => Some("SQL Server LocalDB"),
         _ if php.contains(&port) => Some("PHP"),
         _ if db_profiles::active().is_some_and(|profile| profile.port == port) => {
@@ -1619,6 +1622,7 @@ mod tests {
             "mariadb",
             "mailpit",
             "postgres",
+            "redis",
         ] {
             assert!(!is_dev_service(own), "{own}");
         }

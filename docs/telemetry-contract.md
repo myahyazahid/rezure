@@ -89,7 +89,7 @@ AI app took (see "Actions an AI app took"):
   service reports its own version (a project's pinned one), anything else the active PHP.
   Keys for what isn't installed are left out (`services::telemetry::stack_context`).
 
-  Two more keys appear when the runtime is installed, on **every** `service.start` — the
+  More keys appear when the runtime is installed, on **every** `service.start` — the
   same way the MariaDB/MySQL key does, so starting Nginx reports the stack it starts in, not
   only the database being started:
 
@@ -97,6 +97,7 @@ AI app took (see "Actions an AI app took"):
   |---|---|---|
   | `postgres_version` | `"PostgreSQL "` + the active PostgreSQL version | `"PostgreSQL 18.6"` |
   | `sqlserver_version` | the installed SQL Server LocalDB's release, worded by Rezure | `"SQL Server 2022 LocalDB"` |
+  | `redis_version` | `"Redis "` + the installed Redis build (3.9.0+) | `"Redis 8.12.0"` |
 
   `sqlserver_version` is a release (2022), not a build number: it's read from the folder
   LocalDB installed to (`…\Microsoft SQL Server\160\Tools\Binn` → 16 → 2022), which costs no
@@ -104,8 +105,12 @@ AI app took (see "Actions an AI app took"):
   sent as `"SQL Server LocalDB 18"` rather than dropped. Only LocalDB is reported — a SQL
   Server Express/Developer install Rezure merely connects to isn't something it runs.
 
-  Full example, all four runtimes present:
-  `{ "php_version": "8.3.33", "mariadb_version": "MariaDB 11.2.2", "postgres_version": "PostgreSQL 18.6", "sqlserver_version": "SQL Server 2022 LocalDB" }`.
+  Full example, every runtime present:
+  `{ "php_version": "8.3.33", "mariadb_version": "MariaDB 11.2.2", "postgres_version": "PostgreSQL 18.6", "sqlserver_version": "SQL Server 2022 LocalDB", "redis_version": "Redis 8.12.0" }`.
+
+  `redis` is also a service id of its own (3.9.0+), so it can appear as the service of a
+  `service.start` or `service.stop`, and in an `error.report` `ServiceCrashed` context, like
+  `postgres` or `mailpit`.
 
   **Backend compatibility** (checked against `laravel-api`): `EventRequest` validates
   `payload` only as `nullable|array`, `EventController` forwards `$request->validated()`, and

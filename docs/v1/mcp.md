@@ -106,7 +106,7 @@ The AI picks these by itself. You don't have to name them, but you can.
 | `diagnose_project` | What a project needs that isn't there: PHP extensions, mail and database settings in `.env` |
 | `run_doctor` | A whole-machine check: ports and who holds them, HTTPS from PHP, SQL Server LocalDB, PATH, the database profile |
 | `list_php_versions` | Installed PHP versions, their extensions, PATH and CA bundle |
-| `list_available_versions` | Versions Rezure can install (PHP, MariaDB, Node.js, PostgreSQL, Composer, LocalDB) |
+| `list_available_versions` | Versions Rezure can install (PHP, MariaDB, Node.js, PostgreSQL, Composer, LocalDB, Redis) |
 | `list_db_profiles`, `inspect_db_dir` | Database profiles, Laragon/XAMPP data folders found, and what a MySQL folder's `my.ini` points at |
 | `database_info`, `list_db_connections` | The database server and its databases, saved connections (never passwords) |
 | `localdb_health`, `port_holder` | Whether LocalDB can run on this disk; which program holds a port and how to stop it |
