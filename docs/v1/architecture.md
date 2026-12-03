@@ -202,7 +202,7 @@ Rezure (the running app)
 3. **The tool**, off the async runtime (actions block), as `Actor::Mcp { client }`. A tool marked `JobKind::Long`/`Cancellable` runs as a job (`jobs`) whose id is the operation's `operationId`. The call waits up to 5 s (25 s with a `progressToken`, sending `notifications/progress`), then answers with a `jobId` the app polls with `get_job`.
 4. **`changes`**: the activity entries by anyone else since this session's last call (`activity.after(seq)`), so the AI doesn't act on stale state or undo the user. `ServiceBusy` is reworded for the AI ("MySQL is being stopped by the user, in Rezure (for 3s)…").
 5. **`redact`** on the result, errors, resources and prompts: secret-named keys, `.env` lines, connection-string passwords, DSN passwords.
-6. **History**: one row in `mcp_calls` (client, tool, redacted arguments, approval, outcome, duration), kept to the last 1,000. A release build has no logger (§4), so this is the record of what an AI app did. Pipe failures go to `PipeHealth`, which Settings → MCP shows.
+6. **History**: one row in `mcp_calls` (client, tool, redacted arguments, approval, outcome, duration), kept to the last 1,000. A release build has no logger (§4), so this is the record of what an AI app did. Pipe failures go to `PipeHealth`, which the MCP page shows.
 
 **The bridge** (`src-tauri/mcp-bridge`, crate `rezure-mcp`, about 400 KB) depends on neither Tauri nor the app crate. It checks that the pipe's server process (`GetNamedPipeServerProcessId`) is the `rezureapp.exe` installed beside it, then passes bytes, so it never needs an update when tools change. Without a pipe it serves a tiny fallback: Rezure isn't running (the tool `open_rezure`), or its MCP is off. On the first request that needs Rezure it opens Rezure (never at the bridge's own start, which AI apps do the moment they open), replays the client's `initialize` to the real server and hands the session over without the app reconnecting. It's a Tauri sidecar declared only in `tauri.bundle.conf.json`, so a plain `cargo build`/`cargo test` doesn't need it built: `npm run tauri:release` builds the bridge first.
 
@@ -227,7 +227,7 @@ The AI can't change the access level or usage sharing (`settings::protected_from
 - The logger behind it is `tauri-plugin-log`, set up in `lib.rs`'s `setup()` at `Info` level, and **only in debug builds** (`npm run tauri dev`). A release build installs no logger, so these lines go nowhere there. Writing them to a file in release would be a change to that `setup()` block, not to the call sites.
 - Earlier versions of this document named the `tracing` crate, but it was never adopted: the code has used `log` throughout. Moving to `tracing` would mean swapping the macros and the logger, nothing else.
 - What a *service* writes (nginx, PHP, MariaDB output) is a different thing: it's kept in `services::logs` and shown on the Logs page (§3b).
-- `rmcp` (§3c) logs through `tracing`; its events reach `log` through `tracing`'s `log` feature. What an AI app did is recorded in the MCP call history (SQLite), and a pipe that can't open shows in Settings → MCP, so neither depends on a release logger.
+- `rmcp` (§3c) logs through `tracing`; its events reach `log` through `tracing`'s `log` feature. What an AI app did is recorded in the MCP call history (SQLite), and a pipe that can't open shows on the MCP page, so neither depends on a release logger.
 - This foundation also supports future error-reporting features (e.g. sending crash/error data to a remote dashboard).
 
 ---

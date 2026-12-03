@@ -56,7 +56,7 @@ not who started it.
 | Every worker of a service dies on its own | event, `error.report` (name = `ServiceCrashed`) | the crash sink in `services::process::real_services` |
 | A folder is added with **Add folder** on the Projects page (or by an AI app with `link_project`) | event, `project.linked` (name = the framework id it's served as) | `services::projects::link` with `Actor::Ui` or `Actor::Mcp` |
 | A project's framework is changed, or set back to Auto | event, `project.framework_changed` (name = the framework id it's served as now) | `services::projects::set_framework` with `Actor::Ui` or `Actor::Mcp` |
-| The user changes the MCP access level in Settings → MCP | event, `mcp.access_changed` (name = the new level: `off`, `read_only`, `manage` or `full`) | `services::mcp::set_access` (always `Actor::Ui`: nothing else may change it); only when the level really changes |
+| The user changes the MCP access level on the MCP page | event, `mcp.access_changed` (name = the new level: `off`, `read_only`, `manage` or `full`) | `services::mcp::set_access` (always `Actor::Ui`: nothing else may change it); only when the level really changes |
 | Every 5 minutes while the app is open (plus once immediately) | heartbeat | `lib.rs`'s heartbeat-recorder loop |
 | The app is quitting (`ExitRequested`), if a session is open | heartbeat, with `ended_at` set | `lib.rs`'s `app.run(...)` closure |
 
@@ -167,7 +167,7 @@ its own (`service.stop`) gets `{ "source": "mcp" }`. The user's own actions carr
 key, exactly as before 3.9.0, so existing charts read them unchanged.
 
 Which AI app it was, the tool it called, its arguments and anything it sent or got back are
-**never** sent. The MCP call history (Settings → MCP) stays on the machine.
+**never** sent. The MCP call history (the MCP page) stays on the machine.
 
 **Backend compatibility** (as for the keys above): `payload` is validated as `nullable|array`,
 so the `source` key is accepted and stored, and `mcp.access_changed` passes the `event_type`

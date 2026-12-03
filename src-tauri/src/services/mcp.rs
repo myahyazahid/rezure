@@ -91,7 +91,7 @@ impl Signal {
     }
 }
 
-/// What Settings → MCP shows: the level, the AI apps connected now, where
+/// What the MCP page shows: the level, the AI apps connected now, where
 /// the bridge AI apps launch is (TahapMCP-12), and whether the pipe is open
 /// or why it couldn't (TahapMCP-14).
 #[derive(Debug, Clone, Serialize)]
@@ -136,12 +136,13 @@ pub fn bridge() -> Result<Bridge, AppError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSnippet {
-    /// `claude-desktop`, `claude-code`, `cursor`, `vscode`.
+    /// `claude-desktop`, `claude-code`, `codex`, `cursor`, `vscode`,
+    /// `windsurf`, `antigravity`, `gemini-cli`, `hermes`, `other`.
     pub id: &'static str,
     pub app: &'static str,
     /// Where it goes, in words.
     pub target: &'static str,
-    /// `json` or `shell`.
+    /// `json`, `toml`, `yaml` or `shell`.
     pub language: &'static str,
     pub text: String,
 }
@@ -151,7 +152,14 @@ const CONFIG_NAME: &str = "rezure";
 
 /// The snippets for each AI app, with the bridge at `bridge`. JSON is built
 /// with `serde_json`, so a path with spaces and backslashes comes out
-/// escaped right.
+/// escaped right. TOML (Codex) and YAML (Hermes) take the path as a JSON
+/// string too: a JSON string is a valid TOML basic string and a valid YAML
+/// double-quoted scalar (same `\\`, `\"` and `\uXXXX` escapes), so neither
+/// needs a crate of its own.
+///
+/// Most apps read the same `mcpServers` block, so the long tail is covered
+/// by `other`: that block, and the bridge path for an app that asks for a
+/// command instead.
 pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
     let pretty = |value: serde_json::Value| {
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
@@ -159,6 +167,7 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
     let mcp_servers = pretty(serde_json::json!({
         "mcpServers": { CONFIG_NAME: { "command": bridge, "args": [] } }
     }));
+    let quoted = serde_json::Value::from(bridge).to_string();
     vec![
         ConfigSnippet {
             id: "claude-desktop",
@@ -176,11 +185,18 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             text: format!("claude mcp add {CONFIG_NAME} -- \"{bridge}\""),
         },
         ConfigSnippet {
+            id: "codex",
+            app: "Codex",
+            target: "~/.codex/config.toml (read by both the Codex CLI and the Codex IDE extension)",
+            language: "toml",
+            text: format!("[mcp_servers.{CONFIG_NAME}]\ncommand = {quoted}\nargs = []"),
+        },
+        ConfigSnippet {
             id: "cursor",
             app: "Cursor",
             target: ".cursor/mcp.json in the project (or ~/.cursor/mcp.json for every project)",
             language: "json",
-            text: mcp_servers,
+            text: mcp_servers.clone(),
         },
         ConfigSnippet {
             id: "vscode",
@@ -190,6 +206,41 @@ pub fn config_snippets(bridge: &str) -> Vec<ConfigSnippet> {
             text: pretty(serde_json::json!({
                 "servers": { CONFIG_NAME: { "type": "stdio", "command": bridge, "args": [] } }
             })),
+        },
+        ConfigSnippet {
+            id: "windsurf",
+            app: "Windsurf",
+            target: "~/.codeium/windsurf/mcp_config.json, then refresh MCP servers in Cascade",
+            language: "json",
+            text: mcp_servers.clone(),
+        },
+        ConfigSnippet {
+            id: "antigravity",
+            app: "Antigravity",
+            target: "Antigravity's mcp_config.json (Agent panel → ⋯ → MCP Servers → Manage MCP Servers → View raw config)",
+            language: "json",
+            text: mcp_servers.clone(),
+        },
+        ConfigSnippet {
+            id: "gemini-cli",
+            app: "Gemini CLI",
+            target: "~/.gemini/settings.json (or .gemini/settings.json in the project)",
+            language: "json",
+            text: mcp_servers.clone(),
+        },
+        ConfigSnippet {
+            id: "hermes",
+            app: "Hermes Agent",
+            target: "~/.hermes/config.yaml, then run /reload-mcp in a chat",
+            language: "yaml",
+            text: format!("mcp_servers:\n  {CONFIG_NAME}:\n    command: {quoted}\n    args: []"),
+        },
+        ConfigSnippet {
+            id: "other",
+            app: "Other app",
+            target: "your app's MCP config. Most apps take this mcpServers block; one that asks for a command instead takes the \"command\" path on its own, with no arguments",
+            language: "json",
+            text: mcp_servers,
         },
     ]
 }
@@ -296,7 +347,21 @@ mod tests {
         let snippets = config_snippets(path);
 
         let ids: Vec<&str> = snippets.iter().map(|snippet| snippet.id).collect();
-        assert_eq!(ids, ["claude-desktop", "claude-code", "cursor", "vscode"]);
+        assert_eq!(
+            ids,
+            [
+                "claude-desktop",
+                "claude-code",
+                "codex",
+                "cursor",
+                "vscode",
+                "windsurf",
+                "antigravity",
+                "gemini-cli",
+                "hermes",
+                "other"
+            ]
+        );
         for snippet in snippets.iter().filter(|snippet| snippet.language == "json") {
             let value: serde_json::Value = serde_json::from_str(&snippet.text)
                 .unwrap_or_else(|err| panic!("{}: {err}\n{}", snippet.id, snippet.text));
@@ -312,6 +377,40 @@ mod tests {
             snippets[1].text,
             format!("claude mcp add rezure -- \"{path}\"")
         );
+    }
+
+    /// Codex's TOML and Hermes's YAML hold the path as a double-quoted
+    /// string with its backslashes escaped, under the keys each app reads.
+    #[test]
+    fn toml_and_yaml_snippets_quote_the_bridge_path() {
+        let path = r#"C:\Users\- LENOVO -\Rezure "x"\rezure-mcp.exe"#;
+        let snippets = config_snippets(path);
+        let text = |id: &str| {
+            snippets
+                .iter()
+                .find(|snippet| snippet.id == id)
+                .map(|snippet| snippet.text.clone())
+                .unwrap_or_else(|| panic!("no {id} snippet"))
+        };
+        // Both formats read the value back with JSON's escapes.
+        let value_after = |text: &str, key: &str| -> String {
+            let line = text
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key} in {text}"));
+            serde_json::from_str(line.trim()).unwrap_or_else(|err| panic!("{err}: {line}"))
+        };
+
+        let codex = text("codex");
+        assert!(codex.starts_with("[mcp_servers.rezure]\n"), "{codex}");
+        assert!(codex.ends_with("\nargs = []"), "{codex}");
+        assert_eq!(value_after(&codex, "command = "), path);
+        assert!(codex.contains(r"C:\\Users\\"), "{codex}");
+
+        let hermes = text("hermes");
+        assert!(hermes.starts_with("mcp_servers:\n  rezure:\n"), "{hermes}");
+        assert!(hermes.ends_with("\n    args: []"), "{hermes}");
+        assert_eq!(value_after(&hermes, "command: "), path);
     }
 
     #[test]

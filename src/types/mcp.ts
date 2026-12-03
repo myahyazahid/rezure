@@ -27,7 +27,7 @@ export interface McpPipeStatus {
   failedAt: number | null
 }
 
-/** What Settings → MCP shows — mirrors `services::mcp::McpStatus`. */
+/** What the MCP page shows — mirrors `services::mcp::McpStatus`. */
 export interface McpStatus {
   access: McpAccess
   sessions: McpSession[]
@@ -37,11 +37,21 @@ export interface McpStatus {
 
 /** One AI app's config to paste — mirrors `services::mcp::ConfigSnippet`. */
 export interface McpConfigSnippet {
-  id: 'claude-desktop' | 'claude-code' | 'cursor' | 'vscode'
+  id:
+    | 'claude-desktop'
+    | 'claude-code'
+    | 'codex'
+    | 'cursor'
+    | 'vscode'
+    | 'windsurf'
+    | 'antigravity'
+    | 'gemini-cli'
+    | 'hermes'
+    | 'other'
   app: string
   /** Where it goes, in words. */
   target: string
-  language: 'json' | 'shell'
+  language: 'json' | 'toml' | 'yaml' | 'shell'
   text: string
 }
 

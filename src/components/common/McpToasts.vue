@@ -23,7 +23,7 @@ onUnmounted(() => unlisten?.())
 
 async function openHistory(id: number) {
   mcp.dismissToast(id)
-  await router.push({ name: 'settings' })
+  await router.push({ name: 'mcp' })
   await nextTick()
   document.getElementById('mcp-history')?.scrollIntoView({ behavior: 'smooth' })
 }

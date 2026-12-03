@@ -1,4 +1,4 @@
-//! Thin glue between Settings → MCP and `services::mcp`.
+//! Thin glue between the MCP page and `services::mcp`.
 
 use tauri::AppHandle;
 
@@ -9,7 +9,7 @@ use crate::services::mcp::{self, approval, ConfigSnippet, Level, McpStatus};
 use crate::utils::error::AppError;
 
 /// The access level, the AI apps connected now and the bridge, for
-/// Settings → MCP — see `mcp::McpStatus`.
+/// the MCP page — see `mcp::McpStatus`.
 #[tauri::command]
 pub fn mcp_status(app: AppHandle) -> Result<McpStatus, AppError> {
     Ok(mcp::status(&Ctx::from_app(&app)?))

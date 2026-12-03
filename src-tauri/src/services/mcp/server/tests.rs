@@ -1668,7 +1668,7 @@ async fn prompt_arguments_complete() {
 
 // -------------------------------------------------------------- sessions
 
-/// Settings → MCP lists the app while it's connected, by name, and drops
+/// The MCP page lists the app while it's connected, by name, and drops
 /// it when the connection ends.
 #[tokio::test]
 async fn a_connected_app_is_listed_by_name_until_it_leaves() {

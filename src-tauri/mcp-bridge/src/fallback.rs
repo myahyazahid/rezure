@@ -37,7 +37,7 @@ impl Unavailable {
             Unavailable::NotRunning => {
                 "Rezure is not running. Open Rezure and try again.".to_string()
             }
-            Unavailable::TurnedOff => "MCP is turned off in Rezure (Settings → MCP).".to_string(),
+            Unavailable::TurnedOff => "MCP is turned off in Rezure (the MCP page).".to_string(),
             Unavailable::NotRezure { holder } => format!(
                 "Rezure's MCP pipe is held by another program ({holder}), so the connection was \
                  refused. Close that program, then restart Rezure."
@@ -46,7 +46,7 @@ impl Unavailable {
                 format!("Couldn't connect to Rezure: {reason}. Restart Rezure and try again.")
             }
             Unavailable::OpenedButOff => "Rezure is open now, but its MCP is turned off. The user \
-                                          can turn it on in Settings → MCP."
+                                          can turn it on in Rezure's MCP page."
                 .to_string(),
         }
     }
@@ -265,7 +265,7 @@ mod tests {
         let answers = run(Unavailable::TurnedOff, &handshake_and_call());
         assert_eq!(
             answers[2]["result"]["content"][0]["text"],
-            "MCP is turned off in Rezure (Settings → MCP)."
+            "MCP is turned off in Rezure (the MCP page)."
         );
     }
 
@@ -298,7 +298,7 @@ mod tests {
         assert!(open.hands_over);
         let off = Offer::for_reason(&Unavailable::TurnedOff);
         assert_eq!(off.tool, UNAVAILABLE_TOOL);
-        assert!(off.message.contains("Settings → MCP"), "{}", off.message);
+        assert!(off.message.contains("the MCP page"), "{}", off.message);
         assert!(off.message.contains("to connect"), "{}", off.message);
 
         let call = |name: &str| {

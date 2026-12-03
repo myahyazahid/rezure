@@ -2,7 +2,7 @@
 //! tool and prompt is filtered and checked by (TahapMCP-03 in
 //! `docs/v3/rezure-app-v3.9-phases-tasks.md`).
 //!
-//! The level is the user's choice in Settings → MCP ([`Level`], stored as
+//! The level is the user's choice on the MCP page ([`Level`], stored as
 //! `Settings::mcp_access`). Each tool carries a [`ToolMeta`] and each prompt
 //! a [`PromptMeta`]: the lowest level that may use it, and for a destructive
 //! tool the level below which every call needs the user's approval. Listing
@@ -182,10 +182,10 @@ pub fn prompt_visible(meta: &PromptMeta, level: Level) -> bool {
 /// The sentence a denied call answers with.
 pub fn denied_message(tool: &str, needs: Level, level: Level) -> String {
     if level == Level::Off {
-        return "MCP is turned off in Rezure (Settings → MCP).".to_string();
+        return "MCP is turned off in Rezure (the MCP page).".to_string();
     }
     format!(
-        "{tool} needs the {} access level in Rezure (Settings → MCP); it's set to {}. Only the \
+        "{tool} needs the {} access level in Rezure (the MCP page); it's set to {}. Only the \
          user can change that.",
         needs.label(),
         level.label()

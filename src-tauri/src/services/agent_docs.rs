@@ -337,7 +337,7 @@ fn render_agents_md(state: &MachineState) -> String {
 fn mcp_line(level: Level) -> String {
     let what = match level {
         Level::Off => {
-            return "- **MCP:** off. The user can turn it on in Rezure (Settings → MCP) to give \
+            return "- **MCP:** off. The user can turn it on in Rezure (the MCP page) to give \
                     AI apps Rezure's own tools.\n"
                 .to_string()
         }

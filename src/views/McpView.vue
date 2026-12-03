@@ -5,31 +5,93 @@ import { useMcpStore } from '@/stores/mcp'
 import type { McpAccess, McpCall, McpConfigSnippet } from '@/types/mcp'
 
 /**
- * Settings → MCP (TahapMCP-12): the access level, whether the bridge is
- * there and which AI apps are connected, the config to paste into each app,
- * and the history of every call. Rezure never writes into an AI app's
- * config: the user pastes it.
+ * The MCP page (TahapMCP-12): the access level, whether the bridge is there
+ * and which AI apps are connected, the config to paste into each app, and the
+ * history of every call. Rezure never writes into an AI app's config: the
+ * user pastes it.
+ *
+ * Its own menu rather than a section of Settings: it's visited while setting
+ * up or checking on an AI app, and the call history is long enough to bury
+ * everything else Settings holds.
  */
 const mcp = useMcpStore()
 
-const LEVELS: { id: McpAccess; label: string; hint: string }[] = [
-  { id: 'off', label: 'Off', hint: 'No AI app can connect. Nothing is listening.' },
+/**
+ * Each level as a card: a one-line tagline on the card itself, and what it
+ * allows spelled out as chips under the row for the level that's picked, so
+ * four long paragraphs don't have to be read to compare them. `tone` holds
+ * whole class names (not built from parts) so Tailwind finds them.
+ */
+interface LevelCard {
+  id: McpAccess
+  label: string
+  tagline: string
+  /** SVG path(s) for the 24×24 icon. */
+  icon: string
+  tone: string
+  can: string[]
+  asks: string[]
+  never: string[]
+  note?: string
+}
+
+const LEVELS: LevelCard[] = [
+  {
+    id: 'off',
+    label: 'Off',
+    tagline: 'AI apps can’t connect.',
+    icon: 'M12 3v8M6.3 6.8a8 8 0 1 0 11.4 0',
+    tone: 'bg-neutral-500/15 text-neutral-600 dark:text-neutral-300',
+    can: [],
+    asks: [],
+    never: ['Connect'],
+    note: 'Nothing is listening.',
+  },
   {
     id: 'readOnly',
     label: 'Read-only',
-    hint: 'Reads status, projects, logs and versions to help troubleshoot. Changes nothing.',
+    tagline: 'Looks, never touches.',
+    icon: 'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12ZM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
+    tone: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+    can: ['Status', 'Projects', 'Logs', 'Versions'],
+    asks: [],
+    never: ['Change anything'],
   },
   {
     id: 'manage',
     label: 'Auto (safe)',
-    hint: 'The AI app acts on its own: starts and stops services, switches and installs versions, creates projects. Anything that can’t be undone (dropping a database, deleting a project) asks you first, every time.',
+    tagline: 'Acts on its own, asks before anything permanent.',
+    icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3ZM9 12l2 2 4-4',
+    tone: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
+    can: [
+      'Everything Read-only does',
+      'Start & stop services',
+      'Install & switch versions',
+      'New projects',
+    ],
+    asks: ['Drop a database', 'Delete a project'],
+    never: [],
   },
   {
     id: 'full',
     label: 'Full access',
-    hint: 'Everything, without asking Rezure: including dropping databases, deleting projects, exporting data and setting passwords. Your AI app may still ask you itself.',
+    tagline: 'Everything, no questions from Rezure.',
+    icon: 'M13 3 4 14h7l-1 7 9-11h-7l1-7Z',
+    tone: 'bg-amber-500/15 text-amber-600 dark:text-amber-300',
+    can: [
+      'Everything Auto does',
+      'Drop databases',
+      'Delete projects',
+      'Export data',
+      'Set passwords',
+    ],
+    asks: [],
+    never: [],
+    note: 'Your AI app may still ask you itself.',
   },
 ]
+
+const currentLevel = computed(() => LEVELS.find((level) => level.id === mcp.access) ?? null)
 
 const selectedApp = ref<McpConfigSnippet['id']>('claude-desktop')
 const selected = computed(
@@ -83,37 +145,97 @@ onUnmounted(() => unlisten?.())
 </script>
 
 <template>
-  <div>
-    <h2 class="text-sm font-semibold text-neutral-900 dark:text-neutral-100">MCP</h2>
-    <p class="mt-0.5 text-xs text-neutral-500">
+  <section>
+    <h1 class="text-[28px] leading-tight font-bold tracking-tight">MCP</h1>
+    <p class="mt-1 text-sm text-neutral-500">
       How much an AI app you connect (Claude, Cursor, VS Code) may do in Rezure. Every call is
       recorded below, and Rezure shows a notice whenever an AI app changes something.
     </p>
-    <p v-if="mcp.error" class="mt-2 text-xs text-red-600 dark:text-red-400">{{ mcp.error }}</p>
+    <p v-if="mcp.error" class="mt-3 text-sm text-red-600 dark:text-red-400">{{ mcp.error }}</p>
 
-    <div
-      role="radiogroup"
-      aria-label="MCP access level"
-      class="glass mt-3 grid grid-cols-1 gap-2 rounded-2xl p-3 sm:grid-cols-2"
-    >
-      <button
-        v-for="level in LEVELS"
-        :key="level.id"
-        type="button"
-        role="radio"
-        :aria-checked="mcp.access === level.id"
-        :disabled="mcp.saving"
-        class="rounded-xl px-3 py-2.5 text-left transition disabled:opacity-60"
-        :class="
-          mcp.access === level.id ? 'glass-selected ring-2 ring-accent-500/60' : 'glass-ghost'
-        "
-        @click="mcp.setAccess(level.id)"
+    <h2 class="mt-6 text-sm font-semibold text-neutral-900 dark:text-neutral-100">Access level</h2>
+    <div class="glass mt-3 rounded-2xl p-2">
+      <div
+        role="radiogroup"
+        aria-label="MCP access level"
+        class="grid grid-cols-2 gap-2 lg:grid-cols-4"
       >
-        <span class="block text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-          {{ level.label }}
+        <button
+          v-for="level in LEVELS"
+          :key="level.id"
+          type="button"
+          role="radio"
+          :aria-checked="mcp.access === level.id"
+          :disabled="mcp.saving"
+          class="rounded-xl p-3 text-left transition disabled:opacity-60"
+          :class="
+            mcp.access === level.id ? 'glass-selected ring-2 ring-accent-500/60' : 'glass-ghost'
+          "
+          @click="mcp.setAccess(level.id)"
+        >
+          <span class="flex items-center gap-2.5">
+            <span
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition"
+              :class="
+                mcp.access === level.id
+                  ? level.tone
+                  : 'glass-inset text-neutral-500 dark:text-neutral-400'
+              "
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                class="h-4 w-4"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" :d="level.icon" />
+              </svg>
+            </span>
+            <span class="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+              {{ level.label }}
+            </span>
+          </span>
+          <span class="mt-2 block text-xs leading-snug text-neutral-500">
+            {{ level.tagline }}
+          </span>
+        </button>
+      </div>
+
+      <div
+        v-if="currentLevel"
+        class="flex flex-wrap items-center gap-1.5 px-2 pt-3 pb-1 text-xs"
+        aria-live="polite"
+      >
+        <span
+          v-for="item in currentLevel.can"
+          :key="`can-${item}`"
+          class="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
+        >
+          <span aria-hidden="true">✓</span>{{ item }}
         </span>
-        <span class="block text-xs text-neutral-500">{{ level.hint }}</span>
-      </button>
+        <span
+          v-for="item in currentLevel.asks"
+          :key="`asks-${item}`"
+          class="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300"
+          title="Rezure asks you first, every time"
+        >
+          <span aria-hidden="true">?</span>{{ item }}
+          <span class="sr-only">(asks you first)</span>
+        </span>
+        <span
+          v-for="item in currentLevel.never"
+          :key="`never-${item}`"
+          class="inline-flex items-center gap-1 rounded-full bg-neutral-500/10 px-2 py-0.5 font-medium text-neutral-500 line-through dark:text-neutral-400"
+        >
+          {{ item }}
+        </span>
+        <span v-if="currentLevel.asks.length" class="text-neutral-400">
+          <span class="text-amber-600 dark:text-amber-400">?</span> asks you first
+        </span>
+        <span v-if="currentLevel.note" class="text-neutral-400">{{ currentLevel.note }}</span>
+      </div>
     </div>
 
     <div class="glass mt-3 divide-y divide-neutral-900/8 rounded-2xl text-sm dark:divide-white/8">
@@ -183,7 +305,13 @@ onUnmounted(() => unlisten?.())
         </button>
       </div>
       <template v-if="selected">
-        <p class="mt-3 text-xs text-neutral-500">Paste into {{ selected.target }}.</p>
+        <p class="mt-3 text-xs text-neutral-500">
+          Paste into {{ selected.target }}.
+          <template v-if="selected.language !== 'shell'">
+            Already have other MCP servers there? Keep them and add only the
+            <code class="font-mono">rezure</code> entry.
+          </template>
+        </p>
         <pre
           class="glass-inset mt-2 overflow-x-auto rounded-xl p-3 font-mono text-xs text-neutral-800 select-all dark:text-neutral-200"
           >{{ selected.text }}</pre>
@@ -277,5 +405,5 @@ onUnmounted(() => unlisten?.())
         </table>
       </div>
     </div>
-  </div>
+  </section>
 </template>

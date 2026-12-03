@@ -1,4 +1,4 @@
-//! Which AI apps are connected right now, for Settings → MCP (TahapMCP-12).
+//! Which AI apps are connected right now, for the MCP page (TahapMCP-12).
 //!
 //! The server opens an entry when a connection's session starts, names it
 //! once the app says who it is, and closes it when the connection ends.

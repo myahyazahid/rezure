@@ -15,7 +15,7 @@ fn db_err(e: rusqlite::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
-/// One call, as stored and as Settings → MCP lists it.
+/// One call, as stored and as the MCP page lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpCall {

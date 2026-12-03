@@ -80,7 +80,7 @@ pub fn record(ctx: &Ctx, call: Call<'_>) {
     }
 }
 
-/// The newest `limit` calls, newest first — for Settings → MCP's history
+/// The newest `limit` calls, newest first — for the MCP page's history
 /// (TahapMCP-12).
 pub fn history(ctx: &Ctx, limit: i64) -> Result<Vec<McpCall>, AppError> {
     mcp_calls::list(&lock(&ctx.db()?.0), limit)

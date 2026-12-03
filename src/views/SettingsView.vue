@@ -2,7 +2,6 @@
 import { onActivated } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
 import BasePill from '@/components/common/BasePill.vue'
-import McpSettingsPanel from '@/components/mcp/McpSettingsPanel.vue'
 
 const settingsStore = useSettingsStore()
 
@@ -240,8 +239,6 @@ const PATH_ROWS = [
         </div>
       </div>
     </div>
-
-    <McpSettingsPanel class="mt-6" />
 
     <div class="glass mt-6 rounded-2xl">
       <div class="glass-divider flex items-center justify-between gap-4 border-b p-4">

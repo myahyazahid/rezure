@@ -1,7 +1,8 @@
 # Using Rezure from your AI app (MCP)
 
 Rezure 3.9 can be used from the AI tools you already have: Claude Desktop, Claude Code,
-Cursor, VS Code and other apps that speak the **Model Context Protocol (MCP)**. The AI can
+Codex, Cursor, VS Code, Windsurf, Antigravity, Gemini CLI, Hermes Agent and other apps that
+speak the **Model Context Protocol (MCP)**. The AI can
 check your services, projects, PHP versions, databases and logs, help troubleshoot them, and,
 if you allow it, act: restart a service, install a PHP version, create a project.
 
@@ -12,7 +13,7 @@ the tools.
 
 MCP is **off** by default. Nothing is listening until you turn it on.
 
-1. In Rezure, open **Settings → MCP**.
+1. In Rezure, open **MCP** in the sidebar.
 2. Pick an access level (see [Access levels](#access-levels)). **Read-only** is a good start.
 3. Under **Connect an AI app**, pick your app and press **Copy config**.
 4. Paste it where the panel says, then restart the AI app if it asks you to:
@@ -22,7 +23,15 @@ MCP is **off** by default. Nothing is listening until you turn it on.
 | Claude Desktop | `claude_desktop_config.json` (Settings → Developer → Edit Config), then restart Claude Desktop |
 | Claude Code | Run the copied `claude mcp add rezure -- "…\rezure-mcp.exe"` in a terminal. Add `--scope user` before the `--` to use it in every project |
 | Cursor | `.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` for every project |
+| Codex | `~/.codex/config.toml` (the Codex CLI and the Codex IDE extension both read it) |
 | VS Code | `.vscode/mcp.json` in the project |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json`, then refresh MCP servers in Cascade |
+| Antigravity | `mcp_config.json`: Agent panel → ⋯ → MCP Servers → Manage MCP Servers → View raw config |
+| Gemini CLI | `~/.gemini/settings.json`, or `.gemini/settings.json` in the project |
+| Hermes Agent | `~/.hermes/config.yaml`, then run `/reload-mcp` in a chat |
+| Any other MCP app | **Other app**: the `mcpServers` block most apps read. An app that asks for a command instead takes the `rezure-mcp.exe` path on its own, with no arguments |
+
+Already have other MCP servers in that file? Keep them and add only the `rezure` entry.
 
 The copied config points at `rezure-mcp.exe`, a small bridge installed next to Rezure. The
 path is filled in for you. Rezure never edits your AI app's files: you paste the config
@@ -68,7 +77,7 @@ the AI is told not to try again unless you ask it to.
 - **Installing a version** shows its progress in Rezure as usual, marked "by" the AI app, with
   a **Cancel** button. The AI follows long tasks (installs, creating a project, an export) as
   jobs, and is told when you cancel one.
-- **The history** in Settings → MCP lists every call: when, which app, which tool, whether it
+- **The history** on the MCP page lists every call: when, which app, which tool, whether it
   needed approval, how it went and how long it took. Arguments are shown with secrets removed.
   **Clear** empties it. The AI can't clear it.
 
@@ -164,15 +173,15 @@ order, and ends with what it found, what it did, and what's left for you.
 | The AI says | What to do |
 |---|---|
 | "Rezure is not running" | Let it call `open_rezure`, or open Rezure yourself |
-| "MCP is turned off in Rezure (Settings → MCP)" | Pick a level in Settings → MCP. The AI's next call connects; no need to restart the AI app |
-| "… needs the Auto (safe) access level …" | The level is too low for that tool. Raise it in Settings → MCP if you want the AI to do it |
+| "MCP is turned off in Rezure (the MCP page)" | Pick a level on the MCP page. The AI's next call connects; no need to restart the AI app |
+| "… needs the Auto (safe) access level …" | The level is too low for that tool. Raise it on the MCP page if you want the AI to do it |
 | "MySQL is being stopped by the user, in Rezure …" (service busy) | Someone (you, Rezure's crash supervisor or another AI app) is already doing something with that service. Wait for it to finish, then ask again |
 | "The user declined …" / "No one answered the approval …" | The approval was denied or timed out. Nothing changed |
 | "Rezure's MCP pipe is held by another program" | Another program took the pipe's name. Close it, then restart Rezure |
 
 In Rezure:
 
-- **Settings → MCP shows a red "Pipe" row**: the pipe couldn't be opened, and the row says why
+- **The MCP page shows a red "Pipe" row**: the pipe couldn't be opened, and the row says why
   (usually another program holding its name). Fix that, then turn MCP off and on again.
 - **Bridge "Not found"**: `rezure-mcp.exe` is missing next to Rezure. Reinstall Rezure.
 - **The AI app doesn't list Rezure's tools after you changed the level**: most apps refresh the

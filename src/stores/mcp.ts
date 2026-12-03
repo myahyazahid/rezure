@@ -36,7 +36,7 @@ function errorMessage(e: unknown): string {
   return 'Something went wrong.'
 }
 
-/** Settings → MCP: the access level an AI app connected over MCP gets. */
+/** The MCP page: the access level an AI app connected over MCP gets. */
 export const useMcpStore = defineStore('mcp', () => {
   const access = ref<McpAccess>('off')
   /** Whether `fetchStatus` has run — the activity sync only refreshes a

@@ -107,7 +107,7 @@ pub struct Settings {
     pub mcp_access: McpAccess,
 }
 
-/// How much an AI app connected over MCP may do, chosen in Settings → MCP.
+/// How much an AI app connected over MCP may do, chosen on the MCP page.
 /// Ordered: each level allows everything the one before it does.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

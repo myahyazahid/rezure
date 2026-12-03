@@ -1,5 +1,5 @@
 //! The destructive tools (TahapMCP-10): drop, delete, remove, recreate.
-//! Callable from Manage ("Auto (safe)" in Settings) with the user's approval
+//! Callable from Manage ("Auto (safe)" on the MCP page) with the user's approval
 //! for each call (TahapMCP-09), straight away at Full access.
 //!
 //! Each has a `summary`: what the call would take away, read from the real

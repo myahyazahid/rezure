@@ -5,6 +5,7 @@ import ProjectsView from '../views/ProjectsView.vue'
 import DatabasesView from '../views/DatabasesView.vue'
 import SwitchView from '../views/SwitchView.vue'
 import PhpExtensionsView from '../views/PhpExtensionsView.vue'
+import McpView from '../views/McpView.vue'
 import LogsView from '../views/LogsView.vue'
 import SettingsView from '../views/SettingsView.vue'
 import SupportView from '../views/SupportView.vue'
@@ -46,6 +47,11 @@ const router = createRouter({
       path: '/php-extensions',
       name: 'php-extensions',
       component: PhpExtensionsView,
+    },
+    {
+      path: '/mcp',
+      name: 'mcp',
+      component: McpView,
     },
     {
       path: '/logs',

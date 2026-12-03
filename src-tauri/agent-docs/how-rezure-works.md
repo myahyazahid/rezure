@@ -371,9 +371,9 @@ person you shared it with.
 
 ## Rezure's MCP server
 
-Rezure can give AI apps (Claude Desktop, Claude Code, Cursor, VS Code) its own
-tools over MCP. It's off by default: the user turns it on in Rezure, under
-**Settings → MCP**, and picks a level. `{{home}}\AGENTS.md` says which level is set.
+Rezure can give AI apps (Claude Desktop, Claude Code, Codex, Cursor, VS Code and others) its own
+tools over MCP. It's off by default: the user turns it on in Rezure, on its
+**MCP** page, and picks a level. `{{home}}\AGENTS.md` says which level is set.
 
 - **If your AI app has Rezure's MCP server (`rezure`) connected, use its tools
   instead of guessing from the filesystem.** Start with `get_status`. Read logs
@@ -390,7 +390,7 @@ tools over MCP. It's off by default: the user turns it on in Rezure, under
   app) changed since your last call. Don't redo something the user just undid
   without asking.
 - "Rezure is not running": call `open_rezure`, which opens it. "MCP is turned
-  off": ask the user to turn it on in Settings → MCP.
+  off": ask the user to turn it on in Rezure's MCP page.
 - Ready-made workflows show up as slash commands in the AI app: `troubleshoot`,
   `diagnose-project`, `health-check`, `new-project`, `fix-port-conflict`,
   `adopt-database` and more.

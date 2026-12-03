@@ -16,7 +16,7 @@
 //!   than share a name someone else owns.
 //!
 //! Whether the pipe is open, and why not when it should be, is kept in
-//! [`PipeHealth`] for Settings → MCP: a release build has no log file, so
+//! [`PipeHealth`] for the MCP page: a release build has no log file, so
 //! that's the one place a user sees "another process holds the name"
 //! (TahapMCP-14, open decision 4).
 
@@ -43,7 +43,7 @@ use crate::utils::sync::lock;
 /// Sent (without a payload) whenever the pipe opens, closes or fails to.
 pub const CHANGED_EVENT: &str = "mcp://pipe";
 
-/// The pipe as Settings → MCP shows it.
+/// The pipe as the MCP page shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipeStatus {
@@ -431,7 +431,7 @@ mod tests {
         runtime.abort();
     }
 
-    /// A name another process took first is shown in Settings → MCP (a
+    /// A name another process took first is shown on the MCP page (a
     /// release build has no log), told to the window, and cleared at Off.
     #[tokio::test]
     async fn a_pipe_that_cant_open_says_why_until_mcp_is_turned_off() {

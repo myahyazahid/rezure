@@ -1755,9 +1755,10 @@ Rezure 3.9.0
 
 MCP server
 - Use Rezure from the AI tools you already have: Claude Desktop, Claude Code,
-  Cursor, VS Code and other MCP clients can check your services, projects, PHP
+  Codex, Cursor, VS Code, Windsurf, Antigravity, Gemini CLI, Hermes Agent and
+  other MCP clients can check your services, projects, PHP
   versions, databases and logs, and help troubleshoot them.
-- Off by default. Turn it on in Settings → MCP and pick a level:
+- Off by default. Turn it on in the new MCP page and pick a level:
   Read-only, Auto (safe) (services, versions, new projects, sharing;
   deleting anything asks you first) or Full access.
 - If Rezure is closed, your AI tool can open it when it needs it.
@@ -1941,6 +1942,42 @@ dibahas dulu dengan maintainer. `cargo test --lib`: 1.042 lolos (3 test baru), c
 PHP ikut jalan → catatan hilang, Nginx berhenti → catatan "isn't running"; service database
 menyebut `engine` di jawaban tool dan di `get_status`. Test yang dulu memastikan `changes` tidak
 ada sekarang memastikan isinya `{ "items": [] }`.
+
+### MCP pindah ke menu sendiri (2026-12-03)
+
+Atas permintaan maintainer, panel MCP keluar dari Settings dan jadi menu sendiri di sidebar, tepat
+di bawah **PHP Extensions** (route `/mcp`). Alasannya: halaman ini dibuka saat menyambungkan atau
+memeriksa aplikasi AI, dan riwayat panggilannya cukup panjang sampai menenggelamkan isi Settings
+yang lain.
+
+- `McpSettingsPanel.vue` → `src/views/McpView.vue` (isi sama, judul jadi `h1` seperti halaman
+  lain). Settings tidak lagi memuatnya.
+- Link "See the history" di toast MCP sekarang membuka `/mcp` lalu menggulir ke `#mcp-history`.
+- Semua teks "Settings → MCP" diganti ke "the MCP page", termasuk pesan yang dibaca aplikasi AI
+  (`access::denied_message`, fallback jembatan, `mcp-instructions.md`, `how-rezure-works.md`,
+  baris MCP di `AGENTS.md`), supaya AI tidak menyuruh user mencarinya di Settings. Catatan rilis
+  di atas ikut diperbarui. Riwayat tahap di atas dibiarkan apa adanya.
+- `cargo test --lib` 1.042 lolos, test jembatan 17 lolos, clippy bersih, lint + `vite build` lolos.
+- Kartu level akses diringkas: satu kalimat per kartu dengan ikon, dan rincian level terpilih
+  sebagai chip (✓ boleh, ? tanya dulu, dicoret tidak boleh).
+
+### Lebih banyak aplikasi AI di "Connect an AI app" (2026-12-03)
+
+Dulu cuma 4 (Claude Desktop, Claude Code, Cursor, VS Code). Sekarang `config_snippets` juga
+membuat snippet untuk **Codex** (`~/.codex/config.toml`, TOML `[mcp_servers.rezure]`),
+**Windsurf** (`~/.codeium/windsurf/mcp_config.json`), **Antigravity** (`mcp_config.json` lewat
+Manage MCP Servers → View raw config), **Gemini CLI** (`~/.gemini/settings.json`), **Hermes
+Agent** (`~/.hermes/config.yaml`, YAML `mcp_servers:`, lalu `/reload-mcp`), dan **Other app**
+(blok `mcpServers` yang dibaca kebanyakan aplikasi, ditambah catatan untuk aplikasi yang hanya
+minta command). Format tiap aplikasi dicek ke dokumentasi resminya.
+
+- TOML dan YAML tidak butuh crate baru: path ditulis sebagai string JSON (`serde_json`), yang juga
+  string basic TOML dan scalar YAML kutip ganda yang sah. Test baru
+  `toml_and_yaml_snippets_quote_the_bridge_path`.
+- Panel menambah catatan "Already have other MCP servers there? Keep them and add only the
+  `rezure` entry." untuk snippet berupa file config.
+- `docs/v1/mcp.md`, `readme.md`, dan `how-rezure-works.md` memuat daftar baru.
+  `cargo test --lib` 1.043 lolos, clippy bersih, lint + `vite build` lolos.
 
 ## Hasil tes skenario
 
